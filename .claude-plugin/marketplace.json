@@ -47,11 +47,11 @@
     },
     {
       "name": "hush",
-      "version": "2.10.0",
+      "version": "2.11.0",
       "source": {
         "source": "url",
         "url": "https://github.com/V-Songbird/hush.git",
-        "sha": "abec97e9ca835b7072dc65207d1b1867ad793539",
+        "sha": "925b6e006497ee75256dc2fe4a7df976a52b4cd7",
         "ref": "main"
       },
       "description": "Every answer in the shape you choose: one result-first message you configure, steps folded away, and long tool output trimmed without losing an error.",
