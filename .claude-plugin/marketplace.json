@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "foundry",
-  "description": "Claude Code plugins for continuity between sessions, less to read, less code to maintain, easier navigation, work that stays inside its task, and mods that look native.",
+  "description": "Six focused plugins for Claude Code (four also on Codex and Antigravity): Foreman plans and verifies handoffs, Hush folds noise and shapes replies, Razor stops dependency and code bloat, Anneal maps repositories and checks docs, Collet locks work inside task scope, and Mod Kit builds native Claude Code mods.",
   "owner": {
     "name": "Victor Villegas",
     "email": "victor.villegas@tuta.com"
@@ -9,14 +9,14 @@
   "plugins": [
     {
       "name": "foreman",
-      "version": "4.7.3",
+      "version": "4.7.4",
       "source": {
         "source": "url",
         "url": "https://github.com/V-Songbird/foreman.git",
-        "sha": "ded988f3e02e65fea9c48a55936db9863b3c9f56",
+        "sha": "07678c14a47038d85d5ced416d194d7818898032",
         "ref": "main"
       },
-      "description": "Project continuity for Claude Code, Codex and Antigravity: a roadmap beside your code, grounded handoffs, and clear task status.",
+      "description": "Project continuity for Claude Code, Codex and Antigravity: a live roadmap beside your code (ROADMAP.jsonl), dependency-ranked picks, line-verified handoffs and multi-agent checkpoints.",
       "license": "MIT",
       "author": {
         "name": "Victor Villegas",
@@ -47,14 +47,14 @@
     },
     {
       "name": "hush",
-      "version": "2.11.0",
+      "version": "2.12.0",
       "source": {
         "source": "url",
         "url": "https://github.com/V-Songbird/hush.git",
-        "sha": "925b6e006497ee75256dc2fe4a7df976a52b4cd7",
+        "sha": "c015053bf774a356dcc8ff572c3050ec34d8bd8a",
         "ref": "main"
       },
-      "description": "Every answer in the shape you choose: one result-first message you configure, steps folded away, and long tool output trimmed without losing an error.",
+      "description": "Result-first answers in the shape you choose for Claude Code: folds intermediate steps in Desktop, trims noisy logs and passing tests without losing errors, links files with line numbers, and adapts via /hush:config.",
       "license": "MIT",
       "author": {
         "name": "Victor Villegas",
@@ -85,14 +85,14 @@
     },
     {
       "name": "razor",
-      "version": "1.9.12",
+      "version": "1.10.0",
       "source": {
         "source": "url",
         "url": "https://github.com/V-Songbird/razor.git",
-        "sha": "20b7d7878740fa02966033c4d3fc2d657d3ffe85",
+        "sha": "4fd650add8108e66e8a23ece9bef9af08a457b21",
         "ref": "main"
       },
-      "description": "Reuse-first checks for Claude Code: reconsider dependencies, file growth and unnecessary code before adding more.",
+      "description": "Stop over-building before it lands: dependency, import and manifest guards across 6 ecosystems, per-turn file budgets, build checks and unused-package audits for Claude Code, Codex and Antigravity.",
       "license": "MIT",
       "author": {
         "name": "Victor Villegas",
@@ -125,14 +125,14 @@
     },
     {
       "name": "anneal",
-      "version": "0.10.0-alpha",
+      "version": "0.10.1-alpha",
       "source": {
         "source": "url",
         "url": "https://github.com/V-Songbird/anneal.git",
-        "sha": "3ae9558a6dcb8cd90ebc2d27a91b682bff44734a",
+        "sha": "98daf9ff51cbc77575877e36e1a894106ef62dbe",
         "ref": "main"
       },
-      "description": "Easier navigation for Claude Code, Codex and Antigravity: audit a repository's layout, turn session detours into approved map-file changes, and keep documentation in line with the code.",
+      "description": "Zero-model codebase navigation and docs hygiene for Claude Code, Codex and Antigravity: layout audits, Start-here maps, transcript detour mining, doc-vs-code drift checks and hidden-character guards.",
       "license": "MIT",
       "author": {
         "name": "Victor Villegas",
@@ -165,14 +165,14 @@
     },
     {
       "name": "collet",
-      "version": "0.8.7-alpha",
+      "version": "0.8.8-alpha",
       "source": {
         "source": "url",
         "url": "https://github.com/V-Songbird/collet.git",
-        "sha": "807104a60a9a8e1cbae2afcabe2fdadb09363db5",
+        "sha": "adf821fd9b9a507f5f7cb7129a1b3caca0380c79",
         "ref": "main"
       },
-      "description": "Task scope for Claude Code, Codex and Antigravity: one open task, the files it may touch, and the command that ends it.",
+      "description": "Mechanical task boundaries and proven checks for Claude Code, Codex and Antigravity: locks edits to one open task's files, blocks skipped tests across 6 languages, and requires a green accept command.",
       "license": "MIT",
       "author": {
         "name": "Victor Villegas",
@@ -201,14 +201,14 @@
     },
     {
       "name": "mod-kit",
-      "version": "0.4.0",
+      "version": "0.4.1",
       "source": {
         "source": "url",
         "url": "https://github.com/V-Songbird/mod-kit.git",
-        "sha": "6d94f976fb6c730141a1af1763a46903e9c1bfc8",
+        "sha": "450237d5083322ace129e6c51d64f6cc7f44e848",
         "ref": "main"
       },
-      "description": "Knowledge for building, auditing and maintaining Claude Code mods, themes included: a skill with measured rules so a mod looks native on Desktop and in the terminal, what Anthropic's mods pages add to the bundled plugin-authoring skill, and a read-only agent that audits a mod.",
+      "description": "Native-look Claude Code mods, themes and shaders: measured Desktop and terminal design tokens, a local light/dark preview for controls, themes and shaders, and a seven-point read-only mod audit.",
       "license": "MIT",
       "author": {
         "name": "Victor Villegas",
