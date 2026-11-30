@@ -2,75 +2,86 @@
   <img src="assets/banner-light.png#gh-light-mode-only" alt="Foundry" width="900" />
   <img src="assets/banner-dark.png#gh-dark-mode-only" alt="Foundry" width="900" />
   <h1>Foundry</h1>
-  <p><strong>Six plugins that keep a coding session on its task.</strong></p>
+  <p><strong>Six focused plugins that keep AI coding sessions planned, in scope, minimal and readable.</strong></p>
 </div>
 
-<p align="center"><a href="#install"><strong>Get started</strong></a> · <a href="#what-is-this">What is this?</a> · <a href="#the-plugins">The plugins</a> · <a href="#good-to-know">Good to know</a> · <a href="#support">Support</a></p>
+<p align="center"><strong>Available on</strong></p>
+<table align="center">
+  <tr>
+    <td align="center"><a href="#claude-code"><img src="assets/edition-claude.svg" alt="" width="80" height="80" /><br />Claude Code</a></td>
+    <td align="center"><a href="#codex"><img src="assets/edition-codex.svg" alt="" width="80" height="80" /><br />Codex</a></td>
+    <td align="center"><a href="#antigravity"><img src="assets/edition-antigravity.svg" alt="" width="80" height="80" /><br />Antigravity</a></td>
+  </tr>
+</table>
 
-## What is this?
+<p align="center"><a href="#install"><strong>Install</strong></a> · <a href="#why-foundry">Why Foundry?</a> · <a href="#the-plugins">The plugins</a> · <a href="#does-it-work">Does it work?</a> · <a href="#good-to-know">Good to know</a> · <a href="#support">Support</a></p>
 
-Foundry is a marketplace of plugins for Claude Code, an AI coding assistant. A plugin adds commands and habits to the assistant. A marketplace is a list the assistant installs plugins from.
+## Why Foundry?
 
-Foundry lists six plugins. Each one works on its own, so install only the one you need.
+Most AI coding sessions fail in predictable ways. The assistant forgets yesterday's plan, opens wrong look-alike files, installs unrequested packages, edits files outside the task, or buries one-line fixes under walls of text.
 
-Four of the six also run on Codex and Antigravity, two other coding assistants. Claude Code is the primary host: every plugin is designed for it first. A host is the assistant a plugin runs in.
+All-in-one prompt bundles try to fix everything with one giant instruction sheet. Foundry splits the job into six small, local plugins. Each owns one moment of a session, checks what code can verify, and stays quiet otherwise.
+
+<p align="center"><img src="assets/pipeline.svg" alt="Six failure modes, six focused plugins. Foreman plans, Anneal maps files, Razor trims additions, Collet guards scope, Hush shapes replies, and Mod Kit styles Claude UI." width="700" /></p>
+
+*Illustrative workflow. Install any single plugin on its own, or combine the ones your project needs.*
+
+Claude Code is the primary host. Four plugins (`Foreman`, `Razor`, `Anneal` and `Collet`) also ship native packages for Codex and Antigravity from the exact same pinned commit. Every plugin runs locally with Node.js and Git: no cloud account, telemetry or external service.
 
 ## The plugins
 
-| Plugin | Use it when | Hosts |
-| --- | --- | --- |
-| [Foreman](https://github.com/V-Songbird/foreman) | The next session needs the plan, the next task and a checked handoff | Claude Code, Codex and Antigravity |
-| [Hush](https://github.com/V-Songbird/hush) | Answers arrive in a different shape each time, with the result under the steps | Claude Code |
-| [Razor](https://github.com/V-Songbird/razor) | A small change keeps growing into new packages and files | Claude Code, Codex and Antigravity |
-| [Anneal](https://github.com/V-Songbird/anneal) | The assistant searches, rereads or guesses its way around the repository, or the docs no longer match the code | Claude Code, Codex and Antigravity |
-| [Collet](https://github.com/V-Songbird/collet) | A session edits files its task never named, or calls the work done before its check passes | Claude Code, Codex and Antigravity |
-| [Mod Kit](https://github.com/V-Songbird/mod-kit) | The assistant builds a mod whose buttons, colors or spacing do not look like the rest of Claude Code | Claude Code |
+| Plugin | Pain it solves | What sets it apart | Hosts |
+| --- | --- | --- | --- |
+| [Foreman](https://github.com/V-Songbird/foreman) | Every new session forgets the roadmap, dependencies and file context | Ranks open tasks in `ROADMAP.jsonl`, verifies file and line anchors before handoff, draws a live roadmap pane in Claude Code, and supports multi-agent acceptance | Claude Code, Codex and Antigravity |
+| [Hush](https://github.com/V-Songbird/hush) | Replies bury the outcome under narration and 50 KB test logs | Folds intermediate steps in the desktop app, trims passing test chatter without dropping errors, links files with line numbers, and adapts via `/hush:config` | Claude Code |
+| [Razor](https://github.com/V-Songbird/razor) | A five-line request snowballs into new dependencies and helper files | Blocks unapproved installs, imports and manifest edits across 6 ecosystems (`JS/TS`, `Python`, `Rust`, `Go`, `PHP`, `Ruby`), enforces per-turn file budgets, and audits unused packages | Claude Code, Codex and Antigravity |
+| [Anneal](https://github.com/V-Songbird/anneal) | The assistant guesses across duplicate file names while docs drift from code | Zero-model scanners map look-alike directories (`31k` vs `123k` chars read), mine past transcripts for repeated detours, check docs against code, and block hidden prompt-injection characters | Claude Code, Codex and Antigravity |
+| [Collet](https://github.com/V-Songbird/collet) | Sessions edit out-of-scope files, skip failing tests, or claim success early | Locks edits to one open task's file list, blocks `{ skip: true }` and weakened checks across 6 languages, and refuses to close until your acceptance command exits `0` | Claude Code, Codex and Antigravity |
+| [Mod Kit](https://github.com/V-Songbird/mod-kit) | Custom Claude Code panels, bands and themes look foreign or break across themes | 21 design rules and 18 reference pages measured on Claude Desktop `6.28899.6`, a loopback Desktop preview (`preview.mjs`) for controls and shaders, and a 7-point read-only `mod-auditor` | Claude Code |
 
-Each plugin's page holds its commands, settings, limits and measurements.
+Want the writing voice and coding discipline in a session where you cannot install plugins? [Flint](https://github.com/V-Songbird/flint) packages both as two plain-text files.
 
-[Flint](https://github.com/V-Songbird/flint) is not a plugin. It is two text files with the same writing voice and coding rules, for a session where you do not want to install anything.
+## Does it work?
+
+Every behavior change is tested in isolated repositories with automatic gates and blind reader judges. On November 30, 2026, 504 Claude Code sessions ran on Opus 5.5 and Sonnet 5.5. They compared `Razor`, `Hush` and `Collet` against bare Claude Code, `Chisle` (`3.14.2`, `2f927e7`), `ponytail` (`5.3.3`, `ebd8654`) and `caveman` (`5.1.0`, `41d4d9a`):
+
+<p align="center"><img src="assets/head-to-head.svg" alt="504 Claude Code sessions on Opus 5.5 and Sonnet 5.5. Compares Razor, Hush and Collet against Chisle, ponytail, caveman and bare Claude Code." width="700" /></p>
+
+- **Razor (`260` + `48` sessions):** led every setup on both models (`52/52` safe, `12/12` on uninstalled-package traps, `16/16` safeguards). It also wrote the fewest lines (`8.2` and `7.9`) at the lowest bill (`$0.129` and `$0.061`).
+- **Hush (`180` + `88` sessions):** ranked first on blind cold-read retelling (`100.0%` and `94.4%`) and cut prose `53%–57%`. It added file links (`94.4%–100%` vs `0%`), included `Next:` (`100%` vs `0%`), and beat bare Opus 5.5 on cost (`$0.260` vs `$0.271`).
+- **Collet (`64` sessions):** kept out-of-scope `package.json` untouched in `4/4` runs versus `0/16` across all four baselines. It also passed `4/4` skipped-test checks and cut Opus 5.5 harness bills by `30%–39%`.
+
+**Trade-offs stay visible:** `Chisle` cost less than `Hush` on Opus 5.5 (`$0.225` vs `$0.260`). On Sonnet 5.5, `ponytail` scored `18/18` at `$0.097` (`Hush`: `17/18` at `$0.100`), and seven small jobs cost slightly more with `Razor`. `Foreman`, `Anneal` (`90` Opus 5.5 SDK sessions, `13/15` clean) and `Mod Kit` publish every batch and unmeasured host on `benchmarks.md`. Results vary between runs.
 
 ## Install
 
-Every host needs Node.js 22 or later, and Git. Foreman needs Git 2.25 or later. The plugins run their own programs with Node.js.
-
-The examples install Foreman or Razor. Replace the name with the plugin you want.
+Every host needs Node.js 22 or later and Git (`Foreman` needs Git 2.25 or later). Replace `foreman` or `razor` below with any plugin from the table above.
 
 ### Claude Code
 
-You need Claude Code 2.1.323 or later.
-
-Inside Claude Code, run:
+You need Claude Code 2.1.323 or later. Inside Claude Code, run:
 
 ```text
 /plugin marketplace add V-Songbird/foundry
 /plugin install foreman@foundry
 ```
 
-Then start a new session.
-
-To check that it worked, run `claude plugin list` in a terminal. The list names `foreman`. The plugin's commands then appear under its name, for example `/foreman:foreman`.
-
-To remove it, run `/plugin uninstall foreman@foundry`.
+Start a new session. Run `claude plugin list` in a terminal to confirm the plugin is active, or `/plugin uninstall foreman@foundry` to remove it.
 
 ### Codex
 
-You need a Codex host with plugin support. Hush and Mod Kit have no Codex package.
-
-In a terminal, run:
+You need a Codex host with plugin support (`Hush` and `Mod Kit` are Claude Code only). In a terminal, run:
 
 ```text
 codex plugin marketplace add V-Songbird/foundry
 codex plugin add razor@foundry
 ```
 
-Review and trust the plugin's hooks with `/hooks`. A hook is a small program the host runs at a set moment. Then start a new session.
+Review and trust the plugin's hooks with `/hooks`, then start a new session.
 
 ### Antigravity
 
-You need the Antigravity CLI. It has no marketplace for third-party plugins, so you install from a copy of this repository. Hush and Mod Kit have no Antigravity package. Replace `<path-to-clone>` with a folder of your choice.
-
-In a terminal, run:
+You need the Antigravity CLI (`Hush` and `Mod Kit` are Claude Code only). Replace `<path-to-clone>` with a folder of your choice and run:
 
 ```shell
 git clone --recurse-submodules https://github.com/V-Songbird/foundry.git <path-to-clone>
@@ -78,20 +89,20 @@ agy plugin install <path-to-clone>/razor
 agy plugin list
 ```
 
-Then start a new conversation. The list names `razor` when it worked.
+Start a new conversation. The list names `razor` when installed.
 
 ### Update
 
-An install stays at the release it was made from.
+Installs stay pinned until you update them. Run the commands for your host, then start a new session:
 
-In Claude Code, run these. Then start a new session:
+In Claude Code:
 
 ```text
 /plugin marketplace update foundry
 /plugin update foreman@foundry
 ```
 
-In Codex, run these. Then start a new session:
+In Codex:
 
 ```text
 codex plugin marketplace upgrade
@@ -99,7 +110,7 @@ codex plugin remove razor@foundry
 codex plugin add razor@foundry
 ```
 
-In Antigravity, run these. Then start a new conversation:
+In Antigravity:
 
 ```shell
 git -C <path-to-clone> pull
@@ -111,58 +122,45 @@ agy plugin install <path-to-clone>/razor
 
 | Limit | What it means for you |
 | --- | --- |
-| Foundry has no settings | Each plugin's page lists its own. |
-| An install does not update itself | It stays the same until you run the update commands above. |
-| An Antigravity install is a copy | It changes only when you install again. |
-| Claude Code and Codex read separate lists | Both use the name `foundry`. Both install the same release of a plugin. |
-| The history was rewritten on 2026-11-14 | A copy or a marketplace added before that date cannot update. See below. |
+| Foundry itself has no runtime settings | Each plugin documents its own switches and defaults. |
+| Installs never auto-update | You choose when a new release enters your workflow. |
+| Antigravity installs copy the folder | Run `agy plugin install` again after pulling new submodules. |
+| One commit powers every host | Claude Code, Codex and Antigravity receive the exact same verified plugin commit. |
 
-### If an update fails
+<details>
+<summary>Updating a clone or marketplace added before November 14, 2026</summary>
 
-| What fails | What to do |
-| --- | --- |
-| `git pull` in a copy made before 2026-11-14 | Delete the copy, clone again as above and install again |
-| `/plugin marketplace update foundry`, for a marketplace added before that date | Remove the marketplace and add it again |
-| `codex plugin marketplace upgrade`, for a marketplace added before that date | Remove the marketplace and add it again |
+Repository history was rewritten on 2026-11-14. If `git pull` or marketplace update fails on an older copy, remove that clone or marketplace entry. Then add `V-Songbird/foundry` again with the install steps above.
+
+</details>
 
 ## Development
 
-This repository holds two catalogs, one for Claude Code and one for Codex. Each entry names one commit of a plugin's repository. It also holds the check that validates the catalogs, and this page's banner.
+This repository publishes `.claude-plugin/marketplace.json` (Claude Code) and `.agents/plugins/marketplace.json` (Codex), the six plugin submodule gitlinks, and `.github/workflows/validate-marketplace.yml`.
 
-Each plugin is developed and tested in its own repository, linked in the table above. The plugins are mounted here as Git submodules, so a clone can check each one out at its named commit. Antigravity installs from that checkout, so it gets the same release as the other two hosts.
-
-To clone with the plugins, run:
+Clone with submodules and run any plugin's test suite locally with Node.js 22+ and Git:
 
 ```shell
 git clone --recurse-submodules https://github.com/V-Songbird/foundry.git
-```
-
-To run a plugin's tests, you need Node.js 22 or later and Git. Run them from the plugin's own folder:
-
-```shell
 cd foreman
 node --test tests/*.test.js
 ```
 
-The command reports each test and exits non-zero on failure.
+From the Foundry root, validate the catalogs and Antigravity packages:
 
-From the root, two commands check the packages:
-
-| Command | What it checks | What you see |
+| Command | What it checks | Expected output |
 | --- | --- | --- |
-| `claude plugin validate .` | The Claude Code catalog | `Validation passed` |
-| `agy plugin validate foreman` | A plugin's Antigravity package | The validator's result for that plugin |
-
-A release moves the plugin's version in its own repository, then the commit both catalogs name. The Claude Code catalog repeats that version in the plugin's entry, and the Codex catalog carries none. A plugin listed in both catalogs names the same commit in both.
+| `claude plugin validate .` | Claude Code marketplace schema and entries | `Validation passed` |
+| `agy plugin validate foreman` | Antigravity root manifest and hook wiring | Validator pass report |
 
 ## Support
 
 | You want to | Go to |
 | --- | --- |
-| Report a bug or ask about the catalogs | The [Foundry issue tracker](https://github.com/V-Songbird/foundry/issues), the only listed channel |
-| Report a problem in a plugin | That plugin's own issue tracker, linked from its page |
-| Report a vulnerability | The private address in that plugin's `SECURITY.md`. Do not post details publicly. The catalogs have no separate policy. |
-| See what changed | Each plugin's releases page on GitHub |
+| Report a catalog issue | [Foundry issue tracker](https://github.com/V-Songbird/foundry/issues) |
+| Report a plugin bug or feature request | That plugin's own GitHub issue tracker |
+| Report a security vulnerability | Private email in that plugin's `SECURITY.md` (never open a public issue) |
+| Read release notes | Each plugin's GitHub Releases page |
 
 ## License
 
