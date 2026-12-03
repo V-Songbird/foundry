@@ -201,14 +201,14 @@
     },
     {
       "name": "mod-kit",
-      "version": "0.4.1",
+      "version": "0.5.0",
       "source": {
         "source": "url",
         "url": "https://github.com/V-Songbird/mod-kit.git",
-        "sha": "450237d5083322ace129e6c51d64f6cc7f44e848",
+        "sha": "f89e88c85ac3bc903285e34ec826d233abce3fbf",
         "ref": "main"
       },
-      "description": "Native-look Claude Code mods, themes and shaders: measured Desktop and terminal design tokens, a local light/dark preview for controls, themes and shaders, and a seven-point read-only mod audit.",
+      "description": "Native-look Claude Code mods, themes and shaders: measured Desktop and terminal design tokens, a local light/dark preview for controls, themes and shaders, and a ten-point read-only mod audit.",
       "license": "MIT",
       "author": {
         "name": "Victor Villegas",
