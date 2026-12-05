@@ -2,7 +2,7 @@
   <img src="assets/banner-light.png#gh-light-mode-only" alt="Foundry" width="900" />
   <img src="assets/banner-dark.png#gh-dark-mode-only" alt="Foundry" width="900" />
   <h1>Foundry</h1>
-  <p><strong>Six focused plugins that keep AI coding sessions planned, in scope, minimal and readable.</strong></p>
+  <p><strong>Prompts ask. Foundry enforces.</strong> Six small add-ons that keep your AI coding assistant clear, focused and on track.</p>
 </div>
 
 <p align="center"><strong>Available on</strong></p>
@@ -14,48 +14,61 @@
   </tr>
 </table>
 
-<p align="center"><a href="#install"><strong>Install</strong></a> · <a href="#why-foundry">Why Foundry?</a> · <a href="#the-plugins">The plugins</a> · <a href="#does-it-work">Does it work?</a> · <a href="#good-to-know">Good to know</a> · <a href="#support">Support</a></p>
+<p align="center"><a href="#install"><strong>Install</strong></a> · <a href="#where-to-start">Where to start</a> · <a href="#the-plugins">The plugins</a> · <a href="#does-it-work">Does it work?</a> · <a href="#good-to-know">Good to know</a> · <a href="#support">Support</a></p>
+
+Needs Claude Code 2.1.323+, [Node.js](https://nodejs.org) 22+ and Git. Inside Claude Code, try your first add-on in two lines:
+
+```text
+/plugin marketplace add V-Songbird/foundry
+/plugin install razor@foundry
+```
+
+Start a new chat, then run `claude plugin list` to see `razor`. Using [Codex](#codex) or [Antigravity](#antigravity)?
 
 ## Why Foundry?
 
-Most AI coding sessions fail in predictable ways. The assistant forgets yesterday's plan, opens wrong look-alike files, installs unrequested packages, edits files outside the task, or buries one-line fixes under walls of text.
+Asking an AI assistant to stay focused does not always stick. Over a long chat, it writes walls of text, overcomplicates simple requests or forgets your plan. It can also get lost in your folders or edit parts of your project you never asked it to touch.
 
-All-in-one prompt bundles try to fix everything with one giant instruction sheet. Foundry splits the job into six small, local plugins. Each owns one moment of a session, checks what code can verify, and stays quiet otherwise.
+Writing longer instructions only asks nicely. Foundry gives your AI six small, local add-ons. Each one solves one everyday frustration automatically and stays out of your way otherwise.
 
-<p align="center"><img src="assets/pipeline.svg" alt="Six failure modes, six focused plugins. Foreman plans, Anneal maps files, Razor trims additions, Collet guards scope, Hush shapes replies, and Mod Kit styles Claude UI." width="700" /></p>
+<p align="center"><img src="assets/pipeline.svg" alt="Six everyday problems, six focused add-ons. Foreman keeps your plan, Anneal maps files, Razor keeps changes small, Collet guards tasks, Hush clarifies replies, and Mod Kit styles Claude." width="700" /></p>
 
-*Illustrative workflow. Install any single plugin on its own, or combine the ones your project needs.*
+*Illustrative workflow. Install one add-on on its own, or combine the ones you need.*
 
-Claude Code is the primary host. Four plugins (`Foreman`, `Razor`, `Anneal` and `Collet`) also ship native packages for Codex and Antigravity from the exact same pinned commit. Every plugin runs locally with Node.js and Git: no cloud account, telemetry or external service.
+Claude Code is the main app. Four add-ons (`Foreman`, `Razor`, `Anneal`, `Collet`) also work in Codex and Antigravity. Everything runs on your own computer: no cloud account or tracking.
+
+## Where to start
+
+- **Start here (zero setup):** Install [Hush](https://github.com/V-Songbird/hush) on Claude Code for clear, readable answers that save tokens in long chats. Install [Razor](https://github.com/V-Songbird/razor) to stop the AI from overcomplicating simple requests (`Claude Code`, `Codex`, `Antigravity`). Want to try both ideas without installing anything? Copy the two text files in [Flint](https://github.com/V-Songbird/flint).
+- **As your project grows:** Add [Foreman](https://github.com/V-Songbird/foreman) so every new chat remembers your plan. Add [Collet](https://github.com/V-Songbird/collet) to keep each chat inside one task until it works. Add [Anneal](https://github.com/V-Songbird/anneal) when the AI gets lost in your folders or trusts outdated notes. All three work on `Claude Code`, `Codex` and `Antigravity`.
+- **Customizing Claude itself:** Add [Mod Kit](https://github.com/V-Songbird/mod-kit) on Claude Code if you build custom panels, bars or themes that match Claude's real look.
 
 ## The plugins
 
-| Plugin | Pain it solves | What sets it apart | Hosts |
+| Plugin | When to use it | What you get | Hosts |
 | --- | --- | --- | --- |
-| [Foreman](https://github.com/V-Songbird/foreman) | Every new session forgets the roadmap, dependencies and file context | Ranks open tasks in `ROADMAP.jsonl`, verifies file and line anchors before handoff, draws a live roadmap pane in Claude Code, and supports multi-agent acceptance | Claude Code, Codex and Antigravity |
-| [Hush](https://github.com/V-Songbird/hush) | Replies bury the outcome under narration and 50 KB test logs | Folds intermediate steps in the desktop app, trims passing test chatter without dropping errors, links files with line numbers, and adapts via `/hush:config` | Claude Code |
-| [Razor](https://github.com/V-Songbird/razor) | A five-line request snowballs into new dependencies and helper files | Blocks unapproved installs, imports and manifest edits across 6 ecosystems (`JS/TS`, `Python`, `Rust`, `Go`, `PHP`, `Ruby`), enforces per-turn file budgets, and audits unused packages | Claude Code, Codex and Antigravity |
-| [Anneal](https://github.com/V-Songbird/anneal) | The assistant guesses across duplicate file names while docs drift from code | Zero-model scanners map look-alike directories (`31k` vs `123k` chars read), mine past transcripts for repeated detours, check docs against code, and block hidden prompt-injection characters | Claude Code, Codex and Antigravity |
-| [Collet](https://github.com/V-Songbird/collet) | Sessions edit out-of-scope files, skip failing tests, or claim success early | Locks edits to one open task's file list, blocks `{ skip: true }` and weakened checks across 6 languages, and refuses to close until your acceptance command exits `0` | Claude Code, Codex and Antigravity |
-| [Mod Kit](https://github.com/V-Songbird/mod-kit) | Custom Claude Code panels, bands and themes look foreign or break across themes | 22 design rules and 19 reference pages measured on Claude Desktop `6.28899.6`, a loopback Desktop preview (`preview.mjs`) for controls and shaders, and a 10-point read-only `mod-auditor` | Claude Code |
-
-Want the writing voice and coding discipline in a session where you cannot install plugins? [Flint](https://github.com/V-Songbird/flint) packages both as two plain-text files.
+| [Hush](https://github.com/V-Songbird/hush) | AI replies feel like walls of text that are hard to follow | Clear, scannable answers showing what changed and what to do next, tuned to your preferred length, plus quieter long chats that save tokens | Claude Code |
+| [Razor](https://github.com/V-Songbird/razor) | Simple requests turn into bloated, overcomplicated code | Keeps changes small by reusing what your project already has, blocks unnecessary extras before they pile up, and lowers session cost | Claude Code, Codex and Antigravity |
+| [Foreman](https://github.com/V-Songbird/foreman) | Every new chat forgets your plan and what comes next | Keeps a live project plan beside your files, picks the next task with checked context, and shows a live task panel in Claude Code | Claude Code, Codex and Antigravity |
+| [Anneal](https://github.com/V-Songbird/anneal) | The AI gets lost in your folders or trusts outdated notes | Maps confusing areas so the AI finds the right files faster, flags outdated guides, and learns from past chats where it went in circles | Claude Code, Codex and Antigravity |
+| [Collet](https://github.com/V-Songbird/collet) | The AI edits unrelated parts of your app or says "done" too early | Locks each chat to one task with no setup files to copy, blocks shortcuts that hide failures, and waits until your check passes | Claude Code, Codex and Antigravity |
+| [Mod Kit](https://github.com/V-Songbird/mod-kit) | Custom Claude panels or themes look misaligned or clash in dark mode | Guides the AI with Claude's real colors and spacing, lets you preview your design locally, and catches common visual bugs before you use it | Claude Code |
 
 ## Does it work?
 
-Every behavior change is tested in isolated repositories with automatic gates and blind reader judges. On November 30, 2026, 504 Claude Code sessions ran on Opus 5.5 and Sonnet 5.5. They compared `Razor`, `Hush` and `Collet` against bare Claude Code, `Chisle` (`3.14.2`, `2f927e7`), `ponytail` (`5.3.3`, `ebd8654`) and `caveman` (`5.1.0`, `41d4d9a`):
+Every behavior change is tested in isolated repositories with automatic checks and blind reader judges. On November 30, 2026, 504 Claude Code sessions ran on Opus 5.5 and Sonnet 5.5. They compared `Razor`, `Hush` and `Collet` against bare Claude Code, `Chisle` (`3.14.2`, `2f927e7`), `ponytail` (`5.3.3`, `ebd8654`) and `caveman` (`5.1.0`, `41d4d9a`):
 
 <p align="center"><img src="assets/head-to-head.svg" alt="504 Claude Code sessions on Opus 5.5 and Sonnet 5.5. Compares Razor, Hush and Collet against Chisle, ponytail, caveman and bare Claude Code." width="700" /></p>
 
-- **Razor (`260` + `48` sessions):** led every setup on both models (`52/52` safe, `12/12` on uninstalled-package traps, `16/16` safeguards). It also wrote the fewest lines (`8.2` and `7.9`) at the lowest bill (`$0.129` and `$0.061`).
-- **Hush (`180` + `88` sessions):** ranked first on blind cold-read retelling (`100.0%` and `94.4%`) and cut prose `53%–57%`. It added file links (`94.4%–100%` vs `0%`), included `Next:` (`100%` vs `0%`), and beat bare Opus 5.5 on cost (`$0.260` vs `$0.271`).
-- **Collet (`64` sessions):** kept out-of-scope `package.json` untouched in `4/4` runs versus `0/16` across all four baselines. It also passed `4/4` skipped-test checks and cut Opus 5.5 harness bills by `30%–39%`.
+- **Razor (`260` + `48` sessions):** led every setup on both models (`52/52` safe, `12/12` on uninstalled-package traps, `16/16` safeguards). It also wrote the fewest lines (`8.2` and `7.9`) at the lowest cost (`$0.129` and `$0.061`).
+- **Hush (`180` + `88` sessions):** ranked first on blind reader clarity (`100.0%` and `94.4%`) and cut reply length `53%–57%`. It linked changed files (`94.4%–100%` vs `0%`), added `Next:` (`100%` vs `0%`), and lowered Opus 5.5 cost (`$0.260` vs `$0.271`).
+- **Collet (`64` sessions):** kept unrelated `package.json` untouched in `4/4` runs versus `0/16` across all four baselines. It also passed `4/4` skipped-test checks and cut Opus 5.5 session costs by `30%–39%`.
 
 **Trade-offs stay visible:** `Chisle` cost less than `Hush` on Opus 5.5 (`$0.225` vs `$0.260`). On Sonnet 5.5, `ponytail` scored `18/18` at `$0.097` (`Hush`: `17/18` at `$0.100`), and seven small jobs cost slightly more with `Razor`. `Foreman`, `Anneal` (`90` Opus 5.5 SDK sessions, `13/15` clean) and `Mod Kit` publish every batch and unmeasured host on `benchmarks.md`. Results vary between runs.
 
 ## Install
 
-Every host needs Node.js 22 or later and Git (`Foreman` needs Git 2.25 or later). Replace `foreman` or `razor` below with any plugin from the table above.
+Every app needs [Node.js](https://nodejs.org) 22 or later (runs the add-ons) and Git (tracks file changes; `Foreman` needs Git 2.25 or later). Replace `foreman` or `razor` below with any plugin from the table above.
 
 ### Claude Code
 
@@ -124,8 +137,8 @@ agy plugin install <path-to-clone>/razor
 | --- | --- |
 | Foundry itself has no runtime settings | Each plugin documents its own switches and defaults. |
 | Installs never auto-update | You choose when a new release enters your workflow. |
-| Antigravity installs copy the folder | Run `agy plugin install` again after pulling new submodules. |
-| One commit powers every host | Claude Code, Codex and Antigravity receive the exact same verified plugin commit. |
+| Antigravity installs copy the folder | Run `agy plugin install` again after pulling updates. |
+| One version powers every app | Claude Code, Codex and Antigravity run the exact same tested plugin code. |
 
 <details>
 <summary>Updating a clone or marketplace added before November 14, 2026</summary>
