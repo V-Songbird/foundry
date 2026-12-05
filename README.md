@@ -64,7 +64,7 @@ Every behavior change is tested in isolated repositories with automatic checks a
 - **Hush (`180` + `88` sessions):** ranked first on blind reader clarity (`100.0%` and `94.4%`) and cut reply length `53%–57%`. It linked changed files (`94.4%–100%` vs `0%`), added `Next:` (`100%` vs `0%`), and lowered Opus 5.5 cost (`$0.260` vs `$0.271`).
 - **Collet (`64` sessions):** kept unrelated `package.json` untouched in `4/4` runs versus `0/16` across all four baselines. It also passed `4/4` skipped-test checks and cut Opus 5.5 session costs by `30%–39%`.
 
-**Trade-offs stay visible:** `Chisle` cost less than `Hush` on Opus 5.5 (`$0.225` vs `$0.260`). On Sonnet 5.5, `ponytail` scored `18/18` at `$0.097` (`Hush`: `17/18` at `$0.100`), and seven small jobs cost slightly more with `Razor`. `Foreman`, `Anneal` (`90` Opus 5.5 SDK sessions, `13/15` clean) and `Mod Kit` publish every batch and unmeasured host on `benchmarks.md`. Results vary between runs.
+**Trade-offs stay visible:** `Chisle` cost less than `Hush` on Opus 5.5 (`$0.225` vs `$0.260`). On Sonnet 5.5, `ponytail` scored `18/18` at `$0.097` (`Hush`: `17/18` at `$0.100`), and seven small jobs cost slightly more with `Razor`. `Foreman`, `Anneal` (`90` Anthropic test-runner sessions on Opus 5.5, `13/15` clean) and `Mod Kit` publish every batch and unmeasured host on `benchmarks.md`. Results vary between runs.
 
 ## Install
 
