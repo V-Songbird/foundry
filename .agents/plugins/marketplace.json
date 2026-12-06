@@ -10,7 +10,7 @@
         "source": "url",
         "url": "https://github.com/V-Songbird/foreman.git",
         "ref": "main",
-        "sha": "07678c14a47038d85d5ced416d194d7818898032"
+        "sha": "f45b2cae97313e78750aa63fc052ea3b83576e70"
       },
       "policy": {
         "installation": "AVAILABLE",
@@ -24,7 +24,7 @@
         "source": "url",
         "url": "https://github.com/V-Songbird/razor.git",
         "ref": "main",
-        "sha": "4fd650add8108e66e8a23ece9bef9af08a457b21"
+        "sha": "0e7639b8a20cb2124a3e854f5f4f47d1431d26ea"
       },
       "policy": {
         "installation": "AVAILABLE",
@@ -38,7 +38,7 @@
         "source": "url",
         "url": "https://github.com/V-Songbird/anneal.git",
         "ref": "main",
-        "sha": "98daf9ff51cbc77575877e36e1a894106ef62dbe"
+        "sha": "15b908d28a0b27b40eab49cc5ed8900634076866"
       },
       "policy": {
         "installation": "AVAILABLE",
@@ -52,7 +52,7 @@
         "source": "url",
         "url": "https://github.com/V-Songbird/collet.git",
         "ref": "main",
-        "sha": "adf821fd9b9a507f5f7cb7129a1b3caca0380c79"
+        "sha": "fa9e0382529384dce594908200683bf5225d600a"
       },
       "policy": {
         "installation": "AVAILABLE",

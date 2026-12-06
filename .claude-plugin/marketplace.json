@@ -9,11 +9,11 @@
   "plugins": [
     {
       "name": "foreman",
-      "version": "4.7.4",
+      "version": "4.8.0",
       "source": {
         "source": "url",
         "url": "https://github.com/V-Songbird/foreman.git",
-        "sha": "07678c14a47038d85d5ced416d194d7818898032",
+        "sha": "f45b2cae97313e78750aa63fc052ea3b83576e70",
         "ref": "main"
       },
       "description": "Project continuity across chats for Claude Code, Codex and Antigravity: keeps your project roadmap beside your code, picks the next task with checked context, auto-archives old finished work, searches history, works in nested Git folders, and adds a live task panel in Claude Code.",
@@ -49,11 +49,11 @@
     },
     {
       "name": "hush",
-      "version": "2.12.0",
+      "version": "2.13.0",
       "source": {
         "source": "url",
         "url": "https://github.com/V-Songbird/hush.git",
-        "sha": "c015053bf774a356dcc8ff572c3050ec34d8bd8a",
+        "sha": "b44441783ba4af4831552c68e5ecf39fd4d08acf",
         "ref": "main"
       },
       "description": "Clear, scannable Claude Code answers tuned to your preferred length: shows what changed and what to do next, folds intermediate steps in Claude Desktop, and cuts token waste in long chats.",
@@ -87,11 +87,11 @@
     },
     {
       "name": "razor",
-      "version": "1.10.0",
+      "version": "1.11.0",
       "source": {
         "source": "url",
         "url": "https://github.com/V-Songbird/razor.git",
-        "sha": "4fd650add8108e66e8a23ece9bef9af08a457b21",
+        "sha": "0e7639b8a20cb2124a3e854f5f4f47d1431d26ea",
         "ref": "main"
       },
       "description": "Keep changes simple without bloated code or unnecessary extras: reuses what your project already has, catches unneeded packages and file sprawl before they pile up, and lowers session cost in Claude Code, Codex and Antigravity.",
@@ -127,11 +127,11 @@
     },
     {
       "name": "anneal",
-      "version": "0.10.1-alpha",
+      "version": "1.0.0",
       "source": {
         "source": "url",
         "url": "https://github.com/V-Songbird/anneal.git",
-        "sha": "98daf9ff51cbc77575877e36e1a894106ef62dbe",
+        "sha": "15b908d28a0b27b40eab49cc5ed8900634076866",
         "ref": "main"
       },
       "description": "Maps confusing folders, catches outdated docs and broken links, learns from past chats where the assistant got stuck, and blocks hidden characters across Claude Code, Codex and Antigravity.",
@@ -167,11 +167,11 @@
     },
     {
       "name": "collet",
-      "version": "0.8.8-alpha",
+      "version": "1.0.0",
       "source": {
         "source": "url",
         "url": "https://github.com/V-Songbird/collet.git",
-        "sha": "adf821fd9b9a507f5f7cb7129a1b3caca0380c79",
+        "sha": "fa9e0382529384dce594908200683bf5225d600a",
         "ref": "main"
       },
       "description": "Keeps your coding assistant inside one task with no setup files to copy: blocks stray edits and skipped tests live across Claude Code, Codex and Antigravity, links Foreman tasks, and waits until your check passes.",
@@ -205,11 +205,11 @@
     },
     {
       "name": "mod-kit",
-      "version": "0.5.0",
+      "version": "0.5.1",
       "source": {
         "source": "url",
         "url": "https://github.com/V-Songbird/mod-kit.git",
-        "sha": "f89e88c85ac3bc903285e34ec826d233abce3fbf",
+        "sha": "dedd78b2bbf1d52f6dc563acc49e0584b5709677",
         "ref": "main"
       },
       "description": "Build custom Claude Code panels, bars and themes that match Claude's real colors and spacing in light and dark mode, with a clean local preview and visual and code review before you use them.",
