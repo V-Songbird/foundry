@@ -25,6 +25,7 @@ const BOOLEAN_FLAGS = new Set([
   'list',
   'baseline',
   'refresh',
+  'worktree',
   'help',
   'h',
 ]);

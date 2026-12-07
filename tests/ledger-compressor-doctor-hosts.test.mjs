@@ -22,8 +22,8 @@ import {
   detectAntigravityReadTruncation,
   discoverAntigravityTranscripts,
 } from '../lib/doctor.mjs';
-import { FOUNDRY_ROOT, RULESET, SUBAGENT_RULESET } from '../lib/host-adapter.mjs';
-import { evaluateTaskVerification, openTask, resolveVerifyTimeoutMs } from '../lib/ledger.mjs';
+import { FOUNDRY_ROOT, resolveProjectRoot, RULESET, SUBAGENT_RULESET } from '../lib/host-adapter.mjs';
+import { evaluateTaskVerification, openTask, resolveLedgerRoot, resolveVerifyTimeoutMs } from '../lib/ledger.mjs';
 
 function makeTempDir(prefix = 'foundry-int-') {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -866,6 +866,139 @@ describe('Task 102 — updatedToolOutput spread, PostToolUseFailure + Codex exit
       else process.env.FOUNDRY_PLUGIN_DATA = prevData;
       rmSync(repo, { recursive: true, force: true });
       rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Task 103 — foundry task pick-batch --worktree disjoint validation, --git-common-dir ROADMAP resolution, and per-worktree task_id binding', () => {
+  it('rejects overlapping planned_touches before worktree creation, resolves primary ROADMAP.jsonl via git-common-dir, and binds each worktree to its own task_id without falling back to .at(-1)', () => {
+    const repo = makeTempDir('foundry-103-');
+    const dataDir = makeTempDir('foundry-103-data-');
+    const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+    const prevData = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+
+    try {
+      initGitRepo(repo);
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      writeFileSync(join(repo, '.gitignore'), '/ROADMAP.jsonl\n**/.claude/worktrees/\n');
+      writeFileSync(join(repo, 'src', 'alpha.js'), 'export const alpha = 1;\n');
+      writeFileSync(join(repo, 'src', 'beta.js'), 'export const beta = 1;\n');
+      writeFileSync(join(repo, 'src', 'gamma.js'), 'export const gamma = 1;\n');
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init wave repo'], { cwd: repo });
+
+      // Add 4 tasks in wave 1:
+      //  - 001 touches src/alpha.js
+      //  - 002 touches src/alpha.js (overlaps with 001!)
+      //  - 003 touches src/beta.js (disjoint!)
+      //  - 004 has empty planned_touches (unscoped -> must be excluded from --worktree!)
+      executeCli(
+        ['task', 'add', '--id', '001', '--wave', '1', '--title', 'Alpha feature', '--touches', 'src/alpha.js', '--verify', 'node -e "process.exit(0)"'],
+        repo
+      );
+      executeCli(
+        ['task', 'add', '--id', '002', '--wave', '1', '--title', 'Alpha conflicting', '--touches', 'src/alpha.js,src/gamma.js', '--verify', 'node -e "process.exit(0)"'],
+        repo
+      );
+      executeCli(
+        ['task', 'add', '--id', '003', '--wave', '1', '--title', 'Beta feature', '--touches', 'src/beta.js', '--verify', 'node -e "process.exit(0)"'],
+        repo
+      );
+      executeCli(
+        ['task', 'add', '--id', '004', '--wave', '1', '--title', 'Unscoped task', '--verify', 'node -e "process.exit(0)"'],
+        repo
+      );
+
+      // 1. Explicit overlapping `--ids 001,002` fails pre-validation with 0 worktrees provisioned
+      const rejected = executeCli(['task', 'pick-batch', '--worktree', '--ids', '001,002'], repo);
+      assert.equal(rejected.exitCode, 1);
+      assert.equal(rejected.payload.ok, false);
+      assert.equal(rejected.payload.code, 'OVERLAPPING_PLANNED_TOUCHES');
+      const wtBefore = execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repo, encoding: 'utf8' });
+      assert.equal((wtBefore.match(/^worktree /gm) || []).length, 1, 'failed validation must create 0 worktrees');
+
+      // 2. Automatic `pick-batch --worktree --wave 1` provisions disjoint 001 and 003, skipping 002 (overlap) and 004 (empty touches)
+      const provisioned = executeCli(['task', 'pick-batch', '--worktree', '--wave', '1'], repo);
+      assert.equal(provisioned.exitCode, 0);
+      assert.equal(provisioned.payload.ok, true);
+      assert.deepEqual(
+        provisioned.payload.worktrees.map((w) => w.task_id),
+        ['001', '003']
+      );
+      const skippedIds = provisioned.payload.skipped_conflicts.map((s) => s.id).sort();
+      assert.deepEqual(skippedIds, ['002', '004']);
+
+      const wt1 = provisioned.payload.worktrees[0].path;
+      const wt3 = provisioned.payload.worktrees[1].path;
+      assert.equal(existsSync(join(wt1, 'ROADMAP.jsonl')), false, 'ROADMAP.jsonl lives only in primary repo');
+
+      // 3. resolveProjectRoot stops at nested .claude/worktrees/task-001/.git instead of climbing to primary repo
+      assert.equal(resolveProjectRoot({ cwd: join(wt1, 'src') }, 'claude'), wt1);
+      assert.equal(resolveLedgerRoot(wt1).toLowerCase(), repo.toLowerCase());
+
+      // 4. openTask(wt1) resolves task 001 (NOT .at(-1) which is 003!) and openTask(wt3) resolves task 003
+      assert.equal(openTask(wt1)?.id, '001');
+      assert.equal(openTask(join(wt1, 'src'))?.id, '001');
+      assert.equal(openTask(wt3)?.id, '003');
+
+      // 5. pre-tool.mjs inside wt1 allows src/alpha.js (001 scope) and denies src/beta.js (003 scope!)
+      const wt1Allow = JSON.parse(
+        runHook(
+          'pre-tool.mjs',
+          'antigravity',
+          {
+            conversationId: 'c-wt1',
+            workspacePaths: [wt1],
+            toolCall: {
+              name: 'edit_file',
+              args: { Path: join(wt1, 'src', 'alpha.js'), Target: '1', Replacement: '10' },
+            },
+          },
+          env,
+          wt1
+        )
+      );
+      assert.equal(wt1Allow.decision, 'allow');
+
+      const wt1Deny = JSON.parse(
+        runHook(
+          'pre-tool.mjs',
+          'antigravity',
+          {
+            conversationId: 'c-wt1',
+            workspacePaths: [wt1],
+            toolCall: {
+              name: 'edit_file',
+              args: { Path: join(wt1, 'src', 'beta.js'), Target: '1', Replacement: '20' },
+            },
+          },
+          env,
+          wt1
+        )
+      );
+      assert.equal(wt1Deny.decision, 'deny');
+      assert.equal(JSON.parse(wt1Deny.reason).task_id, '001');
+
+      // 6. Edit and close task 001 with --commit from INSIDE wt1 while 003 stays in_progress in wt3!
+      writeFileSync(join(wt1, 'src', 'alpha.js'), 'export const alpha = 10;\n');
+      const closedWt1 = executeCli(['task', 'close', '--commit', 'feat: complete alpha in wt1'], wt1);
+      assert.equal(closedWt1.exitCode, 0);
+      assert.equal(closedWt1.payload.id, '001');
+      assert.equal(closedWt1.payload.commit.committed, true);
+
+      // After 001 closes, openTask(wt1) returns null (never bleeds over to still-open 003!), while openTask(wt3) is still 003
+      assert.equal(openTask(wt1), null, 'closed worktree must not inherit sibling in_progress task .at(-1)');
+      assert.equal(openTask(wt3)?.id, '003');
+
+      // Clean up worktrees before removing temp repo
+      execFileSync('git', ['worktree', 'remove', '--force', wt1], { cwd: repo });
+      execFileSync('git', ['worktree', 'remove', '--force', wt3], { cwd: repo });
+    } finally {
+      if (prevData === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevData;
+      rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 });
