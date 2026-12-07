@@ -20,6 +20,6 @@ Run `node "<foundry-root>/bin/foundry.mjs"` (or `foundry` on `PATH`). Every comm
 
 ## Overrides & Diagnostics
 
-- `foundry allow <check> --why "<reason>" [--file <rel>]` — audited `$PLUGIN_DATA` override (short ID or `<edition>.<id>`).
-- `foundry doctor [--hooks] [--strict-parity] [--refs] [--unused-deps] [--sessions] [--json]` — 3-host hook/cache parity, Markdown refs, unused deps, and session repeats.
-- `foundry verify [--id <id>] [--baseline] [--timeout-ms <ms>]` / `foundry impact <files>` — live or cached `base_head` baseline checks and callers/tests.
+- `foundry allow <check> --why "<reason>" [--file <rel>]` — audited `$PLUGIN_DATA` override (`<id>` or `<edition>.<id>`).
+- `foundry doctor [--hooks] [--strict-parity] [--refs] [--unused-deps] [--sessions] [--release [--online]] [--repo <dir>] [--json]` — 3-host parity, refs, unused deps, session repeats, and release gate.
+- `foundry verify [--id <id>] [--baseline] [--timeout-ms <ms>]` / `foundry impact <files>` — live/cached baseline checks and callers/tests.

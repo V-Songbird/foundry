@@ -53,6 +53,14 @@ agy plugin install <path-to-clone>
 agy plugin list
 ```
 
+### Upgrading from Foundry 1.x
+
+Foundry 2.0 replaces the five former `@foundry` tools with a single `foundry@foundry` package, and moves UI customization to standalone [Mod Kit](https://github.com/V-Songbird/mod-kit) (`mod-kit@mod-kit`). Remove any 1.x plugins (`razor`, `collet`, `foreman`, `anneal`, `hush`, `mod-kit`) from `@foundry` before or after installing Foundry 2.0 so legacy hooks do not run twice:
+
+- **Claude Code:** run `/plugin uninstall <name>@foundry` for each installed 1.x plugin, then `/plugin marketplace update foundry` and `/plugin install foundry@foundry`.
+- **Codex:** run `codex plugin remove <name>@foundry` for each installed 1.x plugin, then `codex plugin marketplace upgrade` and `codex plugin add foundry@foundry`.
+- **Antigravity:** run `agy plugin uninstall <name>` for each installed 1.x plugin, pull `<path-to-clone>`, and run `agy plugin install <path-to-clone>`.
+
 ## CLI reference
 
 Run `node <foundry-root>/bin/foundry.mjs` (or `foundry` when linked on `PATH`). All commands emit compact single-line JSON:
@@ -65,7 +73,7 @@ Run `node <foundry-root>/bin/foundry.mjs` (or `foundry` when linked on `PATH`). 
 | `foundry task widen --add <path> --why "<reason>"` | Record an audited scope widening on the active task |
 | `foundry task close [<id>] [--commit "<msg>"]` | Verify scope since `base_head`, 6-language checks, and `verify[]`, then seal `proof.tree_digest` |
 | `foundry allow <check> --why "<reason>" [--file <rel>]` | Persist an audited guardrail override in `$PLUGIN_DATA` (short ID or `<edition>.<id>`) |
-| `foundry doctor [--hooks] [--refs] [--unused-deps] [--sessions] [--json]` | Audit 3-host hook wiring, Markdown links/anchors, unused dependencies, and Antigravity `transcript_full.jsonl` evidence |
+| `foundry doctor [--hooks] [--refs] [--unused-deps] [--sessions] [--release [--online]] [--json]` | Audit 3-host hook wiring, Markdown links/anchors, unused dependencies, Antigravity `transcript_full.jsonl` evidence, and pre-release readiness |
 | `foundry verify` / `foundry impact <file>` | Run live anti-shortcut checks against `HEAD` or list direct callers and related tests |
 
 ## Development
@@ -75,6 +83,7 @@ Validate the test suite and all three host schemas from the repository root:
 ```shell
 node --test
 node bin/foundry.mjs doctor --hooks --json
+node bin/foundry.mjs doctor --release --json
 claude plugin validate --profile directory .
 agy plugin validate .
 ```

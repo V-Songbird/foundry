@@ -12,7 +12,7 @@ import {
   installedDeps,
   isExemptFileMeterPath,
 } from '../lib/dep-gates.mjs';
-import { FOUNDRY_ROOT, normalizeCall } from '../lib/host-adapter.mjs';
+import { FOUNDRY_ROOT, normalizeCall, turnKeyOf } from '../lib/host-adapter.mjs';
 import { checkUnicodeGuard, isInstructionFile } from '../lib/unicode-guard.mjs';
 
 function makeTempDir(prefix = 'foundry-gates-') {
@@ -377,6 +377,131 @@ describe('Fix #11 — unicode-guard full instruction file coverage', () => {
       assert.equal(isInstructionFile(join(repo, 'docs', 'guide.md'), repo), false);
     } finally {
       rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Task 106 — Antigravity full /brain/<id>/ file-meter exemption and turnKeyOf boundary precision', () => {
+  it('exempts all /brain/<conv-id>/ artifact paths while keeping ~/.gemini/antigravity/scratch/<app>/ metered', () => {
+    const convBase = 'C:\\Users\\Songbird\\.gemini\\antigravity\\brain\\e1f1a586-8c4b-42d9-903a-05f84c998eaf';
+    for (const sub of ['helper.mjs', 'plan.ts', 'media\\render.js', '.system_generated\\steps\\2\\probe.mjs', 'scratch\\s.mjs']) {
+      assert.equal(isExemptFileMeterPath(join(convBase, sub)), true, `Expected ${sub} in /brain/<id>/ to be exempt`);
+    }
+    const agApp = join(homedir(), '.gemini', 'antigravity', 'scratch', 'demo-app', 'index.js');
+    assert.equal(isExemptFileMeterPath(agApp), false);
+
+    const state = {};
+    const virtualRoot = makeNonTempDir('brain-exempt-');
+    const event = { conversationId: 'conv-106', invocationNum: 1 };
+    for (let i = 1; i <= 6; i++) {
+      const call = {
+        tool: 'Write',
+        cwd: virtualRoot,
+        input: { file_path: join(convBase, `artifact-${i}.mjs`), content: 'export const n = 1;\n' },
+      };
+      assert.equal(checkFileMeter(call, state, event, 'antigravity', virtualRoot), null);
+    }
+    assert.equal(state.turn, undefined, 'exempt /brain/<id>/ writes must not consume turn budget');
+  });
+
+  it('derives distinct Antigravity turn keys across repeated user replies and subagent wakeups while sharing keys within a turn', () => {
+    const dir = makeTempDir('foundry-ag-turn-');
+    try {
+      // 1. Explicit invocationNum (including 0) differentiates repeated "Autorizo" prompts
+      const inv0 = turnKeyOf({ invocationNum: 0, lastUserInput: 'Autorizo' }, 'antigravity');
+      const inv1 = turnKeyOf({ invocationNum: 1, lastUserInput: 'Autorizo' }, 'antigravity');
+      assert.notEqual(inv0, inv1);
+      assert.equal(inv0, 'ag-inv-0');
+
+      // 2. Transcript boundary tracking: repeated "Autorizo" across two USER_INPUT turns + intra-turn stability
+      const tp = join(dir, 'transcript.jsonl');
+      const appendRow = (obj) => writeFileSync(tp, `${JSON.stringify(obj)}\n`, { flag: 'a' });
+
+      appendRow({ step_index: 0, source: 'SYSTEM_SDK', type: 'SYSTEM_MESSAGE', content: 'sdk header' });
+      appendRow({ step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Autorizo' });
+      appendRow({ step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'write_file' }] });
+      const t1StepA = turnKeyOf({ transcriptPath: tp, lastUserInput: 'Autorizo' }, 'antigravity');
+
+      // Append tool results, SYSTEM_SDK ephemeral context, and a 2nd PLANNER_RESPONSE inside the SAME turn
+      appendRow({ step_index: 3, source: 'MODEL', type: 'GENERIC', content: 'Created file.' });
+      appendRow({ step_index: 4, source: 'SYSTEM_SDK', type: 'SYSTEM_MESSAGE', content: 'ephemeral sdk context' });
+      appendRow({ step_index: 5, source: 'SYSTEM_SDK', type: 'EPHEMERAL_MESSAGE', content: 'ephemeral reminder' });
+      appendRow({ step_index: 6, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'write_file' }] });
+      const t1StepB = turnKeyOf({ transcriptPath: tp, lastUserInput: 'Autorizo' }, 'antigravity');
+      assert.equal(t1StepA, t1StepB, 'all tool calls within the same turn must share identical turnKey');
+
+      // Turn 2: user replies "Autorizo" again -> must advance turnKey and reset file-meter budget!
+      appendRow({ step_index: 7, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Autorizo' });
+      appendRow({ step_index: 8, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'write_file' }] });
+      const t2StepA = turnKeyOf({ transcriptPath: tp, lastUserInput: 'Autorizo' }, 'antigravity');
+      assert.notEqual(t2StepA, t1StepA, 'repeated identical user reply in a new turn must produce a new turnKey');
+
+      // 3. Subagent / reactive wakeup without USER_INPUT (lastUserInput empty or stale)
+      const subTp = join(dir, 'subagent-transcript.jsonl');
+      const appendSub = (obj) => writeFileSync(subTp, `${JSON.stringify(obj)}\n`, { flag: 'a' });
+      appendSub({ step_index: 0, source: 'SYSTEM_SDK', type: 'SYSTEM_MESSAGE', content: 'init' });
+      appendSub({ step_index: 1, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content: '[Message] wakeup 1' });
+      appendSub({ step_index: 2, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [] });
+      const w1a = turnKeyOf({ transcriptPath: subTp, lastUserInput: '' }, 'antigravity');
+      appendSub({ step_index: 3, source: 'MODEL', type: 'GENERIC', content: 'ok' });
+      appendSub({ step_index: 4, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [] });
+      const w1b = turnKeyOf({ transcriptPath: subTp, lastUserInput: '' }, 'antigravity');
+      assert.notEqual(w1a, 'ag-turn-0', 'subagent wakeup must not fall back to constant ag-turn-0');
+      assert.equal(w1a, w1b);
+
+      // Second reactive wakeup arrives (e.g. background command notification)
+      appendSub({ step_index: 5, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content: '[Background task completed]' });
+      appendSub({ step_index: 6, source: 'MODEL', type: 'PLANNER_RESPONSE', tool_calls: [] });
+      const w2 = turnKeyOf({ transcriptPath: subTp, lastUserInput: '' }, 'antigravity');
+      assert.notEqual(w2, w1a, 'second subagent wakeup must receive a distinct turnKey');
+
+      // 4. End-to-end file-meter budget reset across two "Autorizo" turns
+      const meterTp = join(dir, 'meter-transcript.jsonl');
+      writeFileSync(meterTp, `${JSON.stringify({ step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Autorizo' })}\n`);
+      const state = {};
+      const virtualRoot = makeNonTempDir('ag-autorizo-');
+      for (let i = 1; i <= 4; i++) {
+        assert.equal(
+          checkFileMeter(
+            { tool: 'Write', cwd: virtualRoot, input: { file_path: join(virtualRoot, `t1-${i}.js`), content: '1;\n' } },
+            state,
+            { transcriptPath: meterTp, lastUserInput: 'Autorizo' },
+            'antigravity',
+            virtualRoot
+          ),
+          null
+        );
+      }
+      const fifthDeny = checkFileMeter(
+        { tool: 'Write', cwd: virtualRoot, input: { file_path: join(virtualRoot, 't1-5.js'), content: '5;\n' } },
+        state,
+        { transcriptPath: meterTp, lastUserInput: 'Autorizo' },
+        'antigravity',
+        virtualRoot
+      );
+      assert.equal(fifthDeny?.gate, 'file-meter');
+
+      // Next turn with identical "Autorizo" resets budget to 1..4 clean!
+      writeFileSync(
+        meterTp,
+        `${JSON.stringify({ step_index: 10, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Autorizo' })}\n`,
+        { flag: 'a' }
+      );
+      for (let i = 1; i <= 4; i++) {
+        assert.equal(
+          checkFileMeter(
+            { tool: 'Write', cwd: virtualRoot, input: { file_path: join(virtualRoot, `t2-${i}.js`), content: '1;\n' } },
+            state,
+            { transcriptPath: meterTp, lastUserInput: 'Autorizo' },
+            'antigravity',
+            virtualRoot
+          ),
+          null,
+          `Turn 2 file #${i} with repeated "Autorizo" must start with fresh turn budget`
+        );
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

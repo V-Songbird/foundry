@@ -24,6 +24,8 @@ const BOOLEAN_FLAGS = new Set([
   'refs',
   'unused-deps',
   'sessions',
+  'release',
+  'online',
   'strict-parity',
   'summary',
   'stats',
@@ -170,6 +172,8 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
       refs: Boolean(flags.refs),
       unusedDeps: Boolean(flags['unused-deps']),
       sessions: Boolean(flags.sessions),
+      release: Boolean(flags.release),
+      online: Boolean(flags.online),
       strictParity: Boolean(flags['strict-parity']),
     });
     return { exitCode: payload.ok === false ? 1 : 0, payload };

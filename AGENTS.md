@@ -17,7 +17,7 @@ Foundry 2.0 is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`, `
 | `lib/dep-gates.mjs` | Monorepo-unioned `installedDeps`, `dep-guard`, `manifest-guard`, `blankRegions`-backed `import-guard`, `file-meter`, and `auditUnusedDeps` |
 | `lib/compressor.mjs` | Claude Code `PostToolUse` output compressor, `PostToolUse` / `PostToolUseFailure` outcome unwrapping (`[[hush:exit=N]]`, `event.exit_code`), 128-bit `sha256` secret-screened sidecars, `PreCompact` summary |
 | `lib/ledger.mjs` | Single-ledger `ROADMAP.jsonl` engine: bakery lock, `base_head` sealing, `treeState`, `verify[]` step proofs, factual `loop-meter`, DAG/wave `pick-batch --worktree`, `safeCommitTask` |
-| `lib/doctor.mjs` | `foundry doctor` (`--hooks`, `--refs`, `--unused-deps`, `--sessions` on `transcript_full.jsonl`) and `foundry impact` |
+| `lib/doctor.mjs` | `foundry doctor` (`--hooks`, `--refs`, `--unused-deps`, `--sessions` on `transcript_full.jsonl`, `--release [--online]`) and `foundry impact` |
 | `bin/foundry.mjs` | Unified CLI entrypoint (`task`, `allow`, `doctor`, `verify`, `impact`) emitting single-line compact JSON |
 | `skills/foundry/SKILL.md` | Compact `<2 KB` CLI skill shared by Claude Code, Codex, and Antigravity |
 | `ROADMAP.jsonl` | Active single-ledger roadmap (local, gitignored) |
@@ -36,6 +36,7 @@ Foundry 2.0 is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`, `
 node --test
 node bin/foundry.mjs doctor --hooks --json
 node bin/foundry.mjs doctor --refs --json
+node bin/foundry.mjs doctor --release --json
 claude plugin validate --profile directory .
 agy plugin validate .
 ```

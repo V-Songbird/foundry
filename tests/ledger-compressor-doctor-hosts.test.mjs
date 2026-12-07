@@ -20,6 +20,7 @@ import {
 import {
   analyzeAntigravityTranscript,
   checkMarkdownRefs,
+  checkReleaseReadiness,
   computePackagedTreeDigest,
   detectAntigravityReadTruncation,
   discoverAntigravityTranscripts,
@@ -1730,6 +1731,321 @@ describe('Task 105 — Primary-to-worktree isolation, fail-closed WORKTREE_MISSI
       rmSync(fakeHome, { recursive: true, force: true });
       rmSync(pkgDir, { recursive: true, force: true });
       rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Task 106 — Deterministic pre-release readiness gate (foundry doctor --release [--online])', () => {
+  it('catches git hygiene/privacy leaks, missing .gitattributes/+x/CRLF, SemVer & local/remote tag collisions, unreferenced assets, missing SECURITY contact/PVR/About drift, and v1 coexistence/cache drift before passing clean', () => {
+    const repo = makeTempDir('foundry-106-rel-');
+    const bareOrigin = makeTempDir('foundry-106-origin-');
+    const fakeHome = makeTempDir('foundry-106-home-');
+    const pkgDir = makeTempDir('foundry-106-pkg-');
+
+    try {
+      // 0. Zero passive hook imports of doctor.mjs / checkReleaseReadiness
+      for (const hookName of readdirSync(join(FOUNDRY_ROOT, 'hooks')).filter((f) => f.endsWith('.mjs'))) {
+        const src = readFileSync(join(FOUNDRY_ROOT, 'hooks', hookName), 'utf8');
+        assert.doesNotMatch(src, /doctor\.mjs|checkReleaseReadiness/, `${hookName} must keep 0 passive release-gate tokens`);
+      }
+
+      execFileSync('git', ['init', '--bare', '-q', bareOrigin]);
+      initGitRepo(repo);
+      execFileSync('git', ['remote', 'add', 'origin', bareOrigin], { cwd: repo });
+
+      // Seed initial commit and push v0.5.2 tag to origin, then delete v0.5.2 locally to simulate unfetched remote tag!
+      mkdirSync(join(repo, '.claude-plugin'), { recursive: true });
+      mkdirSync(join(repo, 'bin'), { recursive: true });
+      mkdirSync(join(repo, 'scripts', 'git-hooks'), { recursive: true });
+      mkdirSync(join(repo, 'assets'), { recursive: true });
+      mkdirSync(join(repo, '.private'), { recursive: true });
+      mkdirSync(join(repo, 'docs', 'knowledge', 'private'), { recursive: true });
+
+      writeFileSync(
+        join(repo, '.claude-plugin', 'plugin.json'),
+        JSON.stringify({
+          name: 'sample-plugin',
+          version: '0.5.2',
+          description: 'Clean standalone sample plugin.',
+          homepage: 'https://github.com/V-Songbird/sample-plugin',
+          icon: './assets/icon-on-light.png',
+        })
+      );
+      writeFileSync(
+        join(repo, '.claude-plugin', 'marketplace.json'),
+        JSON.stringify({
+          name: 'sample-plugin',
+          version: '0.5.1', // deliberate mismatch!
+          plugins: [
+            {
+              name: 'sample-plugin',
+              source: './',
+              version: '0.5.2',
+              description: 'Clean standalone sample plugin.',
+              homepage: 'https://github.com/V-Songbird/sample-plugin',
+            },
+          ],
+        })
+      );
+      writeFileSync(join(repo, 'bin', 'sample.mjs'), '#!/usr/bin/env node\r\nconsole.log("hi");\r\n'); // CRLF + 100644 + no .gitattributes!
+      writeFileSync(join(repo, 'scripts', 'git-hooks', 'pre-commit'), '#!/usr/bin/env node\nprocess.exit(0);\n'); // 100644!
+      writeFileSync(join(repo, 'scripts', 'git-hooks', 'helper.js'), '#!/usr/bin/env node\nprocess.exit(0);\n'); // .js helper invoked via node -> NOT required 100755
+      writeFileSync(join(repo, 'assets', 'icon-on-light.png'), 'PNGDATA');
+      writeFileSync(join(repo, 'assets', 'orphan.svg'), '<svg/>');
+      // Adversarial false-match decoy references (`other-assets/orphan.svg` and `assets/orphan.svg.bak`) must NOT count as referencing `assets/orphan.svg`!
+      writeFileSync(
+        join(repo, 'README.md'),
+        '# Sample\n\nSee [Broken](missing-doc.md), decoy `other-assets/orphan.svg`, and `assets/orphan.svg.bak`.\n'
+      );
+      writeFileSync(
+        join(repo, 'SECURITY.md'),
+        '# Security\n\nReport via https://github.com/V-Songbird/sample-plugin/security/advisories/new or security@example.com.\n'
+      );
+      // Track private files & omit LICENSE!
+      writeFileSync(join(repo, 'ROADMAP.jsonl'), '{"_foreman_format":2}\n');
+      writeFileSync(join(repo, '.private', 'notes.md'), 'secret\n');
+      writeFileSync(join(repo, 'docs', 'knowledge', 'private', 'audit.md'), 'secret\n');
+
+      execFileSync('git', ['add', '-f', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'initial buggy commit'], { cwd: repo });
+      // Create annotated tag v0.5.2 on origin pointing to this first commit
+      execFileSync('git', ['tag', '-a', 'v0.5.2', '-m', 'release 0.5.2'], { cwd: repo });
+      execFileSync('git', ['push', '-q', 'origin', 'HEAD', '--tags'], { cwd: repo });
+
+      // Advance HEAD by 1 commit, delete local tag v0.5.2 (leaving it ONLY on origin!), and align version to 0.5.2 to test remote tag collision + dirty file
+      execFileSync('git', ['tag', '-d', 'v0.5.2'], { cwd: repo });
+      writeFileSync(
+        join(repo, '.claude-plugin', 'marketplace.json'),
+        JSON.stringify({
+          name: 'sample-plugin',
+          version: '0.5.2',
+          plugins: [{ name: 'sample-plugin', source: './', version: '0.5.1' }], // still mismatched!
+        })
+      );
+      execFileSync('git', ['add', '.claude-plugin/marketplace.json'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'second commit'], { cwd: repo });
+      writeFileSync(join(repo, 'untracked-dirty.txt'), 'dirty');
+
+      const failing = checkReleaseReadiness(repo, { home: fakeHome, pkgRoot: pkgDir });
+      assert.equal(failing.ok, false);
+      const codes = failing.findings.map((f) => `${f.code}:${f.file || f.tag || f.field || ''}`);
+      assert.ok(codes.some((c) => c.startsWith('DIRTY_WORKTREE:')), `expected DIRTY_WORKTREE, got ${codes}`);
+      assert.ok(codes.includes('TRACKED_PRIVATE_FILE:ROADMAP.jsonl'));
+      assert.ok(codes.includes('TRACKED_PRIVATE_FILE:.private/notes.md'));
+      assert.ok(codes.includes('TRACKED_PRIVATE_FILE:docs/knowledge/private/audit.md'));
+      assert.ok(codes.includes('MISSING_GITATTRIBUTES_LF:.gitattributes'));
+      assert.ok(codes.includes('SHEBANG_CRLF:bin/sample.mjs'));
+      assert.ok(codes.includes('EXEC_BIT_MISSING:bin/sample.mjs'));
+      assert.ok(codes.includes('EXEC_BIT_MISSING:scripts/git-hooks/pre-commit'));
+      assert.equal(
+        codes.includes('EXEC_BIT_MISSING:scripts/git-hooks/helper.js'),
+        false,
+        '.js helper under git-hooks invoked with node must not trigger EXEC_BIT_MISSING'
+      );
+      assert.ok(codes.some((c) => c.startsWith('VERSION_MISMATCH:')));
+      assert.ok(codes.includes('BROKEN_LINK:README.md'));
+      assert.ok(codes.includes('UNREFERENCED_ASSET:assets/orphan.svg'));
+      assert.equal(codes.includes('UNREFERENCED_ASSET:assets/icon-on-light.png'), false);
+      assert.ok(codes.includes('MISSING_RELEASE_FILE:LICENSE'));
+
+      // Fix manifest mismatch to 0.5.2 (matching remote tag v0.5.2 on origin!) and test --online remote tag collision + GitHub PVR/About drift!
+      rmSync(join(repo, 'untracked-dirty.txt'), { force: true });
+      writeFileSync(
+        join(repo, '.claude-plugin', 'marketplace.json'),
+        JSON.stringify({
+          name: 'sample-plugin',
+          version: '0.5.2',
+          plugins: [
+            {
+              name: 'sample-plugin',
+              source: './',
+              version: '0.5.2',
+              description: 'Clean standalone sample plugin.',
+              homepage: 'https://github.com/V-Songbird/sample-plugin',
+            },
+          ],
+        })
+      );
+      execFileSync('git', ['add', '.claude-plugin/marketplace.json'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'align 0.5.2'], { cwd: repo });
+      // Temporarily give origin a GitHub URL for slug parsing while testing mockGh; first verify ls-remote against real bareOrigin!
+      const remoteCollision = checkReleaseReadiness(repo, { online: true, home: fakeHome, pkgRoot: pkgDir });
+      assert.ok(
+        remoteCollision.findings.some((f) => f.code === 'VERSION_TAG_COLLISION' && f.source === 'origin' && f.tag === 'v0.5.2'),
+        `expected origin VERSION_TAG_COLLISION on unfetched v0.5.2, got ${JSON.stringify(remoteCollision.findings)}`
+      );
+
+      // Clean all local blockers, bump to 0.6.0, create an annotated tag v0.6.0 AT HEAD (must NOT collide!), and test online GitHub PVR + About checks via ghExec
+      execFileSync('git', ['rm', '-q', '--cached', 'ROADMAP.jsonl', '.private/notes.md', 'docs/knowledge/private/audit.md'], { cwd: repo });
+      execFileSync('git', ['rm', '-q', 'assets/orphan.svg'], { cwd: repo });
+      writeFileSync(join(repo, '.gitignore'), '/ROADMAP.jsonl\n/.private/\n/docs/knowledge/private/\n');
+      writeFileSync(join(repo, '.gitattributes'), '* text=auto eol=lf\n');
+      writeFileSync(join(repo, 'bin', 'sample.mjs'), '#!/usr/bin/env node\nconsole.log("hi");\n');
+      writeFileSync(join(repo, 'LICENSE'), 'MIT License\n');
+      writeFileSync(join(repo, 'README.md'), '# Sample\n\nClean README.\n');
+      writeFileSync(
+        join(repo, '.claude-plugin', 'plugin.json'),
+        JSON.stringify({
+          name: 'sample-plugin',
+          version: '0.6.0',
+          description: 'Clean standalone sample plugin.',
+          homepage: 'https://github.com/V-Songbird/sample-plugin',
+          icon: './assets/icon-on-light.png',
+        })
+      );
+      writeFileSync(
+        join(repo, '.claude-plugin', 'marketplace.json'),
+        JSON.stringify({
+          name: 'sample-plugin',
+          version: '0.6.0',
+          plugins: [
+            {
+              name: 'sample-plugin',
+              source: './',
+              version: '0.6.0',
+              description: 'Clean standalone sample plugin.',
+              homepage: 'https://github.com/V-Songbird/sample-plugin',
+            },
+          ],
+        })
+      );
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['update-index', '--chmod=+x', 'bin/sample.mjs', 'scripts/git-hooks/pre-commit'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'release 0.6.0 ready'], { cwd: repo });
+      // Annotated tag pointing AT HEAD must not trigger VERSION_TAG_COLLISION!
+      execFileSync('git', ['tag', '-a', 'v0.6.0', '-m', 'annotated at HEAD'], { cwd: repo });
+
+      // Offline release check passes 100% clean (`ok: true`)!
+      const cleanOffline = checkReleaseReadiness(repo, { home: fakeHome, pkgRoot: pkgDir });
+      assert.equal(cleanOffline.ok, true, `expected offline clean pass, got ${JSON.stringify(cleanOffline.findings)}`);
+
+      // Test --online GitHub PVR_DISABLED_NO_EMAIL + REMOTE_METADATA_MISMATCH using url.insteadOf -> local bareOrigin (0 network!)
+      execFileSync('git', ['remote', 'set-url', 'origin', 'https://github.com/V-Songbird/sample-plugin.git'], { cwd: repo });
+      execFileSync('git', ['config', `url.${bareOrigin.replace(/\\/g, '/')}.insteadOf`, 'https://github.com/V-Songbird/sample-plugin.git'], {
+        cwd: repo,
+      });
+      const onlineDrift = checkReleaseReadiness(repo, {
+        online: true,
+        home: fakeHome,
+        pkgRoot: pkgDir,
+        ghExec: (args) => {
+          if (String(args[1]).endsWith('/private-vulnerability-reporting')) return JSON.stringify({ enabled: false });
+          return JSON.stringify({ description: 'Stale v1 description', homepage: 'https://github.com/V-Songbird/old-home' });
+        },
+      });
+      assert.equal(onlineDrift.ok, false);
+      const onlineCodes = onlineDrift.findings.map((f) => `${f.code}:${f.field || f.file || ''}`);
+      assert.ok(onlineCodes.includes('PVR_DISABLED_NO_EMAIL:SECURITY.md'), `expected PVR_DISABLED_NO_EMAIL, got ${onlineCodes}`);
+      assert.ok(onlineCodes.includes('REMOTE_METADATA_MISMATCH:description'), `expected description mismatch, got ${onlineCodes}`);
+      assert.ok(onlineCodes.includes('REMOTE_METADATA_MISMATCH:homepage'), `expected homepage mismatch, got ${onlineCodes}`);
+
+      // Add real backup email to SECURITY.md and align remote GitHub About -> --online turns ok: true with PVR advisory!
+      writeFileSync(
+        join(repo, 'SECURITY.md'),
+        '# Security\n\nReport via https://github.com/V-Songbird/sample-plugin/security/advisories/new or security@tuta.com.\n'
+      );
+      execFileSync('git', ['add', 'SECURITY.md'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'add backup security email'], { cwd: repo });
+      execFileSync('git', ['tag', '-f', '-a', 'v0.6.0', '-m', 'annotated at new HEAD'], { cwd: repo });
+      const onlineClean = checkReleaseReadiness(repo, {
+        online: true,
+        home: fakeHome,
+        pkgRoot: pkgDir,
+        ghExec: (args) => {
+          if (String(args[1]).endsWith('/private-vulnerability-reporting')) return JSON.stringify({ enabled: false });
+          return JSON.stringify({
+            description: 'Clean standalone sample plugin.',
+            homepage: 'https://github.com/V-Songbird/sample-plugin',
+          });
+        },
+      });
+      assert.equal(onlineClean.ok, true, `expected online clean pass with backup email, got ${JSON.stringify(onlineClean.findings)}`);
+      assert.ok(onlineClean.advisories.some((a) => a.includes('private-vulnerability-reporting disabled')));
+
+      // Point origin URL at GitHub slug (disable ls-remote by testing after setting up bare push or testing ghExec with pushUrl; wait: keep origin as github URL only after testing ls-remote, or test ghExec by setting remote to github URL? No, ls-remote would hit network if origin is https://github.com/...!).
+      // Wait: instead of hitting network on ls-remote, test retired v1 coexistence & strict cache parity on pkgDir!
+      initGitRepo(pkgDir);
+      for (const rel of [
+        '.claude-plugin/plugin.json',
+        '.claude-plugin/marketplace.json',
+        '.codex-plugin/plugin.json',
+        '.agents/plugins/marketplace.json',
+        'plugin.json',
+        'hooks.json',
+        'hooks/hooks.json',
+        'hooks/codex-hooks.json',
+        'hooks/session-start.mjs',
+        'hooks/pre-tool.mjs',
+        'hooks/post-tool.mjs',
+        'hooks/subagent-start.mjs',
+        'hooks/pre-compact.mjs',
+        'hooks/stop.mjs',
+        'bin/foundry.mjs',
+        'skills/foundry/SKILL.md',
+        '.gitattributes',
+        'LICENSE',
+        'SECURITY.md',
+      ]) {
+        mkdirSync(join(pkgDir, rel, '..'), { recursive: true });
+        writeFileSync(join(pkgDir, rel), readFileSync(join(FOUNDRY_ROOT, rel)));
+      }
+      mkdirSync(join(pkgDir, 'assets'), { recursive: true });
+      for (const a of ['icon-on-light.png', 'icon-on-dark.png']) {
+        writeFileSync(join(pkgDir, 'assets', a), 'PNG');
+      }
+      writeFileSync(join(pkgDir, 'README.md'), '# Foundry\n\nSee [Security](SECURITY.md) and [License](LICENSE).\n');
+      execFileSync('git', ['add', '.'], { cwd: pkgDir });
+      execFileSync('git', ['update-index', '--chmod=+x', 'bin/foundry.mjs'], { cwd: pkgDir });
+      execFileSync('git', ['commit', '-q', '-m', 'foundry self pkg'], { cwd: pkgDir });
+
+      // Populate 3 host caches + retired v1 plugins (`razor`, `hush`, `foreman`) alongside foundry@2.0.0!
+      const claudeCache = join(fakeHome, '.claude', 'plugins', 'cache', 'foundry', 'foundry', '2.0.0');
+      const codexCache = join(fakeHome, '.codex', 'plugins', 'cache', 'foundry', 'foundry', '2.0.0');
+      const agCache = join(fakeHome, '.gemini', 'config', 'plugins', 'foundry');
+      const trackedPkgFiles = execFileSync('git', ['ls-files', '-z'], { cwd: pkgDir, encoding: 'utf8' })
+        .split('\0')
+        .filter(Boolean);
+      for (const dest of [claudeCache, codexCache, agCache]) {
+        for (const rel of trackedPkgFiles) {
+          mkdirSync(join(dest, rel, '..'), { recursive: true });
+          writeFileSync(join(dest, rel), readFileSync(join(pkgDir, rel)));
+        }
+      }
+      writeFileSync(
+        join(fakeHome, '.claude', 'plugins', 'installed_plugins.json'),
+        JSON.stringify({
+          plugins: {
+            'foundry@foundry': [{ version: '2.0.0', installPath: claudeCache }],
+            'razor@foundry': [{ version: '1.4.0' }],
+            'hush@foundry': [{ version: '1.14.0' }],
+          },
+        })
+      );
+      mkdirSync(join(fakeHome, '.codex', 'plugins', 'cache', 'foundry', 'foreman'), { recursive: true });
+      mkdirSync(join(fakeHome, '.gemini', 'config', 'plugins', 'collet'), { recursive: true });
+      writeFileSync(
+        join(fakeHome, '.gemini', 'config', 'plugins', 'collet', 'plugin.json'),
+        JSON.stringify({ name: 'collet', version: '1.0.0' })
+      );
+      writeFileSync(join(fakeHome, '.codex', 'config.toml'), `[projects.'${pkgDir}']\ntrust_level = "trusted"\n`);
+
+      // Retired v1 coexistence advisories appear across all 3 hosts while synced caches pass!
+      const selfSynced = runDoctor(pkgDir, { release: true, home: fakeHome, pkgRoot: pkgDir });
+      assert.equal(selfSynced.ok, true, `expected synced foundry self release check to pass, got ${JSON.stringify(selfSynced.release)}`);
+      assert.ok(selfSynced.release.advisories.some((a) => a.startsWith('claude:') && a.includes('hush, razor')));
+      assert.ok(selfSynced.release.advisories.some((a) => a.startsWith('codex:') && a.includes('foreman')));
+      assert.ok(selfSynced.release.advisories.some((a) => a.startsWith('antigravity:') && a.includes('collet')));
+
+      // Drift 1 file in Antigravity cache -> Foundry self release check MUST fail with CACHE_PARITY_DRIFT!
+      writeFileSync(join(agCache, 'README.md'), '# Drifted cache\n');
+      const selfDrifted = runDoctor(pkgDir, { release: true, home: fakeHome, pkgRoot: pkgDir });
+      assert.equal(selfDrifted.ok, false);
+      assert.ok(selfDrifted.release.findings.some((f) => f.code === 'CACHE_PARITY_DRIFT' && f.drifted_hosts.includes('antigravity')));
+    } finally {
+      rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(bareOrigin, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(fakeHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 });
