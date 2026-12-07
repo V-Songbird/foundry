@@ -500,6 +500,51 @@ describe('Task 106 — Antigravity full /brain/<id>/ file-meter exemption and tu
           `Turn 2 file #${i} with repeated "Autorizo" must start with fresh turn budget`
         );
       }
+
+      // 5. Intra-turn stability across >512 KB tool output growth (including >300 KB single-line GENERIC row)
+      //    AND conversationId-only resolution via ANTIGRAVITY_HOME when transcriptPath is omitted!
+      const prevAgHome = process.env.ANTIGRAVITY_HOME;
+      const fakeAgHome = join(dir, 'ag-home');
+      const convId = 'conv-106-large-turn';
+      const convLogDir = join(fakeAgHome, 'brain', convId, '.system_generated', 'logs');
+      mkdirSync(convLogDir, { recursive: true });
+      const convTp = join(convLogDir, 'transcript.jsonl');
+      process.env.ANTIGRAVITY_HOME = fakeAgHome;
+      try {
+        writeFileSync(
+          convTp,
+          `${JSON.stringify({ step_index: 1, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Autorizo' })}\n`
+        );
+        const keyStart = turnKeyOf({ conversationId: convId, lastUserInput: 'Autorizo' }, 'antigravity');
+        assert.match(keyStart, /^ag-turn-s1-b\d+$/, 'conversationId without transcriptPath must resolve brain transcript');
+
+        // Append >600 KB of tool outputs (including a 320 KB single line > 256 KB chunk size) inside the SAME turn
+        writeFileSync(
+          convTp,
+          `${JSON.stringify({ step_index: 2, source: 'MODEL', type: 'GENERIC', content: 'A'.repeat(320_000) })}\n`,
+          { flag: 'a' }
+        );
+        writeFileSync(
+          convTp,
+          `${JSON.stringify({ step_index: 3, source: 'MODEL', type: 'GENERIC', content: 'B'.repeat(320_000) })}\n`,
+          { flag: 'a' }
+        );
+        const keyMidGiantTurn = turnKeyOf({ conversationId: convId, lastUserInput: 'Autorizo' }, 'antigravity');
+        assert.equal(keyMidGiantTurn, keyStart, 'turnKey must not drift mid-turn when transcript exceeds 256 KB');
+
+        // New wakeup after >640 KB advances turnKey cleanly
+        writeFileSync(
+          convTp,
+          `${JSON.stringify({ step_index: 4, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', content: '[Message] wakeup' })}\n`,
+          { flag: 'a' }
+        );
+        const keyNextTurn = turnKeyOf({ conversationId: convId, lastUserInput: 'Autorizo' }, 'antigravity');
+        assert.notEqual(keyNextTurn, keyStart);
+        assert.match(keyNextTurn, /^ag-turn-s4-b\d+$/);
+      } finally {
+        if (prevAgHome === undefined) delete process.env.ANTIGRAVITY_HOME;
+        else process.env.ANTIGRAVITY_HOME = prevAgHome;
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

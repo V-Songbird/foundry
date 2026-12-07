@@ -1792,19 +1792,22 @@ describe('Task 106 — Deterministic pre-release readiness gate (foundry doctor 
       writeFileSync(join(repo, 'scripts', 'git-hooks', 'helper.js'), '#!/usr/bin/env node\nprocess.exit(0);\n'); // .js helper invoked via node -> NOT required 100755
       writeFileSync(join(repo, 'assets', 'icon-on-light.png'), 'PNGDATA');
       writeFileSync(join(repo, 'assets', 'orphan.svg'), '<svg/>');
-      // Adversarial false-match decoy references (`other-assets/orphan.svg` and `assets/orphan.svg.bak`) must NOT count as referencing `assets/orphan.svg`!
+      // Adversarial false-match decoy references (`other-assets/orphan.svg`, `skills/demo/assets/orphan.svg`, and `assets/orphan.svg.bak`) must NOT count as referencing `assets/orphan.svg`!
       writeFileSync(
         join(repo, 'README.md'),
-        '# Sample\n\nSee [Broken](missing-doc.md), decoy `other-assets/orphan.svg`, and `assets/orphan.svg.bak`.\n'
+        '# Sample\n\nSee [Broken](missing-doc.md), decoys `other-assets/orphan.svg`, `skills/demo/assets/orphan.svg`, `https://example.com/x/assets/orphan.svg`, and `assets/orphan.svg.bak`.\n'
       );
       writeFileSync(
         join(repo, 'SECURITY.md'),
         '# Security\n\nReport via https://github.com/V-Songbird/sample-plugin/security/advisories/new or security@example.com.\n'
       );
-      // Track private files & omit LICENSE!
+      // Track private files (including nested docs/a/b/private/), scoped .gitattributes that fails to cover bin/sample.mjs, & omit LICENSE!
+      mkdirSync(join(repo, 'docs', 'a', 'b', 'private'), { recursive: true });
+      writeFileSync(join(repo, '.gitattributes'), '*.md text eol=lf\n');
       writeFileSync(join(repo, 'ROADMAP.jsonl'), '{"_foreman_format":2}\n');
       writeFileSync(join(repo, '.private', 'notes.md'), 'secret\n');
       writeFileSync(join(repo, 'docs', 'knowledge', 'private', 'audit.md'), 'secret\n');
+      writeFileSync(join(repo, 'docs', 'a', 'b', 'private', 'deep.md'), 'secret\n');
 
       execFileSync('git', ['add', '-f', '.'], { cwd: repo });
       execFileSync('git', ['commit', '-q', '-m', 'initial buggy commit'], { cwd: repo });
@@ -1833,7 +1836,8 @@ describe('Task 106 — Deterministic pre-release readiness gate (foundry doctor 
       assert.ok(codes.includes('TRACKED_PRIVATE_FILE:ROADMAP.jsonl'));
       assert.ok(codes.includes('TRACKED_PRIVATE_FILE:.private/notes.md'));
       assert.ok(codes.includes('TRACKED_PRIVATE_FILE:docs/knowledge/private/audit.md'));
-      assert.ok(codes.includes('MISSING_GITATTRIBUTES_LF:.gitattributes'));
+      assert.ok(codes.includes('TRACKED_PRIVATE_FILE:docs/a/b/private/deep.md'));
+      assert.ok(codes.includes('MISSING_GITATTRIBUTES_LF:.gitattributes'), 'scoped *.md eol=lf must still flag unprotected bin/sample.mjs');
       assert.ok(codes.includes('SHEBANG_CRLF:bin/sample.mjs'));
       assert.ok(codes.includes('EXEC_BIT_MISSING:bin/sample.mjs'));
       assert.ok(codes.includes('EXEC_BIT_MISSING:scripts/git-hooks/pre-commit'));
@@ -1876,13 +1880,20 @@ describe('Task 106 — Deterministic pre-release readiness gate (foundry doctor 
       );
 
       // Clean all local blockers, bump to 0.6.0, create an annotated tag v0.6.0 AT HEAD (must NOT collide!), and test online GitHub PVR + About checks via ghExec
-      execFileSync('git', ['rm', '-q', '--cached', 'ROADMAP.jsonl', '.private/notes.md', 'docs/knowledge/private/audit.md'], { cwd: repo });
+      execFileSync(
+        'git',
+        ['rm', '-q', '--cached', 'ROADMAP.jsonl', '.private/notes.md', 'docs/knowledge/private/audit.md', 'docs/a/b/private/deep.md'],
+        { cwd: repo }
+      );
       execFileSync('git', ['rm', '-q', 'assets/orphan.svg'], { cwd: repo });
-      writeFileSync(join(repo, '.gitignore'), '/ROADMAP.jsonl\n/.private/\n/docs/knowledge/private/\n');
+      mkdirSync(join(repo, 'docs', 'sub'), { recursive: true });
+      writeFileSync(join(repo, 'assets', 'sub-diagram.svg'), '<svg/>');
+      writeFileSync(join(repo, 'docs', 'sub', 'diagram.md'), '# Diagram\n\n![Sub](../../assets/sub-diagram.svg)\n');
+      writeFileSync(join(repo, '.gitignore'), '/ROADMAP.jsonl\n/.private/\n/docs/**/private/\n');
       writeFileSync(join(repo, '.gitattributes'), '* text=auto eol=lf\n');
       writeFileSync(join(repo, 'bin', 'sample.mjs'), '#!/usr/bin/env node\nconsole.log("hi");\n');
       writeFileSync(join(repo, 'LICENSE'), 'MIT License\n');
-      writeFileSync(join(repo, 'README.md'), '# Sample\n\nClean README.\n');
+      writeFileSync(join(repo, 'README.md'), '# Sample\n\nClean README. See [Diagram](docs/sub/diagram.md).\n');
       writeFileSync(
         join(repo, '.claude-plugin', 'plugin.json'),
         JSON.stringify({
@@ -2015,32 +2026,65 @@ describe('Task 106 — Deterministic pre-release readiness gate (foundry doctor 
         join(fakeHome, '.claude', 'plugins', 'installed_plugins.json'),
         JSON.stringify({
           plugins: {
-            'foundry@foundry': [{ version: '2.0.0', installPath: claudeCache }],
+            'foundry@foundry': [{ version: '1.4.0' }, { version: '2.0.0', installPath: claudeCache }],
             'razor@foundry': [{ version: '1.4.0' }],
             'hush@foundry': [{ version: '1.14.0' }],
+            'anneal@foundry': [], // uninstalled empty entry must NOT trigger false advisory!
           },
         })
       );
       mkdirSync(join(fakeHome, '.codex', 'plugins', 'cache', 'foundry', 'foreman'), { recursive: true });
+      mkdirSync(join(fakeHome, '.codex', 'plugins', 'cache', 'foundry', 'razor'), { recursive: true }); // disabled in config.toml!
+      mkdirSync(join(fakeHome, '.codex', 'plugins', 'cache', 'foundry', 'anneal'), { recursive: true });
+      writeFileSync(join(fakeHome, '.codex', 'plugins', 'cache', 'foundry', 'anneal', '.orphaned_at'), '1'); // orphaned!
       mkdirSync(join(fakeHome, '.gemini', 'config', 'plugins', 'collet'), { recursive: true });
       writeFileSync(
         join(fakeHome, '.gemini', 'config', 'plugins', 'collet', 'plugin.json'),
         JSON.stringify({ name: 'collet', version: '1.0.0' })
       );
-      writeFileSync(join(fakeHome, '.codex', 'config.toml'), `[projects.'${pkgDir}']\ntrust_level = "trusted"\n`);
+      writeFileSync(
+        join(fakeHome, '.codex', 'config.toml'),
+        `[projects.'${pkgDir}']\ntrust_level = "trusted"\n[plugins."razor@foundry"]\nenabled = false\n`
+      );
 
-      // Retired v1 coexistence advisories appear across all 3 hosts while synced caches pass!
+      // Retired v1 coexistence advisories appear across all 3 hosts (excluding empty/disabled/orphaned entries) while synced caches pass!
       const selfSynced = runDoctor(pkgDir, { release: true, home: fakeHome, pkgRoot: pkgDir });
       assert.equal(selfSynced.ok, true, `expected synced foundry self release check to pass, got ${JSON.stringify(selfSynced.release)}`);
-      assert.ok(selfSynced.release.advisories.some((a) => a.startsWith('claude:') && a.includes('hush, razor')));
-      assert.ok(selfSynced.release.advisories.some((a) => a.startsWith('codex:') && a.includes('foreman')));
-      assert.ok(selfSynced.release.advisories.some((a) => a.startsWith('antigravity:') && a.includes('collet')));
+      assert.ok(selfSynced.release.advisories.some((a) => a.startsWith('claude:') && a.includes('(hush, razor)')));
+      assert.ok(selfSynced.release.advisories.some((a) => a.startsWith('codex:') && a.includes('(foreman)')));
+      assert.ok(selfSynced.release.advisories.some((a) => a.startsWith('antigravity:') && a.includes('(collet)')));
 
       // Drift 1 file in Antigravity cache -> Foundry self release check MUST fail with CACHE_PARITY_DRIFT!
       writeFileSync(join(agCache, 'README.md'), '# Drifted cache\n');
       const selfDrifted = runDoctor(pkgDir, { release: true, home: fakeHome, pkgRoot: pkgDir });
       assert.equal(selfDrifted.ok, false);
       assert.ok(selfDrifted.release.findings.some((f) => f.code === 'CACHE_PARITY_DRIFT' && f.drifted_hosts.includes('antigravity')));
+
+      // --online without origin remote fails with REMOTE_TAGS_UNREADABLE instead of silently skipping online checks!
+      const noOriginOnline = checkReleaseReadiness(pkgDir, { online: true, home: fakeHome, pkgRoot: repo });
+      assert.ok(noOriginOnline.findings.some((f) => f.code === 'REMOTE_TAGS_UNREADABLE'));
+
+      // safeCommitTask preserves git update-index --chmod=+x (100755) on Windows alongside content edits and leaves a clean index!
+      writeFileSync(join(pkgDir, 'bin', 'extra.mjs'), '#!/usr/bin/env node\nconsole.log("ok");\n');
+      execFileSync('git', ['add', 'bin/extra.mjs'], { cwd: pkgDir });
+      execFileSync('git', ['commit', '-q', '-m', 'add 100644 extra.mjs'], { cwd: pkgDir });
+      writeFileSync(join(pkgDir, '.gitignore'), '/ROADMAP.jsonl\n');
+      execFileSync('git', ['add', '.gitignore'], { cwd: pkgDir });
+      execFileSync('git', ['commit', '-q', '-m', 'ignore roadmap'], { cwd: pkgDir });
+      executeCli(
+        ['task', 'add', '--id', '201', '--title', 'Chmod safeCommit test', '--touches', 'bin/extra.mjs,README.md', '--verify', 'node -e "process.exit(0)"'],
+        pkgDir
+      );
+      executeCli(['task', 'start', '201'], pkgDir);
+      execFileSync('git', ['update-index', '--chmod=+x', 'bin/extra.mjs'], { cwd: pkgDir });
+      writeFileSync(join(pkgDir, 'README.md'), '# Foundry\n\nUpdated with +x preservation. See [Security](SECURITY.md) and [License](LICENSE).\n');
+      const closedChmod = executeCli(['task', 'close', '201', '--commit', 'chore: preserve +x in safeCommitTask'], pkgDir);
+      assert.equal(closedChmod.exitCode, 0);
+      assert.equal(closedChmod.payload.commit.committed, true);
+      const lsExtra = execFileSync('git', ['ls-tree', 'HEAD', 'bin/extra.mjs'], { cwd: pkgDir, encoding: 'utf8' }).trim();
+      assert.match(lsExtra, /^100755\s+blob\s+/, `safeCommitTask must commit 100755 mode, got: ${lsExtra}`);
+      const statusPostClose = execFileSync('git', ['status', '--porcelain'], { cwd: pkgDir, encoding: 'utf8' }).trim();
+      assert.equal(statusPostClose, '', `safeCommitTask must leave clean git index, got: ${statusPostClose}`);
     } finally {
       rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       rmSync(bareOrigin, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
