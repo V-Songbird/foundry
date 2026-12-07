@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "foundry",
-  "description": "Prompts ask. Foundry enforces. Six small add-ons for Claude Code (four also on Codex and Antigravity): Foreman remembers your plan, Hush keeps answers clear and quiet, Razor stops code bloat, Anneal maps confusing folders and checks docs, Collet locks each chat to one task, and Mod Kit matches Claude's real look.",
+  "description": "Stop babysitting your AI. Prompts ask nicely; Foundry's six local tools enforce the rules across Claude Code, Codex and Antigravity—cutting text walls, code bloat, lost plans and stray edits.",
   "owner": {
     "name": "Victor Villegas",
     "email": "victor.villegas@tuta.com"
@@ -16,7 +16,7 @@
         "sha": "f45b2cae97313e78750aa63fc052ea3b83576e70",
         "ref": "main"
       },
-      "description": "Project continuity across chats for Claude Code, Codex and Antigravity: keeps your project roadmap beside your code, picks the next task with checked context, auto-archives old finished work, searches history, works in nested Git folders, and adds a live task panel in Claude Code.",
+      "description": "Project continuity so you stop re-explaining your plan in every new chat: keeps a live roadmap beside your code, picks the next task with checked files across Claude Code, Codex and Antigravity, archives old tasks, and adds a live task panel in Claude Code.",
       "license": "MIT",
       "author": {
         "name": "Victor Villegas",
@@ -56,7 +56,7 @@
         "sha": "b44441783ba4af4831552c68e5ecf39fd4d08acf",
         "ref": "main"
       },
-      "description": "Clear, scannable Claude Code answers tuned to your preferred length: shows what changed and what to do next, folds intermediate steps in Claude Desktop, and cuts token waste in long chats.",
+      "description": "Turn walls of Claude Code text into one scannable answer at your chosen length—with bold outcome, clickable file links and Next:—while folding noisy progress steps in Claude Desktop.",
       "license": "MIT",
       "author": {
         "name": "Victor Villegas",
@@ -94,7 +94,7 @@
         "sha": "0e7639b8a20cb2124a3e854f5f4f47d1431d26ea",
         "ref": "main"
       },
-      "description": "Keep changes simple without bloated code or unnecessary extras: reuses what your project already has, catches unneeded packages and file sprawl before they pile up, and lowers session cost in Claude Code, Codex and Antigravity.",
+      "description": "Stop your AI from turning a four-line fix into three new files and a fake package: reuses built-in and existing project code, blocks unapproved packages early, and lowers session bills in Claude Code, Codex and Antigravity.",
       "license": "MIT",
       "author": {
         "name": "Victor Villegas",
@@ -134,7 +134,7 @@
         "sha": "15b908d28a0b27b40eab49cc5ed8900634076866",
         "ref": "main"
       },
-      "description": "Maps confusing folders, catches outdated docs and broken links, learns from past chats where the assistant got stuck, and blocks hidden characters across Claude Code, Codex and Antigravity.",
+      "description": "Stop your AI from getting lost in look-alike folders or trusting outdated docs: scans folders and broken links locally, spots where past chats got stuck, and blocks hidden characters across Claude Code, Codex and Antigravity.",
       "license": "MIT",
       "author": {
         "name": "Victor Villegas",
@@ -174,7 +174,7 @@
         "sha": "fa9e0382529384dce594908200683bf5225d600a",
         "ref": "main"
       },
-      "description": "Keeps your coding assistant inside one task with no setup files to copy: blocks stray edits and skipped tests live across Claude Code, Codex and Antigravity, links Foreman tasks, and waits until your check passes.",
+      "description": "Lock each coding chat inside one task until your test command passes: blocks out-of-scope edits and skipped tests live with zero setup files to copy across Claude Code, Codex and Antigravity.",
       "license": "MIT",
       "author": {
         "name": "Victor Villegas",
@@ -212,7 +212,7 @@
         "sha": "dedd78b2bbf1d52f6dc563acc49e0584b5709677",
         "ref": "main"
       },
-      "description": "Build custom Claude Code panels, bars and themes that match Claude's real colors and spacing in light and dark mode, with a clean local preview and visual and code review before you use them.",
+      "description": "Build custom Claude Code panels, bars and themes that actually fit light and dark mode—using Claude's real colors and spacing, a clean local Desktop preview, and a 10-point UI check.",
       "license": "MIT",
       "author": {
         "name": "Victor Villegas",
