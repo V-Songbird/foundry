@@ -24,9 +24,20 @@ import {
   detectAntigravityReadTruncation,
   discoverAntigravityTranscripts,
   inspectInstalledHosts,
+  runDoctor,
 } from '../lib/doctor.mjs';
-import { FOUNDRY_ROOT, resolveProjectRoot, RULESET, SUBAGENT_RULESET } from '../lib/host-adapter.mjs';
-import { evaluateTaskVerification, openTask, resolveLedgerRoot, resolveVerifyTimeoutMs } from '../lib/ledger.mjs';
+import { FOUNDRY_ROOT, isFoundryDisabled, repoHash, resolveProjectRoot, RULESET, SUBAGENT_RULESET } from '../lib/host-adapter.mjs';
+import {
+  checkRoadmapGuard,
+  evaluateLoopMeter,
+  evaluateTaskVerification,
+  openTask,
+  readEntries,
+  resolveLedgerRoot,
+  resolveTaskTargetRoot,
+  resolveVerifyTimeoutMs,
+} from '../lib/ledger.mjs';
+import { readProjectCheckSettings } from '../lib/code-checks.mjs';
 
 function makeTempDir(prefix = 'foundry-int-') {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -1134,6 +1145,430 @@ describe('Task 104 — Pull-only blob-SHA-cached foundry impact, 3-host SHA-256 
       assert.ok(codes.includes('CASE_MISMATCH:SRC/util.mjs'), `expected frontmatter CASE_MISMATCH, got ${codes}`);
       assert.ok(codes.includes('BROKEN_RELATED_FILE:src/missing.mjs'), `expected BROKEN_RELATED_FILE, got ${codes}`);
       assert.ok(codes.includes('CASE_MISMATCH:../readme.md#exact-title'), `expected link CASE_MISMATCH, got ${codes}`);
+    } finally {
+      if (prevData === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevData;
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(fakeHome, { recursive: true, force: true });
+      rmSync(pkgDir, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Task 105 — Primary-to-worktree isolation, fail-closed WORKTREE_MISSING, ledger-root propagation, loop-meter/CommonMark/impact precision, and Codex trust/strict-parity', () => {
+  it('isolates openTask(primaryRoot), resolves entry.worktree across close/status/verify with binding cleanup & WORKTREE_MISSING, and propagates resolveLedgerRoot across overrides/settings/off/baseline/roadmap-guard', () => {
+    const repo = makeTempDir('foundry-105-wt-');
+    const dataDir = makeTempDir('foundry-105-wt-data-');
+    const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+    const prevData = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+
+    try {
+      initGitRepo(repo);
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      writeFileSync(join(repo, '.gitignore'), '/ROADMAP.jsonl\n/.foundry/\n/.foundry.json\n/.foreman/\n**/.claude/worktrees/\n');
+      writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: 'wt-105', type: 'module' }));
+      writeFileSync(join(repo, 'src', 'alpha.js'), 'export const alpha = 1;\n');
+      writeFileSync(join(repo, 'src', 'beta.js'), 'export const beta = 1;\n');
+      writeFileSync(join(repo, 'src', 'orchestrator.js'), 'export const orch = 1;\n');
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init 105 repo'], { cwd: repo });
+
+      executeCli(
+        ['task', 'add', '--id', '001', '--wave', '1', '--title', 'Alpha wt', '--touches', 'src/alpha.js', '--verify', 'node -e "process.exit(0)"'],
+        repo
+      );
+      executeCli(
+        ['task', 'add', '--id', '002', '--wave', '1', '--title', 'Beta wt', '--touches', 'src/beta.js', '--verify', 'node -e "process.exit(0)"'],
+        repo
+      );
+
+      const batch = executeCli(['task', 'pick-batch', '--worktree', '--wave', '1'], repo);
+      assert.equal(batch.exitCode, 0);
+      const wt1 = batch.payload.worktrees[0].path;
+      const wt2 = batch.payload.worktrees[1].path;
+      const wt1BindingFile = join(dataDir, 'worktrees', `${repoHash(wt1)}.json`);
+      const wt2BindingFile = join(dataDir, 'worktrees', `${repoHash(wt2)}.json`);
+      assert.equal(existsSync(wt1BindingFile), true);
+      assert.equal(existsSync(wt2BindingFile), true);
+
+      // 1. openTask(primaryRoot) returns null (never contaminated by wt2's planned_touches via .at(-1))
+      assert.equal(openTask(repo), null);
+      assert.equal(openTask(wt1)?.id, '001');
+      assert.equal(openTask(wt2)?.id, '002');
+
+      // Orchestrator in primaryRoot is not blocked by wt2's scope
+      const primaryPreOut = JSON.parse(
+        runHook(
+          'pre-tool.mjs',
+          'antigravity',
+          {
+            conversationId: 'c-orch',
+            workspacePaths: [repo],
+            toolCall: {
+              name: 'edit_file',
+              args: { Path: join(repo, 'src', 'orchestrator.js'), Target: '1', Replacement: '2' },
+            },
+          },
+          env,
+          repo
+        )
+      );
+      assert.equal(primaryPreOut.decision, 'allow');
+
+      // 2. General `task status` from primaryRoot exposes active_task: null + worktree_tasks
+      writeFileSync(join(wt1, 'src', 'alpha.js'), 'export const alpha = 11;\n');
+      const generalStatus = executeCli(['task', 'status'], repo);
+      assert.equal(generalStatus.exitCode, 0);
+      assert.equal(generalStatus.payload.active_task, null);
+      assert.equal(generalStatus.payload.worktree_tasks.length, 2);
+      assert.deepEqual(generalStatus.payload.worktree_tasks[0].changed_files, ['src/alpha.js']);
+
+      // Targeted `task status --id 001` and `foundry verify --id 001` from primaryRoot inspect wt1
+      const status001 = executeCli(['task', 'status', '--id', '001'], repo);
+      assert.equal(status001.exitCode, 0);
+      assert.equal(status001.payload.active_task.id, '001');
+      assert.deepEqual(status001.payload.verification.changed_files, ['src/alpha.js']);
+
+      writeFileSync(join(wt1, 'src', 'beta.js'), 'export const beta = 999;\n');
+      const verify001OutScope = executeCli(['verify', '--id', '001'], repo);
+      assert.equal(verify001OutScope.exitCode, 1);
+      assert.equal(verify001OutScope.payload.scope.fires, true);
+      execFileSync('git', ['checkout', '--', 'src/beta.js'], { cwd: wt1 });
+
+      // 3. resolveLedgerRoot propagation: overrides, .foundry.json, .foundry/off, verify --baseline, checkRoadmapGuard
+      // (a) foundry allow in primaryRoot works in wt1
+      executeCli(['allow', 'scope', '--file', 'src/beta.js', '--why', 'cross-worktree override check'], repo);
+      writeFileSync(join(wt1, 'src', 'beta.js'), 'export const beta = 999;\n');
+      const verify001Allowed = executeCli(['verify', '--id', '001'], repo);
+      assert.equal(verify001Allowed.exitCode, 0);
+      assert.equal(verify001Allowed.payload.scope.fires, false);
+      execFileSync('git', ['checkout', '--', 'src/beta.js'], { cwd: wt1 });
+
+      // (b) untracked .foundry.json in primaryRoot falls back from wt1
+      writeFileSync(join(repo, '.foundry.json'), JSON.stringify({ removed_checks: ['js.no-skip'] }));
+      assert.deepEqual(readProjectCheckSettings(wt1).removed_checks, ['js.no-skip']);
+      rmSync(join(repo, '.foundry.json'), { force: true });
+
+      // (c) untracked .foundry/off in primaryRoot disables Foundry in wt1
+      mkdirSync(join(repo, '.foundry'), { recursive: true });
+      writeFileSync(join(repo, '.foundry', 'off'), '');
+      assert.equal(isFoundryDisabled(wt1), true);
+      rmSync(join(repo, '.foundry'), { recursive: true, force: true });
+      assert.equal(isFoundryDisabled(wt1), false);
+
+      // (d) baseline cache keyed by resolveLedgerRoot is shared between primaryRoot and wt1
+      const basePrimary = executeCli(['verify', '--baseline', '--cmd', 'node -e "process.exit(0)"'], repo);
+      assert.equal(basePrimary.exitCode, 0);
+      assert.equal(basePrimary.payload.baseline.steps[0].cached, false);
+      const baseFromWt1 = executeCli(['verify', '--baseline'], wt1);
+      assert.equal(baseFromWt1.exitCode, 0);
+      assert.equal(baseFromWt1.payload.baseline.steps[0].cached, true);
+
+      // (e) checkRoadmapGuard inside wt1 blocks direct edits to primaryRoot/.foreman/archive.jsonl
+      mkdirSync(join(repo, '.foreman'), { recursive: true });
+      writeFileSync(join(repo, '.foreman', 'archive.jsonl'), '{"_foreman_format":2}\n');
+      const archiveGuard = checkRoadmapGuard(
+        {
+          tool: 'Write',
+          rawTool: 'Write',
+          cwd: wt1,
+          input: { file_path: join(repo, '.foreman', 'archive.jsonl'), content: '{}' },
+        },
+        wt1
+      );
+      assert.equal(archiveGuard?.code, 'DIRECT_ROADMAP_EDIT_BLOCKED');
+
+      // 4. Closing task 001 from primaryRoot commits inside wt1 and deletes wt1's binding file in $PLUGIN_DATA/worktrees
+      const closed001 = executeCli(['task', 'close', '--id', '001', '--commit', 'feat: close 001 from primary'], repo);
+      assert.equal(closed001.exitCode, 0);
+      assert.equal(closed001.payload.commit.committed, true);
+      assert.equal(existsSync(wt1BindingFile), false, 'task close must remove worktree binding file');
+      const wt1Log = execFileSync('git', ['log', '-1', '--pretty=%s'], { cwd: wt1, encoding: 'utf8' }).trim();
+      assert.equal(wt1Log, 'feat: close 001 from primary');
+      execFileSync('git', ['worktree', 'remove', '--force', wt1], { cwd: repo });
+
+      // 5. Deleting wt2 on disk causes resolveTaskTargetRoot, status --id, verify --id, and close --id to fail closed with WORKTREE_MISSING and clean binding
+      execFileSync('git', ['worktree', 'remove', '--force', wt2], { cwd: repo });
+      rmSync(wt2, { recursive: true, force: true });
+      assert.equal(existsSync(wt2), false);
+      assert.equal(existsSync(wt2BindingFile), true);
+
+      const entry002 = readEntries(repo).find((e) => e.id === '002');
+      assert.throws(
+        () => resolveTaskTargetRoot(repo, entry002),
+        (err) => err?.code === 'WORKTREE_MISSING'
+      );
+      assert.equal(existsSync(wt2BindingFile), false, 'stale worktree detection must delete binding file');
+
+      for (const args of [
+        ['task', 'status', '--id', '002'],
+        ['verify', '--id', '002'],
+        ['task', 'close', '--id', '002'],
+      ]) {
+        const res = executeCli(args, repo);
+        assert.equal(res.exitCode, 1, `expected exitCode 1 for ${args.join(' ')}`);
+        assert.equal(res.payload.ok, false);
+        assert.equal(res.payload.code, 'WORKTREE_MISSING');
+      }
+      assert.equal(readEntries(repo).find((e) => e.id === '002')?.status, 'in_progress', 'missing worktree must never close against primaryRoot');
+    } finally {
+      if (prevData === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevData;
+      rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it('hardens evaluateLoopMeter step clearing & oscillation, fork SessionStart dedup, TaskOutput resp.task.output compression, CommonMark refs/fences/case paths, impact defaultCwd/missing errors, Codex trust advisory, and strict-parity', () => {
+    const repo = makeTempDir('foundry-105-prec-');
+    const fakeHome = makeTempDir('foundry-105-home-');
+    const pkgDir = makeTempDir('foundry-105-pkg-');
+    const dataDir = makeTempDir('foundry-105-prec-data-');
+    const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+    const prevData = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+
+    try {
+      // SKILL.md stays strictly < 2,048 bytes and documents --worktree, --baseline, --timeout-ms
+      const skillBuf = readFileSync(join(FOUNDRY_ROOT, 'skills', 'foundry', 'SKILL.md'));
+      assert.ok(skillBuf.byteLength < 2048, `SKILL.md must be <2048 bytes, got ${skillBuf.byteLength}`);
+      const skillText = skillBuf.toString('utf8');
+      for (const flag of ['--worktree', '--baseline', '--timeout-ms']) {
+        assert.ok(skillText.includes(flag), `SKILL.md missing ${flag}`);
+      }
+
+      initGitRepo(repo);
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      mkdirSync(join(repo, 'docs'), { recursive: true });
+      writeFileSync(join(repo, 'src', 'core.mjs'), 'export const core = () => 1;\n');
+      writeFileSync(join(repo, 'src', 'consumer.mjs'), "import { core } from './core.mjs';\nexport const use = () => core();\n");
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init prec'], { cwd: repo });
+
+      // 1. evaluateLoopMeter: narrowed prefix pass does NOT erase sibling test failures; full verify step pass clears step + prefix runs without wiping other verify steps
+      const task = {
+        id: '105-loop',
+        verify: ['node --test', 'node lint.mjs'],
+        base_head: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim(),
+      };
+      assert.equal(
+        evaluateLoopMeter(repo, {
+          task,
+          command: 'node --test broken.test.mjs',
+          ok: false,
+          exitCode: 1,
+          outputText: 'AssertionError: broken test 1',
+        }),
+        null
+      );
+      // Narrowed passing run `node --test ok.test.mjs` must NOT clear `node --test broken.test.mjs`
+      assert.equal(
+        evaluateLoopMeter(repo, {
+          task,
+          command: 'node --test ok.test.mjs',
+          ok: true,
+          exitCode: 0,
+        }),
+        null
+      );
+      const afterNarrowPass = evaluateLoopMeter(repo, {
+        task,
+        command: 'node --test broken.test.mjs',
+        ok: false,
+        exitCode: 1,
+        outputText: 'AssertionError: broken test 1',
+      });
+      assert.ok(afterNarrowPass, 'narrowed test pass must not wipe failing sibling test from failure_window');
+      assert.equal(JSON.parse(afterNarrowPass).pattern, 'A->A');
+
+      // Record failure on 2nd verify step `node lint.mjs`, then pass full 1st step `node --test`
+      evaluateLoopMeter(repo, {
+        task,
+        command: 'node lint.mjs',
+        ok: false,
+        exitCode: 1,
+        outputText: 'SyntaxError: lint failure',
+      });
+      evaluateLoopMeter(repo, {
+        task,
+        command: 'node --test',
+        ok: true,
+        exitCode: 0,
+      });
+      // `node --test broken.test.mjs` was cleared by full `node --test` pass (so single failure stays quiet), while `node lint.mjs` failure remained (so repeat fires A->A!)
+      assert.equal(
+        evaluateLoopMeter(repo, {
+          task,
+          command: 'node --test broken.test.mjs',
+          ok: false,
+          exitCode: 1,
+          outputText: 'AssertionError: broken test 1',
+        }),
+        null
+      );
+      const lintRepeat = evaluateLoopMeter(repo, {
+        task,
+        command: 'node lint.mjs',
+        ok: false,
+        exitCode: 1,
+        outputText: 'SyntaxError: lint failure',
+      });
+      assert.equal(JSON.parse(lintRepeat).pattern, 'A->A');
+
+      // evaluateLoopMeter A->B->A oscillation requires matching cmd OR error_fingerprint with win[n - 3]
+      const oscTask = { id: '105-osc', verify: [], base_head: task.base_head };
+      evaluateLoopMeter(repo, {
+        task: oscTask,
+        command: 'node one.mjs',
+        ok: false,
+        exitCode: 1,
+        outputText: 'TypeError: first distinct error',
+      });
+      writeFileSync(join(repo, 'src', 'core.mjs'), 'export const core = () => 2;\n'); // tree B
+      evaluateLoopMeter(repo, {
+        task: oscTask,
+        command: 'node two.mjs',
+        ok: false,
+        exitCode: 1,
+        outputText: 'RangeError: second distinct error',
+      });
+      writeFileSync(join(repo, 'src', 'core.mjs'), 'export const core = () => 1;\n'); // back to tree A
+      assert.equal(
+        evaluateLoopMeter(repo, {
+          task: oscTask,
+          command: 'node unrelated.mjs',
+          ok: false,
+          exitCode: 1,
+          outputText: 'URIError: third completely unrelated error',
+        }),
+        null,
+        'returning to tree A with unrelated command and unrelated error must not trigger false A->B->A'
+      );
+
+      // 2. SessionStart deduplicates RULESET on event.source === 'fork' when transcript already has RAZOR ACTIVE
+      const forkTranscript = join(repo, 'fork-session.jsonl');
+      writeFileSync(forkTranscript, `${JSON.stringify({ type: 'system', content: 'RAZOR ACTIVE\n...' })}\n`);
+      const forkOut = runHook(
+        'session-start.mjs',
+        'claude',
+        { cwd: repo, session_id: 's-fork', source: 'fork', transcript_path: forkTranscript },
+        env,
+        repo
+      );
+      assert.equal(forkOut, '', 'fork with RAZOR ACTIVE in transcript must skip re-injecting RULESET');
+      rmSync(forkTranscript, { force: true });
+
+      // 3. TaskOutput retro-compatible resp.task.output compression
+      const bigTaskOut = Array.from({ length: 180 }, (_, i) => `bg worker line ${i}: processed item_${i} ok`).join('\n');
+      const taskComp = runPostToolCompression('claude', {
+        session_id: 's-taskout-105',
+        tool_name: 'TaskOutput',
+        tool_input: { task_id: 'bg-42' },
+        tool_response: {
+          retrieval_status: 'success',
+          task: { task_id: 'bg-42', status: 'completed', output: bigTaskOut },
+        },
+      });
+      assert.ok(taskComp);
+      assert.equal(taskComp.hookSpecificOutput.updatedToolOutput.retrieval_status, 'success');
+      assert.equal(taskComp.hookSpecificOutput.updatedToolOutput.task.task_id, 'bg-42');
+      assert.ok(taskComp.hookSpecificOutput.updatedToolOutput.task.output.length < bigTaskOut.length);
+      removeSessionSidecars('s-taskout-105');
+
+      // 4. checkMarkdownRefs: CommonMark 4-backtick outer fences, inline code spans, and full relative CASE_MISMATCH into own dir
+      writeFileSync(join(repo, 'docs', 'guide.md'), '# Real Heading\n\n````markdown\n# Fake Fence Heading\n```js\n// [fake](nope.md)\n```\nStill inside 4-backtick fence: [also-fake](nope2.md)\n````\n');
+      writeFileSync(
+        join(repo, 'docs', 'intro.md'),
+        [
+          '# Intro',
+          '',
+          'Inline spans: `[fake-inline](missing1.md)` and `` `[nested-inline](missing2.md)` `` and `<a href="missing3.md">x</a>`.',
+          'Single-line triple backtick inline: ```[inline-triple](missing4.md)```.',
+          'Fence mismatch test:',
+          '~~~~text',
+          '```',
+          '[inside-tilde-fence](missing5.md)',
+          '~~~~',
+          'Valid anchor after 4-tick fence: [Guide](guide.md#real-heading).',
+          'Fake anchor inside 4-tick fence must fail: [Fake](guide.md#fake-fence-heading).',
+          'Code label on real broken link must fire: [`brokenCode()`](does-not-exist.md).',
+          'Case mismatch back into own directory: [GuideWrongDir](../DOCS/guide.md).',
+        ].join('\n')
+      );
+      const mdRes = checkMarkdownRefs(repo);
+      assert.equal(mdRes.ok, false);
+      assert.equal(
+        mdRes.findings.some((f) => /missing[1-5]\.md|nope/.test(f.target || f.message)),
+        false,
+        `fenced and inline-code links must be ignored, got ${JSON.stringify(mdRes.findings)}`
+      );
+      assert.ok(mdRes.findings.some((f) => f.code === 'BROKEN_ANCHOR' && f.message.includes('#fake-fence-heading')));
+      assert.ok(mdRes.findings.some((f) => f.code === 'BROKEN_LINK' && f.target === 'does-not-exist.md'));
+      const ownDirCase = mdRes.findings.find((f) => f.code === 'CASE_MISMATCH' && f.target === '../DOCS/guide.md');
+      assert.ok(ownDirCase, 'expected CASE_MISMATCH for ../DOCS/guide.md');
+      assert.equal(ownDirCase.expected, '../docs/guide.md', 'expected full relative path ../docs/guide.md');
+
+      // 5. foundry impact resolves relative to defaultCwd and returns ok: false on missing files
+      const impSubdir = executeCli(['impact', 'core.mjs'], join(repo, 'src'));
+      assert.equal(impSubdir.exitCode, 0);
+      assert.equal(impSubdir.payload.ok, true);
+      assert.equal(impSubdir.payload.target, 'src/core.mjs');
+      assert.ok(impSubdir.payload.direct_callers.includes('src/consumer.mjs'));
+
+      const impMissing = executeCli(['impact', 'does-not-exist.mjs'], join(repo, 'src'));
+      assert.equal(impMissing.exitCode, 1);
+      assert.equal(impMissing.payload.ok, false);
+      assert.equal(impMissing.payload.code, 'TARGET_NOT_FOUND');
+
+      // 6. Codex trust_level = "trusted" advisory + doctor --strict-parity opt-in
+      initGitRepo(pkgDir);
+      for (const rel of [
+        '.claude-plugin/plugin.json',
+        '.claude-plugin/marketplace.json',
+        '.codex-plugin/plugin.json',
+        '.agents/plugins/marketplace.json',
+        'plugin.json',
+        'hooks.json',
+        'hooks/hooks.json',
+        'hooks/codex-hooks.json',
+        'hooks/session-start.mjs',
+        'hooks/pre-tool.mjs',
+        'hooks/post-tool.mjs',
+        'hooks/subagent-start.mjs',
+        'hooks/pre-compact.mjs',
+        'hooks/stop.mjs',
+        'bin/foundry.mjs',
+        'skills/foundry/SKILL.md',
+      ]) {
+        mkdirSync(join(pkgDir, rel, '..'), { recursive: true });
+        writeFileSync(join(pkgDir, rel), readFileSync(join(FOUNDRY_ROOT, rel)));
+      }
+      execFileSync('git', ['add', '.'], { cwd: pkgDir });
+      execFileSync('git', ['commit', '-q', '-m', 'pkg 105'], { cwd: pkgDir });
+
+      const codexDir = join(fakeHome, '.codex');
+      const codexCache = join(codexDir, 'plugins', 'cache', 'foundry', 'foundry', '2.0.0');
+      mkdirSync(codexCache, { recursive: true });
+      writeFileSync(join(codexDir, 'config.toml'), '[projects.\'V:\\\\projects\\\\other\']\ntrust_level = "trusted"\n');
+      writeFileSync(join(codexCache, 'plugin.json'), 'drifted');
+
+      // Untrusted project + drifted cache: default ok is true, project_trusted is false, advisories warn; strictParity makes ok false
+      const docDefault = runDoctor(repo, { hooks: true, home: fakeHome, pkgRoot: pkgDir });
+      assert.equal(docDefault.ok, true);
+      assert.equal(docDefault.hosts.codex.project_trusted, false);
+      assert.ok(docDefault.advisories.some((a) => a.includes('trust_level = "trusted"')));
+      assert.equal(docDefault.cache_parity.exact_parity, false);
+
+      const docStrict = runDoctor(repo, { hooks: true, strictParity: true, home: fakeHome, pkgRoot: pkgDir });
+      assert.equal(docStrict.ok, false);
+
+      // Trust repo in config.toml -> project_trusted becomes true and trust advisory clears
+      writeFileSync(join(codexDir, 'config.toml'), `[projects.'${repo}']\ntrust_level = "trusted"\n`);
+      const docTrusted = runDoctor(repo, { hooks: true, home: fakeHome, pkgRoot: pkgDir });
+      assert.equal(docTrusted.hosts.codex.project_trusted, true);
+      assert.equal(docTrusted.advisories.some((a) => a.includes('trust_level = "trusted"')), false);
     } finally {
       if (prevData === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
       else process.env.FOUNDRY_PLUGIN_DATA = prevData;

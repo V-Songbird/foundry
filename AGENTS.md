@@ -15,8 +15,8 @@ Foundry 2.0 is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`, `
 | `lib/unicode-guard.mjs` | Invisible-Unicode guard across `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `*.local.md`, `*.override.md`, `.github/copilot-instructions.md`, and host rule directories |
 | `lib/code-checks.mjs`, `catalogue/*.json` | Static 6-language anti-shortcut checks (`0` dynamic `import()`), `blankRegions`, `checkDeletedTests` against `HEAD`, scope guard, and `$PLUGIN_DATA` overrides |
 | `lib/dep-gates.mjs` | Monorepo-unioned `installedDeps`, `dep-guard`, `manifest-guard`, `blankRegions`-backed `import-guard`, `file-meter`, and `auditUnusedDeps` |
-| `lib/compressor.mjs` | Claude Code `PostToolUse` output compressor, 128-bit `sha256` secret-screened sidecars, `[[hush:exit=N]]` / `event.exit_code` unwrapping, `PreCompact` summary |
-| `lib/ledger.mjs` | Single-ledger `ROADMAP.jsonl` engine: bakery lock, `base_head` sealing, `treeState`, `verify[]` step proofs, DAG/wave `pick-batch`, `safeCommitTask` |
+| `lib/compressor.mjs` | Claude Code `PostToolUse` output compressor, `PostToolUse` / `PostToolUseFailure` outcome unwrapping (`[[hush:exit=N]]`, `event.exit_code`), 128-bit `sha256` secret-screened sidecars, `PreCompact` summary |
+| `lib/ledger.mjs` | Single-ledger `ROADMAP.jsonl` engine: bakery lock, `base_head` sealing, `treeState`, `verify[]` step proofs, factual `loop-meter`, DAG/wave `pick-batch --worktree`, `safeCommitTask` |
 | `lib/doctor.mjs` | `foundry doctor` (`--hooks`, `--refs`, `--unused-deps`, `--sessions` on `transcript_full.jsonl`) and `foundry impact` |
 | `bin/foundry.mjs` | Unified CLI entrypoint (`task`, `allow`, `doctor`, `verify`, `impact`) emitting single-line compact JSON |
 | `skills/foundry/SKILL.md` | Compact `<2 KB` CLI skill shared by Claude Code, Codex, and Antigravity |

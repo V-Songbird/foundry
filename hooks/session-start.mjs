@@ -58,7 +58,8 @@ function main() {
       event.conversationId !== event.rootConversationId;
 
     const skipRuleset =
-      settingOff('RULESET') || (event.source === 'resume' && transcriptHasRazorActive(event));
+      settingOff('RULESET') ||
+      ((event.source === 'resume' || event.source === 'fork') && transcriptHasRazorActive(event));
 
     const blocks = [];
     if (isAntigravitySubagent) {

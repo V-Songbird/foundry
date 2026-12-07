@@ -7,7 +7,11 @@ import { resolveProjectRoot } from '../lib/host-adapter.mjs';
 import {
   evaluateBaselineVerification,
   evaluateTaskVerification,
+  formatOpenTaskEntry,
   openTask,
+  readEntries,
+  resolveLedgerRoot,
+  resolveTaskTargetRoot,
   resolveVerifyTimeoutMs,
   runTaskCommand,
   splitVerifySteps,
@@ -19,6 +23,7 @@ const BOOLEAN_FLAGS = new Set([
   'refs',
   'unused-deps',
   'sessions',
+  'strict-parity',
   'summary',
   'stats',
   'no-run',
@@ -139,19 +144,51 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
       refs: Boolean(flags.refs),
       unusedDeps: Boolean(flags['unused-deps']),
       sessions: Boolean(flags.sessions),
+      strictParity: Boolean(flags['strict-parity']),
     });
     return { exitCode: payload.ok === false ? 1 : 0, payload };
   }
 
   if (cmd === 'verify') {
-    const task = openTask(root);
+    const ledgerRoot = resolveLedgerRoot(root);
+    const requestedId = String(flags.id ?? rest[0] ?? '').trim();
+    let task;
+    if (requestedId) {
+      const rawEntry = readEntries(ledgerRoot).find((e) => String(e.id) === requestedId);
+      if (!rawEntry) throw new Error(`Entry ${requestedId} not found in ROADMAP.jsonl`);
+      task = formatOpenTaskEntry(rawEntry);
+    } else {
+      task = openTask(root);
+    }
+
+    let targetRoot = root;
+    if (task) {
+      try {
+        targetRoot = resolveTaskTargetRoot(ledgerRoot, task, root);
+      } catch (err) {
+        if (err?.code === 'WORKTREE_MISSING') {
+          return {
+            exitCode: 1,
+            payload: {
+              ok: false,
+              code: 'WORKTREE_MISSING',
+              id: task.id,
+              worktree: err.worktree,
+              error: err.message,
+            },
+          };
+        }
+        throw err;
+      }
+    }
+
     const baseRef = String(flags.base || task?.base_head || 'HEAD');
     const timeoutMs = resolveVerifyTimeoutMs(flags['timeout-ms']);
-    const code = liveCodeChecks({ root, baseRef });
-    const scope = task ? checkLiveScope({ root, task }) : { fires: false };
-    const verification = task ? evaluateTaskVerification(root, task) : null;
+    const code = liveCodeChecks({ root: targetRoot, baseRef });
+    const scope = task ? checkLiveScope({ root: targetRoot, task }) : { fires: false };
+    const verification = task ? evaluateTaskVerification(targetRoot, task) : null;
     const baseline = flags.baseline
-      ? evaluateBaselineVerification(root, {
+      ? evaluateBaselineVerification(targetRoot, {
           baseRef,
           commands: flags.cmd ?? flags.verify ? splitVerifySteps(flags.cmd ?? flags.verify) : (task?.verify ?? []),
           timeoutMs,
@@ -170,6 +207,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
         active_task: task
           ? {
               id: task.id,
+              ...(task.worktree ? { worktree: task.worktree } : {}),
               steps: verification.steps,
               all_verified: verification.allVerified,
             }
@@ -187,8 +225,9 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
       .map((s) => s.trim())
       .filter(Boolean);
     if (!targets.length) throw new UsageError('foundry impact requires <files>');
-    const payload = computeImpact(root, targets);
-    return { exitCode: 0, payload };
+    const targetCwd = flags.repo || flags.cwd ? root : resolve(defaultCwd);
+    const payload = computeImpact(root, targets, { cwd: targetCwd });
+    return { exitCode: payload.ok === false ? 1 : 0, payload };
   }
 
   throw new UsageError(`Unknown command '${cmd}'. Expected task|allow|doctor|verify|impact.`);
