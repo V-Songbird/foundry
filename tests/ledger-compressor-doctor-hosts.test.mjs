@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -1920,6 +1920,8 @@ describe('Task 106 — Deterministic pre-release readiness gate (foundry doctor 
           ],
         })
       );
+      chmodSync(join(repo, 'bin', 'sample.mjs'), 0o755);
+      chmodSync(join(repo, 'scripts', 'git-hooks', 'pre-commit'), 0o755);
       execFileSync('git', ['add', '.'], { cwd: repo });
       execFileSync('git', ['update-index', '--chmod=+x', 'bin/sample.mjs', 'scripts/git-hooks/pre-commit'], { cwd: repo });
       execFileSync('git', ['commit', '-q', '-m', 'release 0.6.0 ready'], { cwd: repo });
@@ -2005,6 +2007,7 @@ describe('Task 106 — Deterministic pre-release readiness gate (foundry doctor 
         writeFileSync(join(pkgDir, 'assets', a), 'PNG');
       }
       writeFileSync(join(pkgDir, 'README.md'), '# Foundry\n\nSee [Security](SECURITY.md) and [License](LICENSE).\n');
+      chmodSync(join(pkgDir, 'bin', 'foundry.mjs'), 0o755);
       execFileSync('git', ['add', '.'], { cwd: pkgDir });
       execFileSync('git', ['update-index', '--chmod=+x', 'bin/foundry.mjs'], { cwd: pkgDir });
       execFileSync('git', ['commit', '-q', '-m', 'foundry self pkg'], { cwd: pkgDir });
