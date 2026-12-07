@@ -5,54 +5,10 @@
   },
   "plugins": [
     {
-      "name": "foreman",
+      "name": "foundry",
       "source": {
-        "source": "url",
-        "url": "https://github.com/V-Songbird/foreman.git",
-        "ref": "main",
-        "sha": "a7cf78e1e7e3bb5e68be4e8b015f930be76c39ba"
-      },
-      "policy": {
-        "installation": "AVAILABLE",
-        "authentication": "ON_INSTALL"
-      },
-      "category": "Productivity"
-    },
-    {
-      "name": "razor",
-      "source": {
-        "source": "url",
-        "url": "https://github.com/V-Songbird/razor.git",
-        "ref": "main",
-        "sha": "040b6c3833e7e8b0880abf3351affa5df3440bff"
-      },
-      "policy": {
-        "installation": "AVAILABLE",
-        "authentication": "ON_INSTALL"
-      },
-      "category": "Productivity"
-    },
-    {
-      "name": "anneal",
-      "source": {
-        "source": "url",
-        "url": "https://github.com/V-Songbird/anneal.git",
-        "ref": "main",
-        "sha": "6c822b7b001f11a1912d7e21f899d103af0614b9"
-      },
-      "policy": {
-        "installation": "AVAILABLE",
-        "authentication": "ON_INSTALL"
-      },
-      "category": "Productivity"
-    },
-    {
-      "name": "collet",
-      "source": {
-        "source": "url",
-        "url": "https://github.com/V-Songbird/collet.git",
-        "ref": "main",
-        "sha": "135bc109beccb7e3dcdc0ca19d079217bd356741"
+        "source": "local",
+        "path": "./"
       },
       "policy": {
         "installation": "AVAILABLE",

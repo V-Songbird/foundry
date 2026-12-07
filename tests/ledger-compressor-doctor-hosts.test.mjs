@@ -1,0 +1,501 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+import { executeCli } from '../bin/foundry.mjs';
+import { evaluateStopGate } from '../hooks/stop.mjs';
+import {
+  claimSessionNote,
+  compressText,
+  extractExecutionOutcome,
+  isBoundedPrint,
+  NOTE_TEXT,
+  removeSessionSidecars,
+  runPostToolCompression,
+  sessionSidecarDir,
+  sidecarHash,
+} from '../lib/compressor.mjs';
+import {
+  analyzeAntigravityTranscript,
+  detectAntigravityReadTruncation,
+  discoverAntigravityTranscripts,
+} from '../lib/doctor.mjs';
+import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
+import { evaluateTaskVerification, openTask } from '../lib/ledger.mjs';
+
+function makeTempDir(prefix = 'foundry-int-') {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function initGitRepo(dir) {
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: dir });
+  execFileSync('git', ['config', 'user.name', 'Foundry Test'], { cwd: dir });
+}
+
+function runHook(hookFile, host, payload, env, cwd = FOUNDRY_ROOT) {
+  return execFileSync(process.execPath, [join(FOUNDRY_ROOT, 'hooks', hookFile), host], {
+    cwd,
+    env,
+    encoding: 'utf8',
+    input: JSON.stringify(payload),
+  });
+}
+
+describe('Fix #2, #6 & #14 — Single ROADMAP.jsonl ledger, base_head sealing, exit unwrapping, and get->show', () => {
+  it('enforces base_head scope across intermediate git commits, unwraps [[hush:exit=N]] / exit_code, and maps get->show', () => {
+    const repo = makeTempDir('foundry-ledger-');
+    const dataDir = makeTempDir('foundry-ledger-data-');
+    const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+    const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+
+    try {
+      initGitRepo(repo);
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      writeFileSync(join(repo, 'src', 'allowed.js'), 'export const v = 1;\n');
+      writeFileSync(join(repo, 'src', 'forbidden.js'), 'export const secret = 1;\n');
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd: repo });
+      const initialHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+
+      // Add task + Fix #14: `foundry task get 001` maps to `show`
+      const added = executeCli(
+        ['task', 'add', '--title', 'Update allowed module', '--touches', 'src/allowed.js', '--verify', 'node -e "process.exit(0)"'],
+        repo
+      );
+      assert.equal(added.exitCode, 0);
+      assert.equal(added.payload.entry.id, '001');
+
+      const got = executeCli(['task', 'get', '001'], repo);
+      assert.equal(got.exitCode, 0);
+      assert.equal(got.payload.entry.title, 'Update allowed module');
+
+      // Start task -> seals base_head
+      const started = executeCli(['task', 'start', '001'], repo);
+      assert.equal(started.payload.base_head, initialHead);
+
+      // Direct edit to ROADMAP.jsonl is blocked by pre-tool.mjs
+      const directEditOut = runHook(
+        'pre-tool.mjs',
+        'claude',
+        {
+          cwd: repo,
+          session_id: 's-ledger',
+          tool_name: 'Write',
+          tool_input: { file_path: join(repo, 'ROADMAP.jsonl'), content: '{}' },
+        },
+        env,
+        repo
+      );
+      assert.equal(JSON.parse(directEditOut).hookSpecificOutput.permissionDecision, 'deny');
+
+      // Out-of-scope edit to src/forbidden.js is blocked by pre-tool.mjs
+      const outScopeOut = runHook(
+        'pre-tool.mjs',
+        'antigravity',
+        {
+          conversationId: 'c-ledger',
+          workspacePaths: [repo],
+          toolCall: {
+            name: 'edit_file',
+            args: { Path: join(repo, 'src', 'forbidden.js'), Target: '1', Replacement: '2' },
+          },
+        },
+        env,
+        repo
+      );
+      const outScopeParsed = JSON.parse(outScopeOut);
+      assert.equal(outScopeParsed.decision, 'deny');
+      assert.equal(JSON.parse(outScopeParsed.reason).code, 'OUT_OF_SCOPE_WRITE');
+
+      // Simulate an out-of-scope file committed behind Foundry's back via raw git commit -> base_head catches it!
+      writeFileSync(join(repo, 'src', 'forbidden.js'), 'export const secret = 99;\n');
+      execFileSync('git', ['add', 'src/forbidden.js'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'sneaky out of scope commit'], { cwd: repo });
+
+      assert.throws(
+        () => executeCli(['task', 'close', '001'], repo),
+        /outside task 001 scope since base_head/,
+        'close must catch out-of-scope edits even after intermediate git commit'
+      );
+
+      // Widen scope with audited reason
+      const widened = executeCli(
+        ['task', 'widen', '--id', '001', '--add', 'src/forbidden.js', '--why', 'required companion update'],
+        repo
+      );
+      assert.equal(widened.exitCode, 0);
+
+      // Fix #6: PostToolUse unwraps [[hush:exit=1]] and top-level event.exit_code=1 as FAILED (not verified!)
+      const wrappedFail = extractExecutionOutcome('claude', {
+        tool_name: 'Bash',
+        tool_input: { command: 'node -e "process.exit(0)"\n__hush_exit=$?; echo "[[hush:exit=$__hush_exit]]"' },
+        tool_response: 'test failed\n[[hush:exit=1]]\n',
+      });
+      assert.equal(wrappedFail.ok, false);
+      assert.equal(wrappedFail.exitCode, 1);
+
+      runHook(
+        'post-tool.mjs',
+        'claude',
+        {
+          cwd: repo,
+          session_id: 's-ledger',
+          tool_name: 'Bash',
+          tool_input: { command: 'node -e "process.exit(0)"' },
+          tool_response: 'boom\n[[hush:exit=1]]\n',
+        },
+        env,
+        repo
+      );
+      let ev = evaluateTaskVerification(repo, openTask(repo));
+      assert.equal(ev.steps[0].status, 'failed', '[[hush:exit=1]] must mark step failed, never verified');
+
+      // Top-level event.exit_code: 1 on Codex also marks failed
+      runHook(
+        'post-tool.mjs',
+        'codex',
+        {
+          cwd: repo,
+          turn_id: 't1',
+          tool_name: 'Bash',
+          tool_input: { command: 'node -e "process.exit(0)"' },
+          exit_code: 1,
+        },
+        env,
+        repo
+      );
+      ev = evaluateTaskVerification(repo, openTask(repo));
+      assert.equal(ev.steps[0].status, 'failed');
+
+      // Green run with [[hush:exit=0]] seals step as verified on current tree_digest
+      runHook(
+        'post-tool.mjs',
+        'claude',
+        {
+          cwd: repo,
+          session_id: 's-ledger',
+          tool_name: 'Bash',
+          tool_input: { command: 'node -e "process.exit(0)"' },
+          tool_response: 'all good\n[[hush:exit=0]]\n',
+        },
+        env,
+        repo
+      );
+      ev = evaluateTaskVerification(repo, openTask(repo));
+      assert.equal(ev.steps[0].status, 'verified');
+
+      // Close task with --no-run succeeds using the sealed proof
+      const closed = executeCli(['task', 'close', '001', '--no-run'], repo);
+      assert.equal(closed.exitCode, 0);
+      assert.equal(closed.payload.status, 'completed');
+      assert.ok(closed.payload.proof.tree_digest);
+
+      // `task correct` updates summary and depends_on via JSON payload and guards bare value-less flags
+      const corrected = executeCli(
+        ['task', 'correct', '--id', '001', '--input', JSON.stringify({ summary: 'Updated summary', depends_on: ['000'] })],
+        repo
+      );
+      assert.equal(corrected.exitCode, 0);
+      assert.equal(corrected.payload.entry.summary, 'Updated summary');
+      assert.deepEqual(corrected.payload.entry.depends_on, ['000']);
+
+      const bareFlagGuard = executeCli(['task', 'correct', '--id', '001', '--depends'], repo);
+      assert.equal(bareFlagGuard.exitCode, 0);
+      assert.deepEqual(bareFlagGuard.payload.entry.depends_on, ['000'], 'bare --depends must not write ["true"]');
+
+      const clearedDeps = executeCli(['task', 'correct', '--id', '001', '--depends', ''], repo);
+      assert.equal(clearedDeps.exitCode, 0);
+      assert.deepEqual(clearedDeps.payload.entry.depends_on, []);
+    } finally {
+      if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Fix #12 — Antigravity session evidence prefers transcript_full.jsonl and detects Showing lines truncation', () => {
+  it('prefers transcript_full.jsonl and distinguishes truncated Showing lines 1-800 of 2398 from complete 1-81 of 81', () => {
+    assert.equal(detectAntigravityReadTruncation('Showing lines 1-81 of 81\n1: ok'), null);
+    assert.equal(
+      detectAntigravityReadTruncation('Showing lines 1-800 of 2398\n1: cut'),
+      'Showing lines 1-800 of 2398'
+    );
+    assert.equal(
+      detectAntigravityReadTruncation('Showing lines 1-200 of 2398\n1: ranged', { unranged: false }),
+      null
+    );
+
+    const agHome = makeTempDir('foundry-ag-home-');
+    try {
+      const logsDir = join(agHome, 'brain', 'conv-full-12', '.system_generated', 'logs');
+      mkdirSync(logsDir, { recursive: true });
+      const repoPath = 'V:/projects/demo-repo';
+
+      // Compact transcript truncates tool output; transcript_full.jsonl has full content
+      writeFileSync(
+        join(logsDir, 'transcript.jsonl'),
+        `${JSON.stringify({ type: 'USER_INPUT', user_input: `check ${repoPath}` })}\n`
+      );
+      const fullRows = [
+        { type: 'USER_INPUT', user_input: `inspect ${repoPath}/big.js` },
+        {
+          type: 'PLANNER_RESPONSE',
+          tool_calls: [
+            { name: 'read_file', args: { Path: JSON.stringify(`${repoPath}/big.js`) } },
+            { name: 'read_file', args: { Path: JSON.stringify(`${repoPath}/small.js`) } },
+          ],
+        },
+        {
+          type: 'GENERIC',
+          content: 'Created At: 2026-12-07T09:00:00Z\nCompleted At: 2026-12-07T09:00:01Z\nShowing lines 1-800 of 2398\n1: line',
+        },
+        {
+          type: 'GENERIC',
+          content: 'Created At: 2026-12-07T09:00:01Z\nCompleted At: 2026-12-07T09:00:02Z\nShowing lines 1-81 of 81\n1: full',
+        },
+      ];
+      writeFileSync(join(logsDir, 'transcript_full.jsonl'), `${fullRows.map((r) => JSON.stringify(r)).join('\n')}\n`);
+
+      const discovered = discoverAntigravityTranscripts([repoPath], agHome);
+      assert.equal(discovered.length, 1);
+      assert.ok(discovered[0].endsWith('transcript_full.jsonl'));
+
+      // Even if passed transcript.jsonl, analyzeAntigravityTranscript upgrades to transcript_full.jsonl
+      const report = analyzeAntigravityTranscript(join(logsDir, 'transcript.jsonl'));
+      assert.equal(report.usesFullTranscript, true);
+      assert.equal(report.truncatedReads.length, 1);
+      assert.equal(report.truncatedReads[0].path, `${repoPath}/big.js`);
+      assert.equal(report.truncatedReads[0].marker, 'Showing lines 1-800 of 2398');
+    } finally {
+      rmSync(agHome, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Fix #13 — Compressor chained ls -la, 128-bit sha256 sidecars, expanded SECRET_RES, and --resume sentinel', () => {
+  it('preserves chained ls -la rows, uses 32-hex sha256 sidecars, blocks secrets, and keeps sentinel across --resume', () => {
+    const dataDir = makeTempDir('foundry-comp-data-');
+    const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    const sid = `sess-13-${Date.now()}`;
+
+    try {
+      // 1. Chained ls -la is recognized as bounded print AND tabular rows never template-collapse
+      assert.equal(isBoundedPrint('cd pkg && ls -la src && ls -la tests'), true);
+      const lsRows = Array.from(
+        { length: 25 },
+        (_, i) => `-rw-r--r-- 1 user staff ${1000 + i} Dec  7 09:00 file_${String(i).padStart(2, '0')}.mjs`
+      ).join('\n');
+      const mixedOut = compressText(lsRows, { command: 'npm run build && ls -la dist', exitCode: 0, sessionId: sid });
+      assert.equal(mixedOut.includes('similar lines omitted'), false, 'ls -la tabular rows must never be template-collapsed');
+      assert.equal(mixedOut.split('\n').length, 25);
+
+      // 2. 128-bit (32 hex chars) sha256 sidecar hash
+      const digest = sidecarHash('hello world');
+      assert.match(digest, /^[0-9a-f]{32}$/);
+
+      // Oversized clean output writes 32-hex sidecar and claims NOTE_TEXT once
+      const bigClean = Array.from({ length: 400 }, (_, i) => `build step ${i}: compiled module_${i}.ts in ${10 + (i % 5)}ms`).join('\n');
+      const firstComp = runPostToolCompression('claude', {
+        session_id: sid,
+        tool_name: 'Bash',
+        tool_input: { command: 'npm run build' },
+        tool_response: { stdout: bigClean, exit_code: 0 },
+      });
+      assert.ok(firstComp);
+      assert.equal(firstComp.hookSpecificOutput?.additionalContext, NOTE_TEXT);
+      const sideFiles = existsSync(sessionSidecarDir(sid)) ? readdirSync(sessionSidecarDir(sid)) : [];
+      assert.equal(sideFiles.length, 1);
+      assert.match(sideFiles[0], /^[0-9a-f]{32}\.txt$/);
+
+      // Simulate SessionEnd cleaning sidecars, followed by `--resume` with same session_id:
+      // NOTE_TEXT sentinel in $PLUGIN_DATA/notes/ survives so prompt cache is preserved!
+      removeSessionSidecars(sid);
+      assert.equal(claimSessionNote(sid), false, 'sentinel must survive sidecar cleanup on --resume');
+      const resumedComp = runPostToolCompression('claude', {
+        session_id: sid,
+        tool_name: 'Bash',
+        tool_input: { command: 'npm run build' },
+        tool_response: { stdout: `${bigClean}\nextra line`, exit_code: 0 },
+      });
+      assert.ok(resumedComp);
+      assert.equal(resumedComp.hookSpecificOutput, undefined, 'resumed session must not re-inject NOTE_TEXT');
+
+      // 3. Expanded SECRET_RES prevents sidecar persistence for github_pat_, glpat-, AIza, and eyJ JWT
+      const sidSecret = `${sid}-secrets`;
+      const secretSamples = [
+        `github_pat_${'A1b2C3d4E5_'.repeat(3)}`,
+        `glpat-${'x9Y8z7W6v5U4t3S2r1Q0'}`,
+        `AIza${'SyA1B2C3D4E5F6G7H8I9J0K1L2M3N4O5P6'}`,
+        'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4ifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c',
+      ];
+      for (const tok of secretSamples) {
+        const noisyWithSecret = `${bigClean}\nTOKEN=${tok}\n`;
+        runPostToolCompression('claude', {
+          session_id: sidSecret,
+          tool_name: 'Bash',
+          tool_input: { command: 'npm run debug' },
+          tool_response: { stdout: noisyWithSecret, exit_code: 0 },
+        });
+      }
+      const secretDir = sessionSidecarDir(sidSecret);
+      const leakedFiles = existsSync(secretDir) ? readdirSync(secretDir) : [];
+      assert.equal(leakedFiles.length, 0, 'outputs containing secrets must NEVER be persisted to sidecar files');
+    } finally {
+      removeSessionSidecars(sid);
+      if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Fix #15 & #16 — Stop hook question passthrough and 3-host compact JSON contract', () => {
+  it('allows stopping when asking the user a question, blocks once on silent unclosed work, and emits compact JSON on all 3 hosts', () => {
+    const repo = makeTempDir('foundry-stop-');
+    const dataDir = makeTempDir('foundry-stop-data-');
+    const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+    const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+
+    try {
+      initGitRepo(repo);
+      writeFileSync(join(repo, 'app.js'), 'export const x = 1;\n');
+      execFileSync('git', ['add', 'app.js'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
+
+      executeCli(['task', 'add', '--title', 'Edit app', '--touches', 'app.js', '--verify', 'node --version'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'app.js'), 'export const x = 2;\n');
+
+      // 1. Assistant asks user a trailing question -> MUST NOT BLOCK
+      assert.equal(
+        evaluateStopGate('claude', { cwd: repo, last_assistant_message: 'I updated app.js. Should we also keep legacy exports?' }, repo),
+        null
+      );
+
+      // Antigravity transcript with ask_question tool call -> MUST NOT BLOCK
+      const agTranscript = join(repo, 'transcript_full.jsonl');
+      writeFileSync(
+        agTranscript,
+        [
+          JSON.stringify({ type: 'USER_INPUT', user_input: 'update app' }),
+          JSON.stringify({ type: 'PLANNER_RESPONSE', tool_calls: [{ name: 'ask_question', args: {} }] }),
+        ].join('\n') + '\n'
+      );
+      assert.equal(
+        evaluateStopGate('antigravity', { workspacePaths: [repo], transcriptPath: agTranscript }, repo),
+        null
+      );
+
+      // 2. Assistant stops silently without asking a question -> BLOCKS ONCE with compact JSON, then allows on repeat
+      const stopClaude1 = runHook(
+        'stop.mjs',
+        'claude',
+        { cwd: repo, last_assistant_message: 'Finished making the edits.' },
+        env,
+        repo
+      );
+      assert.equal(stopClaude1.includes('\n'), false, 'hook output must be single-line compact JSON');
+      const stopParsed = JSON.parse(stopClaude1);
+      assert.equal(stopParsed.decision, 'block');
+      assert.equal(JSON.parse(stopParsed.reason).code, 'OPEN_TASK_UNCLOSED');
+
+      const stopClaude2 = runHook(
+        'stop.mjs',
+        'claude',
+        { cwd: repo, last_assistant_message: 'Finished making the edits.' },
+        env,
+        repo
+      );
+      assert.equal(stopClaude2, '', 'second stop on identical tree_digest must not loop');
+
+      // 3. SessionStart across all 3 hosts (including Antigravity subagent detection & zero DRIFT_NOTE)
+      for (const host of ['claude', 'codex', 'antigravity']) {
+        const out = runHook(
+          'session-start.mjs',
+          host,
+          host === 'antigravity'
+            ? { conversationId: 'root-1', rootConversationId: 'root-1', workspacePaths: [repo] }
+            : { cwd: repo, session_id: 's-1' },
+          env,
+          repo
+        );
+        assert.equal(out.includes('\n'), false, `${host} session-start output must be single-line JSON`);
+        assert.equal(out.includes('DRIFT_NOTE'), false);
+        const doc = JSON.parse(out);
+        if (host === 'antigravity') {
+          assert.match(doc.injectSteps[0].systemMessage.systemMessage, /RAZOR ACTIVE/);
+          assert.match(doc.injectSteps[0].systemMessage.systemMessage, /FOUNDRY TASK ACTIVE \[001\]/);
+        } else {
+          assert.match(doc.hookSpecificOutput.additionalContext, /RAZOR ACTIVE/);
+          assert.match(doc.hookSpecificOutput.additionalContext, /FOUNDRY TASK ACTIVE \[001\]/);
+        }
+      }
+
+      // Antigravity subagent receives shorter SUBAGENT_RULESET + SUBAGENT_BRIEF
+      const agSub = JSON.parse(
+        runHook(
+          'session-start.mjs',
+          'antigravity',
+          { conversationId: 'sub-2', rootConversationId: 'root-1', workspacePaths: [repo] },
+          env,
+          repo
+        )
+      );
+      assert.match(agSub.injectSteps[0].systemMessage.systemMessage, /consumed by the calling agent as a tool result/);
+      // Codex PreCompact hook emits single-line PreCompactCommandOutputWire JSON (additionalProperties: false)
+      const codexPreCompact = runHook('pre-compact.mjs', 'codex', { cwd: repo, session_id: 's-1' }, env, repo);
+      assert.equal(codexPreCompact.includes('\n'), false, 'Codex PreCompact output must be single-line JSON');
+      const codexPreCompactDoc = JSON.parse(codexPreCompact);
+      const allowedCodexPreCompactKeys = new Set(['continue', 'stopReason', 'suppressOutput', 'systemMessage']);
+      for (const k of Object.keys(codexPreCompactDoc)) {
+        assert.ok(allowedCodexPreCompactKeys.has(k), `unexpected Codex PreCompact key: ${k}`);
+      }
+      assert.match(codexPreCompactDoc.systemMessage, /Active Foundry task \[001\]: Edit app/);
+
+      // Claude Code PreCompact hook preserves plain-text compaction summary contract
+      const claudePreCompact = runHook('pre-compact.mjs', 'claude', { cwd: repo, session_id: 's-1' }, env, repo);
+      assert.equal(claudePreCompact.trim().startsWith('{'), false, 'Claude PreCompact output must stay plain text');
+      assert.match(claudePreCompact, /Active Foundry task \[001\]: Edit app/);
+    } finally {
+      if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('validates Foundry 2.0 package health, refs, and impact via bin/foundry.mjs', () => {
+    const doc = executeCli(['doctor', '--hooks', '--refs', '--json'], FOUNDRY_ROOT);
+    assert.equal(doc.exitCode, 0);
+    assert.equal(doc.payload.ok, true);
+    assert.equal(doc.payload.package.valid, true);
+    assert.equal(doc.payload.package.hooks_verified, 6);
+
+    const codexHooks = JSON.parse(readFileSync(join(FOUNDRY_ROOT, 'hooks', 'codex-hooks.json'), 'utf8'));
+    assert.deepEqual(Object.keys(codexHooks.hooks), [
+      'SessionStart',
+      'SubagentStart',
+      'PreToolUse',
+      'PostToolUse',
+      'PreCompact',
+      'Stop',
+    ]);
+    assert.equal(
+      codexHooks.hooks.PreCompact[0].hooks[0].command,
+      'node "${PLUGIN_ROOT}/hooks/pre-compact.mjs" codex'
+    );
+
+    const imp = executeCli(['impact', 'lib/host-adapter.mjs'], FOUNDRY_ROOT);
+    assert.equal(imp.exitCode, 0);
+    assert.ok(imp.payload.direct_callers.includes('hooks/pre-tool.mjs'));
+    assert.ok(imp.payload.related_tests.length >= 1);
+  });
+});

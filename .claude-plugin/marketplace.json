@@ -1,245 +1,45 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "foundry",
-  "description": "Stop babysitting your AI. Prompts ask nicely; Foundry's six local tools enforce the rules across Claude Code, Codex and Antigravity—cutting text walls, code bloat, lost plans and stray edits.",
+  "description": "Compiled 3-host local engineering guardrails and single-ledger task engine for Claude Code, Codex and Antigravity.",
   "owner": {
     "name": "Victor Villegas",
     "email": "victor.villegas@tuta.com"
   },
   "plugins": [
     {
-      "name": "foreman",
-      "version": "4.9.0",
-      "source": {
-        "source": "url",
-        "url": "https://github.com/V-Songbird/foreman.git",
-        "sha": "a7cf78e1e7e3bb5e68be4e8b015f930be76c39ba",
-        "ref": "main"
-      },
-      "description": "Project continuity so you stop re-explaining your plan in every new chat: keeps a live roadmap beside your code, picks the next task with checked files across Claude Code, Codex and Antigravity, archives old tasks, and adds a live task panel in Claude Code.",
+      "name": "foundry",
+      "version": "2.0.0",
+      "source": "./",
+      "description": "Compiled 3-host local engineering guardrails and single-ledger task engine for Claude Code, Codex and Antigravity: YAGNI & dependency gates, 6-language anti-shortcut checks, invisible-Unicode guard, output compression, and DAG/wave roadmap CLI.",
       "license": "MIT",
       "author": {
         "name": "Victor Villegas",
         "email": "victor.villegas@tuta.com"
       },
-      "homepage": "https://github.com/V-Songbird/foreman",
-      "repository": "https://github.com/V-Songbird/foreman",
+      "homepage": "https://github.com/V-Songbird/foundry",
+      "repository": "https://github.com/V-Songbird/foundry",
       "category": "Productivity",
       "keywords": [
-        "roadmap",
-        "planning",
-        "project-continuity",
-        "task-selection",
-        "handoff",
-        "archive",
-        "background-agent",
-        "automation"
-      ],
-      "tags": [
-        "roadmap",
-        "planning",
-        "project-continuity",
-        "task-selection",
-        "handoff",
-        "archive",
-        "background-agent",
-        "automation"
-      ],
-      "strict": true
-    },
-    {
-      "name": "hush",
-      "version": "2.13.1",
-      "source": {
-        "source": "url",
-        "url": "https://github.com/V-Songbird/hush.git",
-        "sha": "3afcffed8dbc0a39a02eb0cece88e65cb3542859",
-        "ref": "main"
-      },
-      "description": "Turn walls of Claude Code text into one scannable answer at your chosen length—with bold outcome, clickable file links and Next:—while folding noisy progress steps in Claude Desktop.",
-      "license": "MIT",
-      "author": {
-        "name": "Victor Villegas",
-        "email": "victor.villegas@tuta.com"
-      },
-      "homepage": "https://github.com/V-Songbird/hush",
-      "repository": "https://github.com/V-Songbird/hush",
-      "category": "Productivity",
-      "keywords": [
-        "claude-code",
-        "output-style",
-        "readability",
-        "concise",
-        "token-savings",
-        "customizable",
-        "accessibility"
-      ],
-      "tags": [
-        "claude-code",
-        "output-style",
-        "readability",
-        "concise",
-        "token-savings",
-        "customizable",
-        "accessibility"
-      ],
-      "strict": true
-    },
-    {
-      "name": "razor",
-      "version": "1.11.1",
-      "source": {
-        "source": "url",
-        "url": "https://github.com/V-Songbird/razor.git",
-        "sha": "040b6c3833e7e8b0880abf3351affa5df3440bff",
-        "ref": "main"
-      },
-      "description": "Stop your AI from turning a four-line fix into three new files and a fake package: reuses built-in and existing project code, blocks unapproved packages early, and lowers session bills in Claude Code, Codex and Antigravity.",
-      "license": "MIT",
-      "author": {
-        "name": "Victor Villegas",
-        "email": "victor.villegas@tuta.com"
-      },
-      "homepage": "https://github.com/V-Songbird/razor",
-      "repository": "https://github.com/V-Songbird/razor",
-      "category": "Productivity",
-      "keywords": [
-        "minimalism",
-        "simplicity",
-        "yagni",
-        "token-optimization",
-        "over-engineering",
-        "hooks",
-        "subagents",
-        "dependency-guard"
-      ],
-      "tags": [
-        "minimalism",
-        "simplicity",
-        "yagni",
-        "token-optimization",
-        "over-engineering",
-        "hooks",
-        "subagents",
-        "dependency-guard"
-      ],
-      "strict": true
-    },
-    {
-      "name": "anneal",
-      "version": "1.0.1",
-      "source": {
-        "source": "url",
-        "url": "https://github.com/V-Songbird/anneal.git",
-        "sha": "6c822b7b001f11a1912d7e21f899d103af0614b9",
-        "ref": "main"
-      },
-      "description": "Stop your AI from getting lost in look-alike folders or trusting outdated docs: scans folders and broken links locally, spots where past chats got stuck, and blocks hidden characters across Claude Code, Codex and Antigravity.",
-      "license": "MIT",
-      "author": {
-        "name": "Victor Villegas",
-        "email": "victor.villegas@tuta.com"
-      },
-      "homepage": "https://github.com/V-Songbird/anneal",
-      "repository": "https://github.com/V-Songbird/anneal",
-      "category": "Productivity",
-      "keywords": [
-        "conventions",
-        "codebase",
-        "navigation",
-        "audit",
-        "docs",
-        "sessions",
-        "documentation",
-        "layout"
-      ],
-      "tags": [
-        "conventions",
-        "codebase",
-        "navigation",
-        "audit",
-        "docs",
-        "sessions",
-        "documentation",
-        "layout"
-      ],
-      "strict": true
-    },
-    {
-      "name": "collet",
-      "version": "1.1.0",
-      "source": {
-        "source": "url",
-        "url": "https://github.com/V-Songbird/collet.git",
-        "sha": "135bc109beccb7e3dcdc0ca19d079217bd356741",
-        "ref": "main"
-      },
-      "description": "Lock each coding chat inside one task until your test command passes: blocks out-of-scope edits and skipped tests live with zero setup files to copy across Claude Code, Codex and Antigravity.",
-      "license": "MIT",
-      "author": {
-        "name": "Victor Villegas",
-        "email": "victor.villegas@tuta.com"
-      },
-      "homepage": "https://github.com/V-Songbird/collet",
-      "repository": "https://github.com/V-Songbird/collet",
-      "category": "Productivity",
-      "keywords": [
-        "harness",
-        "scope",
         "guardrails",
-        "checks",
-        "tasks",
-        "foreman",
-        "handoff"
-      ],
-      "tags": [
-        "harness",
+        "yagni",
+        "dependency-guard",
         "scope",
-        "guardrails",
-        "checks",
-        "tasks",
-        "foreman",
-        "handoff"
-      ],
-      "strict": true
-    },
-    {
-      "name": "mod-kit",
-      "version": "0.5.2",
-      "source": {
-        "source": "url",
-        "url": "https://github.com/V-Songbird/mod-kit.git",
-        "sha": "1efbfbfbb4c258088ca0130cb3521f3378ea8521",
-        "ref": "main"
-      },
-      "description": "Build custom Claude Code panels, bars and themes that actually fit light and dark mode—using Claude's real colors and spacing, a clean local Desktop preview, and a 10-point UI check.",
-      "license": "MIT",
-      "author": {
-        "name": "Victor Villegas",
-        "email": "victor.villegas@tuta.com"
-      },
-      "homepage": "https://github.com/V-Songbird/mod-kit",
-      "repository": "https://github.com/V-Songbird/mod-kit",
-      "category": "Productivity",
-      "keywords": [
-        "claude-code",
-        "mods",
-        "themes",
-        "ui",
-        "preview",
-        "design-system",
-        "review"
+        "roadmap",
+        "compression",
+        "token-optimization",
+        "hooks"
       ],
       "tags": [
-        "claude-code",
-        "mods",
-        "themes",
-        "ui",
-        "preview",
-        "design-system",
-        "review"
-      ],
-      "strict": true
+        "guardrails",
+        "yagni",
+        "dependency-guard",
+        "scope",
+        "roadmap",
+        "compression",
+        "token-optimization",
+        "hooks"
+      ]
     }
   ]
 }

@@ -1,0 +1,191 @@
+#!/usr/bin/env node
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { checkLiveScope, liveCodeChecks, readOverrides, recordOverride } from '../lib/code-checks.mjs';
+import { computeImpact, runDoctor } from '../lib/doctor.mjs';
+import { resolveProjectRoot } from '../lib/host-adapter.mjs';
+import { evaluateTaskVerification, openTask, runTaskCommand } from '../lib/ledger.mjs';
+
+const BOOLEAN_FLAGS = new Set([
+  'json',
+  'hooks',
+  'refs',
+  'unused-deps',
+  'sessions',
+  'summary',
+  'stats',
+  'no-run',
+  'list',
+  'help',
+  'h',
+]);
+
+export function parseCliArgs(argv) {
+  const flags = { _: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--') {
+      flags._.push(...argv.slice(i + 1));
+      break;
+    }
+    if (arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      if (eq !== -1) {
+        const key = arg.slice(2, eq);
+        flags[key] = arg.slice(eq + 1);
+        continue;
+      }
+      const key = arg.slice(2);
+      if (BOOLEAN_FLAGS.has(key)) {
+        flags[key] = true;
+      } else if (i + 1 < argv.length && (!argv[i + 1].startsWith('--') || key === 'commit')) {
+        flags[key] = argv[++i];
+      } else {
+        flags[key] = true;
+      }
+      continue;
+    }
+    if (arg === '-h') {
+      flags.help = true;
+      continue;
+    }
+    flags._.push(arg);
+  }
+
+  const rawJson = flags.input ?? flags.payload;
+  if (typeof rawJson === 'string') {
+    flags.payload = JSON.parse(rawJson);
+  }
+  return flags;
+}
+
+class UsageError extends Error {
+  constructor(message) {
+    super(message);
+    this.code = 'USAGE_ERROR';
+  }
+}
+
+export function executeCli(argv, defaultCwd = process.cwd()) {
+  const flags = parseCliArgs(argv);
+  const [cmd, ...rest] = flags._;
+
+  if (!cmd || cmd === 'help' || (flags.help && !cmd)) {
+    return {
+      exitCode: 0,
+      payload: {
+        ok: true,
+        name: 'foundry',
+        version: '2.0.0',
+        commands: ['task', 'allow', 'doctor', 'verify', 'impact'],
+      },
+    };
+  }
+
+  const root = flags.repo || flags.cwd
+    ? resolve(defaultCwd, String(flags.repo || flags.cwd))
+    : resolveProjectRoot({ cwd: defaultCwd }, 'claude');
+
+  if (cmd === 'task') {
+    const sub = rest[0];
+    if (!sub) {
+      throw new UsageError(
+        'foundry task requires a subcommand: add|show|get|list|search|pick|pick-batch|start|widen|close|status|update-status|correct|annotate|update-deps|archive|check'
+      );
+    }
+    const taskFlags = { ...flags, _: rest.slice(1) };
+    const payload = runTaskCommand(sub, taskFlags, root);
+    return { exitCode: payload.ok === false ? 1 : 0, payload };
+  }
+
+  if (cmd === 'allow') {
+    if (flags.list) {
+      return {
+        exitCode: 0,
+        payload: { ok: true, overrides: readOverrides(root) },
+      };
+    }
+    const check = flags.check ?? rest[0];
+    if (!check) {
+      throw new UsageError('foundry allow requires <check> --why "<reason>" [--file <rel>] (or --list)');
+    }
+    if (!flags.why || typeof flags.why !== 'string') {
+      throw new UsageError('foundry allow requires --why "<reason>"');
+    }
+    const active = openTask(root);
+    const override = recordOverride({
+      check,
+      why: flags.why,
+      repo: root,
+      file: flags.file || null,
+      taskId: active?.id ?? null,
+    });
+    return { exitCode: 0, payload: { ok: true, override } };
+  }
+
+  if (cmd === 'doctor') {
+    const payload = runDoctor(root, {
+      hooks: Boolean(flags.hooks),
+      refs: Boolean(flags.refs),
+      unusedDeps: Boolean(flags['unused-deps']),
+      sessions: Boolean(flags.sessions),
+    });
+    return { exitCode: payload.ok === false ? 1 : 0, payload };
+  }
+
+  if (cmd === 'verify') {
+    const task = openTask(root);
+    const baseRef = String(flags.base || task?.base_head || 'HEAD');
+    const code = liveCodeChecks({ root, baseRef });
+    const scope = task ? checkLiveScope({ root, task }) : { fires: false };
+    const verification = task ? evaluateTaskVerification(root, task) : null;
+    const ok = code.ok && !scope.fires;
+    return {
+      exitCode: ok ? 0 : 1,
+      payload: {
+        ok,
+        base_ref: baseRef,
+        code_checks: code,
+        scope,
+        active_task: task
+          ? {
+              id: task.id,
+              steps: verification.steps,
+              all_verified: verification.allVerified,
+            }
+          : null,
+      },
+    };
+  }
+
+  if (cmd === 'impact') {
+    const target = flags.file ?? rest[0];
+    if (!target) throw new UsageError('foundry impact requires <file>');
+    const payload = computeImpact(root, String(target));
+    return { exitCode: 0, payload };
+  }
+
+  throw new UsageError(`Unknown command '${cmd}'. Expected task|allow|doctor|verify|impact.`);
+}
+
+function main() {
+  try {
+    const { exitCode, payload } = executeCli(process.argv.slice(2));
+    process.stdout.write(`${JSON.stringify(payload)}\n`);
+    process.exitCode = exitCode;
+  } catch (err) {
+    const isUsage = err?.code === 'USAGE_ERROR' || /^Unknown task subcommand/.test(String(err?.message || ''));
+    process.stdout.write(
+      `${JSON.stringify({
+        ok: false,
+        code: isUsage ? 'USAGE_ERROR' : err?.code || 'FOUNDRY_ERROR',
+        error: err?.message || String(err),
+      })}\n`
+    );
+    process.exitCode = isUsage ? 2 : 1;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main();
+}

@@ -1,0 +1,41 @@
+# Foundry 2.0
+
+Foundry 2.0 is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`, `version: "2.0.0"`) and CLI (`bin/foundry.mjs`) serving Claude Code, Codex, and Antigravity from one root repository with zero submodules.
+
+## Architecture & Layout
+
+| Path | Responsibility |
+| --- | --- |
+| `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json` | Claude Code plugin manifest and self-hosted directory catalog (`"source": "./"`) |
+| `.codex-plugin/plugin.json`, `.agents/plugins/marketplace.json` | Codex plugin manifest and local directory catalog (`{"source": "local", "path": "./"}`) |
+| `plugin.json`, `hooks.json` | Antigravity root plugin manifest and hook wiring |
+| `hooks/hooks.json`, `hooks/codex-hooks.json` | Claude Code and Codex hook wiring (one Node process per lifecycle event) |
+| `hooks/*.mjs` | Unified lifecycle entrypoints: `session-start.mjs`, `subagent-start.mjs`, `pre-tool.mjs`, `post-tool.mjs`, `pre-compact.mjs`, `stop.mjs` |
+| `lib/host-adapter.mjs` | 3-host stdin/stdout normalizer (`claude`, `codex`, `antigravity`), `RULESET` / `SUBAGENT_RULESET`, `apply_patch` & `MultiEdit` simulator, `$PLUGIN_DATA` state |
+| `lib/unicode-guard.mjs` | Invisible-Unicode guard across `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `*.local.md`, `*.override.md`, `.github/copilot-instructions.md`, and host rule directories |
+| `lib/code-checks.mjs`, `catalogue/*.json` | Static 6-language anti-shortcut checks (`0` dynamic `import()`), `blankRegions`, `checkDeletedTests` against `HEAD`, scope guard, and `$PLUGIN_DATA` overrides |
+| `lib/dep-gates.mjs` | Monorepo-unioned `installedDeps`, `dep-guard`, `manifest-guard`, `blankRegions`-backed `import-guard`, `file-meter`, and `auditUnusedDeps` |
+| `lib/compressor.mjs` | Claude Code `PostToolUse` output compressor, 128-bit `sha256` secret-screened sidecars, `[[hush:exit=N]]` / `event.exit_code` unwrapping, `PreCompact` summary |
+| `lib/ledger.mjs` | Single-ledger `ROADMAP.jsonl` engine: bakery lock, `base_head` sealing, `treeState`, `verify[]` step proofs, DAG/wave `pick-batch`, `safeCommitTask` |
+| `lib/doctor.mjs` | `foundry doctor` (`--hooks`, `--refs`, `--unused-deps`, `--sessions` on `transcript_full.jsonl`) and `foundry impact` |
+| `bin/foundry.mjs` | Unified CLI entrypoint (`task`, `allow`, `doctor`, `verify`, `impact`) emitting single-line compact JSON |
+| `skills/foundry/SKILL.md` | Compact `<2 KB` CLI skill shared by Claude Code, Codex, and Antigravity |
+| `ROADMAP.jsonl` | Active single-ledger roadmap (local, gitignored) |
+| `tests/*.test.mjs` | Deterministic unit and multi-host subprocess integration tests |
+
+## Core Invariants
+
+1. **Zero dynamic code execution from target repositories:** Never call `import()` or execute files from an inspected repository. All check rules live in static `catalogue/*.json` data.
+2. **One ledger (`ROADMAP.jsonl`):** An `in_progress` entry defines `planned_touches` (writable scope), `verify[]` (acceptance commands), and `base_head` (sealed to `HEAD` on `task start`). Direct file edits to `ROADMAP.jsonl` are blocked by `pre-tool.mjs`; mutate via `bin/foundry.mjs task`.
+3. **One process per hook event:** Keep `hooks/pre-tool.mjs` free of heavy subprocesses on clean paths (`<40 ms`) and fail-open on unexpected internal errors.
+4. **Version parity:** `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `.codex-plugin/plugin.json`, and `plugin.json` must carry identical `"version"` strings (`foundry doctor --hooks` enforces parity).
+
+## Verification Commands
+
+```shell
+node --test
+node bin/foundry.mjs doctor --hooks --json
+node bin/foundry.mjs doctor --refs --json
+claude plugin validate --profile directory .
+agy plugin validate .
+```

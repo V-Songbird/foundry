@@ -56,10 +56,13 @@ __pycache__/
 Thumbs.db
 Desktop.ini
 
-# Foreman's roadmap and state stay local and untracked.
-ROADMAP.jsonl
+# Local single-ledger roadmap, backups, and runtime scratch directories stay untracked.
+/ROADMAP.jsonl
+ROADMAP.jsonl.backup-*
 ROADMAP.md
 .foreman/
+.foundry/
+.collet/
 
 # Workstation editor project
 .idea/

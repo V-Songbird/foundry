@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="Foundry: blacksmith anvil and forge flame inside a chamfered stamp">
+  <g class="seal" stroke="#1E1C19" stroke-width="5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M34 10 Q64 8 94 10 L118 34 Q120 64 118 94 L94 118 Q64 120 34 118 L10 94 Q8 64 10 34 Z" fill="#C85A22" stroke="none"/>
+    <path d="M53 64 C42 50 50 29 65 18 C66 31 78 36 80 50 C82 60 74 66 65 66 Z" fill="#F2AE49" stroke="#1E1C19" stroke-width="4.5"/>
+    <path d="M59 61 C55 53 59 42 65 36 C66 44 72 47 72 55 C72 60 67 62 62 62 Z" fill="#FFE29A" stroke="none"/>
+    <path d="M22 70 L46 64 L98 64 L98 77 L82 82 L86 98 L95 102 L95 108 L35 108 L35 102 L46 98 L50 82 L36 79 Z" fill="#FBF8F2" stroke="#1E1C19" stroke-width="4.5"/>
+    <path d="M34 10 Q64 8 94 10 L118 34 Q120 64 118 94 L94 118 Q64 120 34 118 L10 94 Q8 64 10 34 Z" fill="none"/>
+  </g>
+</svg>
