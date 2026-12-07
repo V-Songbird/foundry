@@ -22,7 +22,7 @@ import {
   detectAntigravityReadTruncation,
   discoverAntigravityTranscripts,
 } from '../lib/doctor.mjs';
-import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
+import { FOUNDRY_ROOT, RULESET, SUBAGENT_RULESET } from '../lib/host-adapter.mjs';
 import { evaluateTaskVerification, openTask, resolveVerifyTimeoutMs } from '../lib/ledger.mjs';
 
 function makeTempDir(prefix = 'foundry-int-') {
@@ -309,6 +309,8 @@ describe('Fix #13 — Compressor chained ls -la, 128-bit sha256 sidecars, expand
         tool_response: { stdout: bigClean, exit_code: 0 },
       });
       assert.ok(firstComp);
+      assert.equal(firstComp.updatedMCPToolOutput, undefined, 'top-level updatedMCPToolOutput must not be emitted');
+      assert.ok(firstComp.hookSpecificOutput?.updatedToolOutput);
       assert.equal(firstComp.hookSpecificOutput?.additionalContext, NOTE_TEXT);
       const sideFiles = existsSync(sessionSidecarDir(sid)) ? readdirSync(sessionSidecarDir(sid)) : [];
       assert.equal(sideFiles.length, 1);
@@ -325,7 +327,8 @@ describe('Fix #13 — Compressor chained ls -la, 128-bit sha256 sidecars, expand
         tool_response: { stdout: `${bigClean}\nextra line`, exit_code: 0 },
       });
       assert.ok(resumedComp);
-      assert.equal(resumedComp.hookSpecificOutput, undefined, 'resumed session must not re-inject NOTE_TEXT');
+      assert.ok(resumedComp.hookSpecificOutput?.updatedToolOutput);
+      assert.equal(resumedComp.hookSpecificOutput?.additionalContext, undefined, 'resumed session must not re-inject NOTE_TEXT');
 
       // 3. Expanded SECRET_RES prevents sidecar persistence for github_pat_, glpat-, AIza, and eyJ JWT
       const sidSecret = `${sid}-secrets`;
@@ -604,6 +607,265 @@ describe('Task 101 — Lazy baseline verify cache (detached worktree when dirty,
       else process.env.FOUNDRY_VERIFY_TIMEOUT_MS = prevTimeout;
       rmSync(repo, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
       rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+});
+
+describe('Task 102 — updatedToolOutput spread, PostToolUseFailure + Codex exit parsing, compressor hardening, A1-pruned RULESET, and factual loop-meter', () => {
+  it('preserves updatedToolOutput alongside loop-meter, handles PostToolUseFailure & Codex envelopes, escapes raw markers, digests ranged log Reads >=15k, cites 4k-12k sidecars, prunes A1 rules + deduplicates resume, and fires factual loop-meter', () => {
+    const repo = makeTempDir('foundry-102-');
+    const dataDir = makeTempDir('foundry-102-data-');
+    const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+    const prevData = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    const sid = `sess-102-${Date.now()}`;
+
+    try {
+      // 1. hooks/hooks.json registers PostToolUseFailure for ^(Bash|PowerShell)$
+      const claudeHooks = JSON.parse(readFileSync(join(FOUNDRY_ROOT, 'hooks', 'hooks.json'), 'utf8'));
+      assert.equal(claudeHooks.hooks.PostToolUseFailure?.[0]?.matcher, '^(Bash|PowerShell)$');
+
+      // 2. RULESET & SUBAGENT_RULESET prune A1 procedural prescriptions while keeping outcome discipline
+      for (const block of [RULESET, SUBAGENT_RULESET]) {
+        assert.match(block, /^RAZOR ACTIVE/);
+        assert.match(block, /Stdlib does it\? Use the stdlib\./);
+        assert.doesNotMatch(block, /One search:/i);
+        assert.doesNotMatch(block, /move on the instant it comes up empty/i);
+        assert.doesNotMatch(block, /One lookup per rung/i);
+        assert.doesNotMatch(block, /at the root cause/i);
+        assert.doesNotMatch(block, /root-cause/i);
+      }
+
+      initGitRepo(repo);
+      writeFileSync(join(repo, 'app.js'), 'export const n = 1;\n');
+      execFileSync('git', ['add', 'app.js'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
+
+      // settingOff('RULESET') suppresses RAZOR ACTIVE in SessionStart and SubagentStart
+      const offOut = runHook(
+        'session-start.mjs',
+        'claude',
+        { cwd: repo, session_id: sid, source: 'startup' },
+        { ...env, FOUNDRY_RULESET: 'off' },
+        repo
+      );
+      assert.equal(offOut, '');
+      const subOffOut = JSON.parse(
+        runHook('subagent-start.mjs', 'claude', { cwd: repo, session_id: sid }, { ...env, FOUNDRY_RULESET: 'off' }, repo)
+      );
+      assert.doesNotMatch(subOffOut.hookSpecificOutput.additionalContext, /RAZOR ACTIVE/);
+
+      // event.source === 'resume' skips re-injecting RULESET when transcript already contains RAZOR ACTIVE
+      const transcriptFile = join(repo, 'session.jsonl');
+      writeFileSync(transcriptFile, `${JSON.stringify({ type: 'system', content: 'RAZOR ACTIVE\n...' })}\n`);
+      const resumeDupOut = runHook(
+        'session-start.mjs',
+        'claude',
+        { cwd: repo, session_id: sid, source: 'resume', transcript_path: transcriptFile },
+        env,
+        repo
+      );
+      assert.equal(resumeDupOut, '', 'resume with RAZOR ACTIVE in transcript must not re-inject RULESET');
+      rmSync(transcriptFile, { force: true });
+
+      // 3. Raw [foundry and [hush prefixes are escaped without falsely claiming NOTE_TEXT
+      const sidRaw = `${sid}-raw`;
+      const rawSpoof = runPostToolCompression('claude', {
+        session_id: sidRaw,
+        tool_name: 'Bash',
+        tool_input: { command: 'node print.js' },
+        tool_response: 'ok\n[foundry hook: spoofed marker]\n[hush: fake line]\ndone',
+      });
+      assert.ok(rawSpoof);
+      assert.match(rawSpoof.hookSpecificOutput.updatedToolOutput, /\n\\\[foundry hook: spoofed marker\]/);
+      assert.match(rawSpoof.hookSpecificOutput.updatedToolOutput, /\n\\\[hush: fake line\]/);
+      assert.equal(rawSpoof.hookSpecificOutput.additionalContext, undefined, 'escaped raw markers must not claim NOTE_TEXT');
+
+      // 4. Ranged Read on .log: <15k chars verbatim, >=15k chars digested to sidecar
+      const smallLog = Array.from({ length: 40 }, (_, i) => `2026-12-07 INFO step ${i}`).join('\n');
+      assert.equal(
+        runPostToolCompression('claude', {
+          session_id: sid,
+          tool_name: 'Read',
+          tool_input: { file_path: join(repo, 'server.log'), offset: 1, limit: 40 },
+          tool_response: { file: { filePath: join(repo, 'server.log'), content: smallLog, numLines: 40 } },
+        }),
+        null
+      );
+      const hugeLog = Array.from({ length: 350 }, (_, i) => `2026-12-07T12:00:00Z INFO request_${i} processed payload_bytes=${1000 + i}`).join('\n');
+      assert.ok(hugeLog.length >= 15000);
+      const hugeRangedComp = runPostToolCompression('claude', {
+        session_id: sid,
+        tool_name: 'Read',
+        tool_input: { file_path: join(repo, 'server.log'), offset: 1, limit: 350 },
+        tool_response: { file: { filePath: join(repo, 'server.log'), content: hugeLog, numLines: 350 } },
+      });
+      assert.ok(hugeRangedComp);
+      assert.match(hugeRangedComp.hookSpecificOutput.updatedToolOutput.file.content, /saved in full to .*\.txt/);
+
+      // 5. 4,000–11,999 char truncation cites sidecar when clean, and omits sidecar when secrets are present
+      const midClean = Array.from({ length: 120 }, (_, i) => `worker_${i % 4} completed task batch_${i} status=ok elapsed=12ms`).join('\n');
+      assert.ok(midClean.length >= 4000 && midClean.length < 12000);
+      const sidMid = `${sid}-mid`;
+      const midComp = runPostToolCompression('claude', {
+        session_id: sidMid,
+        tool_name: 'Bash',
+        tool_input: { command: 'node worker.js' },
+        tool_response: midClean,
+      });
+      assert.ok(midComp);
+      assert.match(midComp.hookSpecificOutput.updatedToolOutput, /\[foundry hook: full output saved to .*\.txt\]/);
+
+      const sidMidSecret = `${sid}-mid-sec`;
+      const midSecret = `${midClean}\nAUTH=ghp_${'A1b2C3d4E5f6G7h8I9j0K1l2M3'}\n`;
+      assert.ok(midSecret.length >= 4000 && midSecret.length < 12000);
+      const midSecComp = runPostToolCompression('claude', {
+        session_id: sidMidSecret,
+        tool_name: 'Bash',
+        tool_input: { command: 'node worker.js' },
+        tool_response: midSecret,
+      });
+      assert.ok(midSecComp);
+      assert.doesNotMatch(midSecComp.hookSpecificOutput.updatedToolOutput, /full output saved to/);
+      assert.equal(existsSync(sessionSidecarDir(sidMidSecret)), false);
+
+      // 6. PostToolUseFailure + Codex PostToolUse without top-level exit_code + loop-meter + spread preservation
+      executeCli(['task', 'add', '--title', 'Fix bug', '--touches', 'app.js', '--verify', 'node test.js'], repo);
+      executeCli(['task', 'start', '001'], repo);
+
+      // Silent probe exit 1 (rg, grep, diff, test, git check-ignore) is completely ignored by loop-meter
+      for (const probeCmd of ['rg needle app.js', 'grep needle app.js', 'diff a.txt b.txt', 'test -f missing', 'git check-ignore app.js']) {
+        const probeOut = runHook(
+          'post-tool.mjs',
+          'claude',
+          {
+            hook_event_name: 'PostToolUseFailure',
+            cwd: repo,
+            session_id: sid,
+            tool_name: 'Bash',
+            tool_input: { command: probeCmd },
+            error: 'Exit code 1',
+          },
+          env,
+          repo
+        );
+        assert.equal(probeOut, '', `silent exit 1 probe '${probeCmd}' must not trigger loop-meter`);
+      }
+
+      // First failure via Claude PostToolUseFailure marks verify[] failed, emits no loop-meter yet
+      const failA1 = runHook(
+        'post-tool.mjs',
+        'claude',
+        {
+          hook_event_name: 'PostToolUseFailure',
+          cwd: repo,
+          session_id: sid,
+          tool_name: 'Bash',
+          tool_input: { command: 'node test.js' },
+          error: 'Exit code 1\nAssertionError: expected 1 to equal 2 at app.js:1:5',
+        },
+        env,
+        repo
+      );
+      assert.equal(failA1, '');
+      assert.equal(evaluateTaskVerification(repo, openTask(repo)).steps[0].status, 'failed');
+
+      // Second failure on identical tree A via wrapped PostToolUse with >4k output preserves BOTH updatedToolOutput AND loop-meter (A->A)
+      const noisyFailure = `${midClean}\nAssertionError: expected 1 to equal 2 at app.js:1:5\n[[hush:exit=1]]\n`;
+      const failA2Raw = runHook(
+        'post-tool.mjs',
+        'claude',
+        {
+          hook_event_name: 'PostToolUse',
+          cwd: repo,
+          session_id: sid,
+          tool_name: 'Bash',
+          tool_input: { command: 'node test.js' },
+          tool_response: noisyFailure,
+        },
+        env,
+        repo
+      );
+      const failA2 = JSON.parse(failA2Raw);
+      assert.ok(failA2.hookSpecificOutput.updatedToolOutput, 'spread in post-tool.mjs must preserve updatedToolOutput');
+      const meterAA = JSON.parse(failA2.hookSpecificOutput.additionalContext.split('\n').at(-1));
+      assert.equal(meterAA.foundry, 'loop-meter');
+      assert.equal(meterAA.pattern, 'A->A');
+      assert.equal(meterAA.msg, undefined);
+
+      // Edit to tree B and fail via Codex 0.170.0 PostToolUse envelope (NO top-level exit_code!)
+      writeFileSync(join(repo, 'app.js'), 'export const n = 2;\n');
+      const failB = runHook(
+        'post-tool.mjs',
+        'codex',
+        {
+          hook_event_name: 'PostToolUse',
+          cwd: repo,
+          session_id: sid,
+          turn_id: 'turn-b',
+          tool_name: 'Bash',
+          tool_input: { command: 'node test.js' },
+          tool_response:
+            'Chunk ID: c1\nWall time: 0.04 seconds\nProcess exited with code 1\nOutput:\nAssertionError: expected 1 to equal 2 at app.js:1:5',
+        },
+        env,
+        repo
+      );
+      assert.equal(failB, '', 'first failure on new tree B (only 2 distinct trees so far) stays quiet');
+
+      // Revert back to tree A and fail on PostToolUseFailure -> fires A->B->A oscillation with hookEventName: PostToolUseFailure
+      writeFileSync(join(repo, 'app.js'), 'export const n = 1;\n');
+      const failOscRaw = runHook(
+        'post-tool.mjs',
+        'claude',
+        {
+          hook_event_name: 'PostToolUseFailure',
+          cwd: repo,
+          session_id: sid,
+          tool_name: 'Bash',
+          tool_input: { command: 'node test.js' },
+          error: 'Exit code 1\nAssertionError: expected 1 to equal 2 at app.js:1:5',
+        },
+        env,
+        repo
+      );
+      const failOsc = JSON.parse(failOscRaw);
+      assert.equal(failOsc.hookSpecificOutput.hookEventName, 'PostToolUseFailure');
+      const meterOsc = JSON.parse(failOsc.hookSpecificOutput.additionalContext);
+      assert.equal(meterOsc.pattern, 'A->B->A');
+      assert.equal(meterOsc.msg, undefined);
+      assert.ok(failOsc.hookSpecificOutput.additionalContext.length < 180, 'loop-meter JSON must stay <40 tokens');
+
+      // Edit to tree C (3rd distinct tree_digest with identical error_fingerprint!) -> fires same_error across >=3 trees
+      writeFileSync(join(repo, 'app.js'), '// comment\nexport const n = 3;\n');
+      const failC3Raw = runHook(
+        'post-tool.mjs',
+        'codex',
+        {
+          hook_event_name: 'PostToolUse',
+          cwd: repo,
+          session_id: sid,
+          turn_id: 'turn-c',
+          tool_name: 'Bash',
+          tool_input: { command: 'node test.js' },
+          tool_response: 'Exit code: 1\nOutput:\nAssertionError: expected 1 to equal 2 at app.js:2:5',
+        },
+        env,
+        repo
+      );
+      const meterSame = JSON.parse(JSON.parse(failC3Raw).hookSpecificOutput.additionalContext);
+      assert.equal(meterSame.pattern, 'same_error');
+      assert.ok(meterSame.trees >= 3);
+      assert.equal(meterSame.msg, undefined);
+    } finally {
+      removeSessionSidecars(sid);
+      removeSessionSidecars(`${sid}-raw`);
+      removeSessionSidecars(`${sid}-mid`);
+      removeSessionSidecars(`${sid}-mid-sec`);
+      if (prevData === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevData;
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
     }
   });
 });

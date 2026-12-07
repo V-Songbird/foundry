@@ -7,7 +7,9 @@ import {
   readStdinJson,
   resolveProjectRoot,
   RULESET,
+  settingOff,
   SUBAGENT_RULESET,
+  transcriptHasRazorActive,
   writeSessionOutput,
 } from '../lib/host-adapter.mjs';
 import { openTask } from '../lib/ledger.mjs';
@@ -55,7 +57,16 @@ function main() {
       event.rootConversationId !== '' &&
       event.conversationId !== event.rootConversationId;
 
-    const blocks = isAntigravitySubagent ? [SUBAGENT_RULESET, SUBAGENT_BRIEF] : [RULESET];
+    const skipRuleset =
+      settingOff('RULESET') || (event.source === 'resume' && transcriptHasRazorActive(event));
+
+    const blocks = [];
+    if (isAntigravitySubagent) {
+      if (!skipRuleset) blocks.push(SUBAGENT_RULESET);
+      blocks.push(SUBAGENT_BRIEF);
+    } else if (!skipRuleset) {
+      blocks.push(RULESET);
+    }
     const task = openTask(root);
     if (task) blocks.push(formatActiveTaskBlock(task));
 

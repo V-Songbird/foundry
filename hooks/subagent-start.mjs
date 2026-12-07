@@ -5,6 +5,7 @@ import {
   isFoundryDisabled,
   readStdinJson,
   resolveProjectRoot,
+  settingOff,
   SUBAGENT_RULESET,
   writeSessionOutput,
 } from '../lib/host-adapter.mjs';
@@ -21,7 +22,7 @@ function main() {
       return;
     }
 
-    const blocks = [SUBAGENT_RULESET, SUBAGENT_BRIEF];
+    const blocks = settingOff('RULESET') ? [SUBAGENT_BRIEF] : [SUBAGENT_RULESET, SUBAGENT_BRIEF];
     const task = openTask(root);
     if (task) {
       const clean = withoutHidden();
