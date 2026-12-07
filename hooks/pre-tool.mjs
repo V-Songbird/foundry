@@ -43,7 +43,9 @@ function main() {
 
     // 1. Invisible-Unicode instruction-file guard (Fix #11)
     if (!isCheckAllowed('unicode-guard', { root, settings, overrides })) {
-      const uniDeny = checkUnicodeGuard(call, root);
+      const uniDeny = checkUnicodeGuard(call, root, (rel) =>
+        isCheckAllowed('unicode-guard', { root, relFile: rel, settings, overrides })
+      );
       if (uniDeny) {
         writePreToolDecision(host, uniDeny);
         return;

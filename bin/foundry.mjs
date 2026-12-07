@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-import { resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { isAbsolute, parse, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { checkLiveScope, liveCodeChecks, readOverrides, recordOverride } from '../lib/code-checks.mjs';
 import { computeImpact, runDoctor } from '../lib/doctor.mjs';
@@ -81,6 +82,30 @@ class UsageError extends Error {
   }
 }
 
+function normalizeOverrideFile(rawFile, root, effectiveCwd) {
+  if (typeof rawFile !== 'string' || !rawFile.trim()) return null;
+  const trimmed = rawFile.trim();
+  if (/[*?[\]{}]/.test(trimmed)) return trimmed.replace(/\\/g, '/').replace(/^\.\//, '');
+  const ledgerRoot = resolveLedgerRoot(root);
+  const abs = isAbsolute(trimmed)
+    ? resolve(trimmed)
+    : existsSync(resolve(effectiveCwd, trimmed))
+      ? resolve(effectiveCwd, trimmed)
+      : existsSync(resolve(root, trimmed))
+        ? resolve(root, trimmed)
+        : existsSync(resolve(ledgerRoot, trimmed))
+          ? resolve(ledgerRoot, trimmed)
+          : resolve(effectiveCwd, trimmed);
+  for (const base of [resolve(root), resolve(ledgerRoot)]) {
+    if (parse(abs).root.toLowerCase() !== parse(base).root.toLowerCase()) continue;
+    const rel = relative(base, abs).replace(/\\/g, '/');
+    if (rel && rel !== '.' && rel !== '..' && !rel.startsWith('../') && !isAbsolute(rel)) {
+      return rel;
+    }
+  }
+  return trimmed.replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
 export function executeCli(argv, defaultCwd = process.cwd()) {
   const flags = parseCliArgs(argv);
   const [cmd, ...rest] = flags._;
@@ -97,9 +122,10 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
     };
   }
 
-  const root = flags.repo || flags.cwd
-    ? resolve(defaultCwd, String(flags.repo || flags.cwd))
-    : resolveProjectRoot({ cwd: defaultCwd }, 'claude');
+  const effectiveCwd = flags.cwd ? resolve(defaultCwd, String(flags.cwd)) : resolve(defaultCwd);
+  const root = flags.repo
+    ? resolve(defaultCwd, String(flags.repo))
+    : resolveProjectRoot({ cwd: effectiveCwd }, 'claude');
 
   if (cmd === 'task') {
     const sub = rest[0];
@@ -132,7 +158,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
       check,
       why: flags.why,
       repo: root,
-      file: flags.file || null,
+      file: normalizeOverrideFile(flags.file, root, effectiveCwd),
       taskId: active?.id ?? null,
     });
     return { exitCode: 0, payload: { ok: true, override } };
@@ -225,7 +251,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
       .map((s) => s.trim())
       .filter(Boolean);
     if (!targets.length) throw new UsageError('foundry impact requires <files>');
-    const targetCwd = flags.repo || flags.cwd ? root : resolve(defaultCwd);
+    const targetCwd = flags.repo && !flags.cwd ? root : effectiveCwd;
     const payload = computeImpact(root, targets, { cwd: targetCwd });
     return { exitCode: payload.ok === false ? 1 : 0, payload };
   }

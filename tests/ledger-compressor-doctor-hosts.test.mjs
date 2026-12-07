@@ -36,8 +36,9 @@ import {
   resolveLedgerRoot,
   resolveTaskTargetRoot,
   resolveVerifyTimeoutMs,
+  writeEntries,
 } from '../lib/ledger.mjs';
-import { readProjectCheckSettings } from '../lib/code-checks.mjs';
+import { checkDeletedTests, readProjectCheckSettings } from '../lib/code-checks.mjs';
 
 function makeTempDir(prefix = 'foundry-int-') {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -1238,13 +1239,69 @@ describe('Task 105 — Primary-to-worktree isolation, fail-closed WORKTREE_MISSI
       execFileSync('git', ['checkout', '--', 'src/beta.js'], { cwd: wt1 });
 
       // 3. resolveLedgerRoot propagation: overrides, .foundry.json, .foundry/off, verify --baseline, checkRoadmapGuard
-      // (a) foundry allow in primaryRoot works in wt1
-      executeCli(['allow', 'scope', '--file', 'src/beta.js', '--why', 'cross-worktree override check'], repo);
+      // (a) foundry allow --file in primaryRoot (or from wt1/src subdir) works in wt1 WITHOUT disabling scope globally on other files!
+      const allowBeta = executeCli(['allow', 'scope', '--file', 'beta.js', '--why', 'cross-worktree subdir override check'], join(wt1, 'src'));
+      assert.equal(allowBeta.payload.override.file, 'src/beta.js', 'allow --file from subdir must normalize to repo-relative path');
+
+      // Out-of-scope src/orchestrator.js in wt1 MUST STILL BE DENIED by pre-tool.mjs!
+      const wt1StillBlocksOrch = JSON.parse(
+        runHook(
+          'pre-tool.mjs',
+          'antigravity',
+          {
+            conversationId: 'c-wt1-scope',
+            workspacePaths: [wt1],
+            toolCall: {
+              name: 'edit_file',
+              args: { Path: join(wt1, 'src', 'orchestrator.js'), Target: '1', Replacement: '99' },
+            },
+          },
+          env,
+          wt1
+        )
+      );
+      assert.equal(wt1StillBlocksOrch.decision, 'deny', 'file-scoped scope override must never disable checkScope globally');
+      assert.equal(JSON.parse(wt1StillBlocksOrch.reason).code, 'OUT_OF_SCOPE_WRITE');
+
       writeFileSync(join(wt1, 'src', 'beta.js'), 'export const beta = 999;\n');
       const verify001Allowed = executeCli(['verify', '--id', '001'], repo);
       assert.equal(verify001Allowed.exitCode, 0);
       assert.equal(verify001Allowed.payload.scope.fires, false);
       execFileSync('git', ['checkout', '--', 'src/beta.js'], { cwd: wt1 });
+
+      // Relative entry.worktree in ROADMAP.jsonl resolves against ledgerRoot even when binding is absent and cwd is wt1
+      const savedEntries = readEntries(repo);
+      const origWt1Path = savedEntries[0].worktree;
+      savedEntries[0].worktree = '.claude/worktrees/task-001';
+      writeEntries(repo, savedEntries);
+      const savedBindingJson = readFileSync(wt1BindingFile, 'utf8');
+      rmSync(wt1BindingFile, { force: true });
+      rmSync(join(repo, '.git', 'worktrees', 'task-001', 'foundry-task.json'), { force: true });
+      const origProcCwd = process.cwd();
+      process.chdir(wt1);
+      try {
+        assert.equal(openTask(wt1)?.id, '001', 'relative entry.worktree must resolve against ledgerRoot');
+      } finally {
+        process.chdir(origProcCwd);
+        writeFileSync(wt1BindingFile, savedBindingJson, 'utf8');
+        savedEntries[0].worktree = origWt1Path;
+        writeEntries(repo, savedEntries);
+      }
+
+      // Dirty/ahead child worktree `foundry verify --id 001 --baseline` junctions primaryRoot/node_modules into detached baseline worktree
+      mkdirSync(join(repo, 'node_modules', 'hoisted-only-pkg'), { recursive: true });
+      writeFileSync(
+        join(repo, 'node_modules', 'hoisted-only-pkg', 'package.json'),
+        JSON.stringify({ name: 'hoisted-only-pkg', type: 'module', main: 'index.js' })
+      );
+      writeFileSync(join(repo, 'node_modules', 'hoisted-only-pkg', 'index.js'), 'export const ok = true;\n');
+      const baseDirtyWt = executeCli(
+        ['verify', '--id', '001', '--baseline', '--cmd', 'node -e "import(\'hoisted-only-pkg\').then(()=>process.exit(0))"'],
+        repo
+      );
+      assert.equal(baseDirtyWt.exitCode, 0);
+      assert.equal(baseDirtyWt.payload.baseline.steps[0].evaluated_in, 'detached_worktree');
+      assert.equal(baseDirtyWt.payload.baseline.steps[0].ok, true);
 
       // (b) untracked .foundry.json in primaryRoot falls back from wt1
       writeFileSync(join(repo, '.foundry.json'), JSON.stringify({ removed_checks: ['js.no-skip'] }));
@@ -1280,13 +1337,23 @@ describe('Task 105 — Primary-to-worktree isolation, fail-closed WORKTREE_MISSI
       );
       assert.equal(archiveGuard?.code, 'DIRECT_ROADMAP_EDIT_BLOCKED');
 
-      // 4. Closing task 001 from primaryRoot commits inside wt1 and deletes wt1's binding file in $PLUGIN_DATA/worktrees
+      // 4. Reused worktree binding survival + normal close cleanup + update-status cleanup
+      executeCli(
+        ['task', 'add', '--id', '003', '--wave', '2', '--title', 'Reuse wt1', '--touches', 'src/alpha.js', '--verify', 'node -e "process.exit(0)"'],
+        repo
+      );
+      executeCli(['task', 'start', '003'], wt1); // rebinds wt1 -> 003
       const closed001 = executeCli(['task', 'close', '--id', '001', '--commit', 'feat: close 001 from primary'], repo);
       assert.equal(closed001.exitCode, 0);
       assert.equal(closed001.payload.commit.committed, true);
-      assert.equal(existsSync(wt1BindingFile), false, 'task close must remove worktree binding file');
+      assert.equal(existsSync(wt1BindingFile), true, 'closing 001 must preserve reused worktree binding for 003');
+      assert.equal(JSON.parse(readFileSync(wt1BindingFile, 'utf8')).task_id, '003');
       const wt1Log = execFileSync('git', ['log', '-1', '--pretty=%s'], { cwd: wt1, encoding: 'utf8' }).trim();
       assert.equal(wt1Log, 'feat: close 001 from primary');
+
+      // Cancelling 003 via update-status cleans up wt1's binding immediately
+      executeCli(['task', 'update-status', '--id', '003', '--status', 'cancelled'], repo);
+      assert.equal(existsSync(wt1BindingFile), false, 'update-status out of in_progress must remove worktree binding file');
       execFileSync('git', ['worktree', 'remove', '--force', wt1], { cwd: repo });
 
       // 5. Deleting wt2 on disk causes resolveTaskTargetRoot, status --id, verify --id, and close --id to fail closed with WORKTREE_MISSING and clean binding
@@ -1341,11 +1408,64 @@ describe('Task 105 — Primary-to-worktree isolation, fail-closed WORKTREE_MISSI
 
       initGitRepo(repo);
       mkdirSync(join(repo, 'src'), { recursive: true });
-      mkdirSync(join(repo, 'docs'), { recursive: true });
+      mkdirSync(join(repo, 'tests'), { recursive: true });
+      mkdirSync(join(repo, 'docs', 'app', '(auth)'), { recursive: true });
       writeFileSync(join(repo, 'src', 'core.mjs'), 'export const core = () => 1;\n');
       writeFileSync(join(repo, 'src', 'consumer.mjs'), "import { core } from './core.mjs';\nexport const use = () => core();\n");
+      writeFileSync(join(repo, 'tests', 'core.test.mjs'), "import { core } from '../src/core.mjs';\nimport test from 'node:test';\ntest('c1', () => core());\ntest('c2', () => core());\n");
+      writeFileSync(join(repo, 'tests', 'other.test.mjs'), "import test from 'node:test';\ntest('o1', () => {});\ntest('o2', () => {});\n");
+      writeFileSync(join(repo, 'docs', 'app', '(auth)', 'login.md'), '# Login\n');
+      writeFileSync(join(repo, 'docs', 'my guide.md'), '# Space Guide\n');
       execFileSync('git', ['add', '.'], { cwd: repo });
       execFileSync('git', ['commit', '-q', '-m', 'init prec'], { cwd: repo });
+
+      // File-scoped deleted-test and unicode-guard overrides apply ONLY to the specified file, never repo-wide
+      executeCli(['allow', 'deleted-test', '--file', 'tests/core.test.mjs', '--why', 'single test file refactor'], repo);
+      assert.equal(
+        checkDeletedTests({
+          root: repo,
+          call: { tool: 'Write', cwd: repo, input: { file_path: join(repo, 'tests', 'core.test.mjs'), content: "import test from 'node:test';\ntest('c1', () => {});\n" } },
+        }).fires,
+        false
+      );
+      assert.equal(
+        checkDeletedTests({
+          root: repo,
+          call: { tool: 'Write', cwd: repo, input: { file_path: join(repo, 'tests', 'other.test.mjs'), content: "import test from 'node:test';\ntest('o1', () => {});\n" } },
+        }).fires,
+        true,
+        'file-scoped deleted-test override must not disable deleted-test on other test files'
+      );
+
+      executeCli(['allow', 'unicode-guard', '--file', 'AGENTS.local.md', '--why', 'fixture with zero-width sample'], repo);
+      const allowedLocalUni = JSON.parse(
+        runHook(
+          'pre-tool.mjs',
+          'antigravity',
+          {
+            conversationId: 'c-uni-105',
+            workspacePaths: [repo],
+            toolCall: { name: 'write_file', args: { Path: join(repo, 'AGENTS.local.md'), Content: '# Local\u200B\n' } },
+          },
+          env,
+          repo
+        )
+      );
+      assert.equal(allowedLocalUni.decision, 'allow');
+      const blockedMainUni = JSON.parse(
+        runHook(
+          'pre-tool.mjs',
+          'antigravity',
+          {
+            conversationId: 'c-uni-105',
+            workspacePaths: [repo],
+            toolCall: { name: 'write_file', args: { Path: join(repo, 'AGENTS.md'), Content: '# Main\u200B\n' } },
+          },
+          env,
+          repo
+        )
+      );
+      assert.equal(blockedMainUni.decision, 'deny', 'file-scoped unicode-guard override must not disable guard on AGENTS.md');
 
       // 1. evaluateLoopMeter: narrowed prefix pass does NOT erase sibling test failures; full verify step pass clears step + prefix runs without wiping other verify steps
       const task = {
@@ -1477,8 +1597,27 @@ describe('Task 105 — Primary-to-worktree isolation, fail-closed WORKTREE_MISSI
       assert.ok(taskComp.hookSpecificOutput.updatedToolOutput.task.output.length < bigTaskOut.length);
       removeSessionSidecars('s-taskout-105');
 
-      // 4. checkMarkdownRefs: CommonMark 4-backtick outer fences, inline code spans, and full relative CASE_MISMATCH into own dir
-      writeFileSync(join(repo, 'docs', 'guide.md'), '# Real Heading\n\n````markdown\n# Fake Fence Heading\n```js\n// [fake](nope.md)\n```\nStill inside 4-backtick fence: [also-fake](nope2.md)\n````\n');
+      // 4. checkMarkdownRefs: CommonMark 4-backtick & blockquoted fences, YAML frontmatter # comments, inline code spans, balanced parens / <spaces>, and full relative CASE_MISMATCH
+      writeFileSync(
+        join(repo, 'docs', 'guide.md'),
+        [
+          '---',
+          'type: reference',
+          '# Real Heading',
+          'summary: frontmatter YAML comment must not shift heading slug',
+          '---',
+          '',
+          '# Real Heading',
+          '',
+          '````markdown',
+          '# Fake Fence Heading',
+          '```js',
+          '// [fake](nope.md)',
+          '```',
+          'Still inside 4-backtick fence: [also-fake](nope2.md)',
+          '````',
+        ].join('\n')
+      );
       writeFileSync(
         join(repo, 'docs', 'intro.md'),
         [
@@ -1491,7 +1630,15 @@ describe('Task 105 — Primary-to-worktree isolation, fail-closed WORKTREE_MISSI
           '```',
           '[inside-tilde-fence](missing5.md)',
           '~~~~',
-          'Valid anchor after 4-tick fence: [Guide](guide.md#real-heading).',
+          '> ````markdown',
+          '> ```js',
+          '> // [inside-blockquote-fence](missing6.md)',
+          '> ```',
+          '> Still inside blockquoted 4-tick fence: [also-bq-fake](missing7.md)',
+          '> ````',
+          'Valid anchor after frontmatter comment + 4-tick fence: [Guide](guide.md#real-heading).',
+          'Valid parens route & angle-space links: [Login](app/(auth)/login.md) and [Space](<./my guide.md>).',
+          'Broken parens route link preserves full target: [BadParens](app/(auth)/missing-route.md).',
           'Fake anchor inside 4-tick fence must fail: [Fake](guide.md#fake-fence-heading).',
           'Code label on real broken link must fire: [`brokenCode()`](does-not-exist.md).',
           'Case mismatch back into own directory: [GuideWrongDir](../DOCS/guide.md).',
@@ -1500,22 +1647,29 @@ describe('Task 105 — Primary-to-worktree isolation, fail-closed WORKTREE_MISSI
       const mdRes = checkMarkdownRefs(repo);
       assert.equal(mdRes.ok, false);
       assert.equal(
-        mdRes.findings.some((f) => /missing[1-5]\.md|nope/.test(f.target || f.message)),
+        mdRes.findings.some((f) => /missing[1-7]\.md|nope|login\.md|my guide\.md|#real-heading/.test(f.target || f.message)),
         false,
-        `fenced and inline-code links must be ignored, got ${JSON.stringify(mdRes.findings)}`
+        `fenced, inline-code, parens, and angle-space valid links must pass, got ${JSON.stringify(mdRes.findings)}`
       );
       assert.ok(mdRes.findings.some((f) => f.code === 'BROKEN_ANCHOR' && f.message.includes('#fake-fence-heading')));
       assert.ok(mdRes.findings.some((f) => f.code === 'BROKEN_LINK' && f.target === 'does-not-exist.md'));
+      assert.ok(mdRes.findings.some((f) => f.code === 'BROKEN_LINK' && f.target === 'app/(auth)/missing-route.md'));
       const ownDirCase = mdRes.findings.find((f) => f.code === 'CASE_MISMATCH' && f.target === '../DOCS/guide.md');
       assert.ok(ownDirCase, 'expected CASE_MISMATCH for ../DOCS/guide.md');
       assert.equal(ownDirCase.expected, '../docs/guide.md', 'expected full relative path ../docs/guide.md');
 
-      // 5. foundry impact resolves relative to defaultCwd and returns ok: false on missing files
+      // 5. foundry impact resolves relative to defaultCwd (and --cwd <subdir>) while scanning full repo root, and returns ok: false on missing files
       const impSubdir = executeCli(['impact', 'core.mjs'], join(repo, 'src'));
       assert.equal(impSubdir.exitCode, 0);
       assert.equal(impSubdir.payload.ok, true);
       assert.equal(impSubdir.payload.target, 'src/core.mjs');
       assert.ok(impSubdir.payload.direct_callers.includes('src/consumer.mjs'));
+      assert.ok(impSubdir.payload.related_tests.includes('tests/core.test.mjs'));
+
+      const impCwdFlag = executeCli(['impact', '--cwd', 'src', 'core.mjs'], repo);
+      assert.equal(impCwdFlag.exitCode, 0);
+      assert.equal(impCwdFlag.payload.target, 'src/core.mjs');
+      assert.ok(impCwdFlag.payload.related_tests.includes('tests/core.test.mjs'), '--cwd subdir must still scan full repo root');
 
       const impMissing = executeCli(['impact', 'does-not-exist.mjs'], join(repo, 'src'));
       assert.equal(impMissing.exitCode, 1);
@@ -1564,8 +1718,8 @@ describe('Task 105 — Primary-to-worktree isolation, fail-closed WORKTREE_MISSI
       const docStrict = runDoctor(repo, { hooks: true, strictParity: true, home: fakeHome, pkgRoot: pkgDir });
       assert.equal(docStrict.ok, false);
 
-      // Trust repo in config.toml -> project_trusted becomes true and trust advisory clears
-      writeFileSync(join(codexDir, 'config.toml'), `[projects.'${repo}']\ntrust_level = "trusted"\n`);
+      // Trust repo in config.toml (even with trailing comment containing [...]) -> project_trusted becomes true and trust advisory clears
+      writeFileSync(join(codexDir, 'config.toml'), `[projects.'${repo}'] # trusted [workstation]\ntrust_level = "trusted"\n`);
       const docTrusted = runDoctor(repo, { hooks: true, home: fakeHome, pkgRoot: pkgDir });
       assert.equal(docTrusted.hosts.codex.project_trusted, true);
       assert.equal(docTrusted.advisories.some((a) => a.includes('trust_level = "trusted"')), false);
