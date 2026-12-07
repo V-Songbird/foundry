@@ -23,7 +23,7 @@ import {
   discoverAntigravityTranscripts,
 } from '../lib/doctor.mjs';
 import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
-import { evaluateTaskVerification, openTask } from '../lib/ledger.mjs';
+import { evaluateTaskVerification, openTask, resolveVerifyTimeoutMs } from '../lib/ledger.mjs';
 
 function makeTempDir(prefix = 'foundry-int-') {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -497,5 +497,113 @@ describe('Fix #15 & #16 — Stop hook question passthrough and 3-host compact JS
     assert.equal(imp.exitCode, 0);
     assert.ok(imp.payload.direct_callers.includes('hooks/pre-tool.mjs'));
     assert.ok(imp.payload.related_tests.length >= 1);
+  });
+});
+
+describe('Task 101 — Lazy baseline verify cache (detached worktree when dirty, zero git stash), model-controlled timeout, and bounded close failure JSON', () => {
+  it('evaluates dirty baseline in a temporary detached worktree without git stash, caches by (base_head_tree_sha, cmd), honors --timeout-ms / FOUNDRY_VERIFY_TIMEOUT_MS, and emits bounded stdout/stderr + exit_code on task close failure', () => {
+    const repo = makeTempDir('foundry-101-');
+    const dataDir = makeTempDir('foundry-101-data-');
+    const prevData = process.env.FOUNDRY_PLUGIN_DATA;
+    const prevTimeout = process.env.FOUNDRY_VERIFY_TIMEOUT_MS;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+
+    try {
+      // Timeout bounds (1_000..86_400_000 ms) + invalid flag rejection
+      assert.equal(resolveVerifyTimeoutMs(undefined, undefined), 300_000);
+      assert.equal(resolveVerifyTimeoutMs('2500'), 2_500);
+      assert.equal(resolveVerifyTimeoutMs('250'), 1_000);
+      assert.equal(resolveVerifyTimeoutMs('999999999'), 86_400_000);
+      assert.equal(resolveVerifyTimeoutMs(undefined, '45000'), 45_000);
+      assert.throws(() => resolveVerifyTimeoutMs('0'), /--timeout-ms/);
+      assert.throws(() => resolveVerifyTimeoutMs('not-a-number'), /--timeout-ms/);
+
+      initGitRepo(repo);
+      writeFileSync(join(repo, 'mod.js'), 'export const val = 42;\n');
+      writeFileSync(
+        join(repo, 'check.js'),
+        "import { val } from './mod.js';\nif (val !== 42) { console.error('BROKEN_VAL=' + val); process.exit(3); }\nconsole.log('BASELINE_OK');\n"
+      );
+      writeFileSync(join(repo, 'package.json'), JSON.stringify({ type: 'module' }));
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'clean baseline'], { cwd: repo });
+      const baseTreeSha = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { cwd: repo, encoding: 'utf8' }).trim();
+
+      // Seed an existing stash entry to prove baseline evaluation NEVER touches git stash
+      writeFileSync(join(repo, 'mod.js'), 'export const val = 999;\n');
+      execFileSync('git', ['stash', 'push', '-q', '-m', 'user-existing-stash'], { cwd: repo });
+      const stashBefore = execFileSync('git', ['stash', 'list'], { cwd: repo, encoding: 'utf8' });
+      assert.match(stashBefore, /user-existing-stash/);
+
+      // Start task 001, then break mod.js in dirty working tree AND leave an untracked file
+      executeCli(['task', 'add', '--title', 'Break then fix mod', '--touches', 'mod.js', '--verify', 'node check.js'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'mod.js'), 'export const val = 0;\n');
+      writeFileSync(join(repo, 'untracked-note.txt'), 'keep me intact\n');
+
+      // 1. Run `foundry verify --baseline`: dirty tree forces detached worktree at base_head (where val === 42 passes!)
+      const baseRun1 = executeCli(['verify', '--baseline'], repo);
+      assert.equal(baseRun1.exitCode, 0);
+      assert.equal(baseRun1.payload.base_head_tree_sha, baseTreeSha);
+      assert.equal(baseRun1.payload.baseline.all_passed, true);
+      assert.equal(baseRun1.payload.baseline.steps.length, 1);
+      assert.equal(baseRun1.payload.baseline.steps[0].ok, true);
+      assert.equal(baseRun1.payload.baseline.steps[0].cached, false);
+      assert.equal(baseRun1.payload.baseline.steps[0].evaluated_in, 'detached_worktree');
+
+      // Dirty working tree, untracked file, git stash, and git worktree list are all preserved cleanly
+      assert.equal(readFileSync(join(repo, 'mod.js'), 'utf8'), 'export const val = 0;\n');
+      assert.equal(readFileSync(join(repo, 'untracked-note.txt'), 'utf8'), 'keep me intact\n');
+      assert.equal(execFileSync('git', ['stash', 'list'], { cwd: repo, encoding: 'utf8' }), stashBefore);
+      const wtList = execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repo, encoding: 'utf8' });
+      assert.equal((wtList.match(/^worktree /gm) || []).length, 1, 'temporary detached worktree must be removed');
+
+      // 2. Second `foundry verify --baseline` hits lazy cache in $PLUGIN_DATA without re-running
+      const baseRun2 = executeCli(['verify', '--baseline'], repo);
+      assert.equal(baseRun2.payload.baseline.steps[0].cached, true);
+      assert.equal(baseRun2.payload.baseline.steps[0].ok, true);
+
+      // Clean up untracked file before close so live scope stays clean
+      rmSync(join(repo, 'untracked-note.txt'), { force: true });
+
+      // 3. Failing `task close` emits bounded stdout/stderr tail + exit_code + cached baseline proof
+      writeFileSync(
+        join(repo, 'mod.js'),
+        `export const val = 7;\nconsole.log('X'.repeat(5000) + '\\nTAIL_STDOUT_MARKER');\nconsole.error('Y'.repeat(5000) + '\\nTAIL_STDERR_MARKER');\n`
+      );
+      const failedClose = executeCli(['task', 'close', '--id', '001'], repo);
+      assert.equal(failedClose.exitCode, 1);
+      assert.equal(failedClose.payload.ok, false);
+      assert.equal(failedClose.payload.code, 'VERIFY_FAILED');
+      assert.equal(failedClose.payload.exit_code, 3);
+      assert.match(failedClose.payload.stdout, /\.\.\.\[truncated \d+ chars\]/);
+      assert.match(failedClose.payload.stdout, /TAIL_STDOUT_MARKER$/);
+      assert.ok(failedClose.payload.stdout.length <= 2100);
+      assert.match(failedClose.payload.stderr, /\.\.\.\[truncated \d+ chars\]/);
+      assert.match(failedClose.payload.stderr, /BROKEN_VAL=7$/);
+      assert.ok(failedClose.payload.stderr.length <= 2100);
+      assert.equal(failedClose.payload.baseline?.cached, true);
+      assert.equal(failedClose.payload.baseline?.pre_existing_failure, false);
+
+      // 4. Model-controlled timeout (`--timeout-ms 1000` / `FOUNDRY_VERIFY_TIMEOUT_MS`) interrupts hung command
+      executeCli(
+        ['task', 'correct', '--id', '001', '--verify', 'node -e "setTimeout(() => {}, 1500)"'],
+        repo
+      );
+      process.env.FOUNDRY_VERIFY_TIMEOUT_MS = '1000';
+      const timedOutClose = executeCli(['task', 'close', '--id', '001'], repo);
+      assert.equal(timedOutClose.exitCode, 1);
+      assert.equal(timedOutClose.payload.ok, false);
+      assert.equal(timedOutClose.payload.timed_out, true);
+      assert.equal(timedOutClose.payload.timeout_ms, 1000);
+      assert.notEqual(timedOutClose.payload.exit_code, 0);
+    } finally {
+      if (prevData === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevData;
+      if (prevTimeout === undefined) delete process.env.FOUNDRY_VERIFY_TIMEOUT_MS;
+      else process.env.FOUNDRY_VERIFY_TIMEOUT_MS = prevTimeout;
+      rmSync(repo, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
   });
 });

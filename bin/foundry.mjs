@@ -4,7 +4,14 @@ import { pathToFileURL } from 'node:url';
 import { checkLiveScope, liveCodeChecks, readOverrides, recordOverride } from '../lib/code-checks.mjs';
 import { computeImpact, runDoctor } from '../lib/doctor.mjs';
 import { resolveProjectRoot } from '../lib/host-adapter.mjs';
-import { evaluateTaskVerification, openTask, runTaskCommand } from '../lib/ledger.mjs';
+import {
+  evaluateBaselineVerification,
+  evaluateTaskVerification,
+  openTask,
+  resolveVerifyTimeoutMs,
+  runTaskCommand,
+  splitVerifySteps,
+} from '../lib/ledger.mjs';
 
 const BOOLEAN_FLAGS = new Set([
   'json',
@@ -16,6 +23,8 @@ const BOOLEAN_FLAGS = new Set([
   'stats',
   'no-run',
   'list',
+  'baseline',
+  'refresh',
   'help',
   'h',
 ]);
@@ -136,15 +145,25 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
   if (cmd === 'verify') {
     const task = openTask(root);
     const baseRef = String(flags.base || task?.base_head || 'HEAD');
+    const timeoutMs = resolveVerifyTimeoutMs(flags['timeout-ms']);
     const code = liveCodeChecks({ root, baseRef });
     const scope = task ? checkLiveScope({ root, task }) : { fires: false };
     const verification = task ? evaluateTaskVerification(root, task) : null;
-    const ok = code.ok && !scope.fires;
+    const baseline = flags.baseline
+      ? evaluateBaselineVerification(root, {
+          baseRef,
+          commands: flags.cmd ?? flags.verify ? splitVerifySteps(flags.cmd ?? flags.verify) : (task?.verify ?? []),
+          timeoutMs,
+          refresh: Boolean(flags.refresh),
+        })
+      : null;
+    const ok = baseline ? baseline.available && baseline.all_passed : code.ok && !scope.fires;
     return {
       exitCode: ok ? 0 : 1,
       payload: {
         ok,
         base_ref: baseRef,
+        ...(baseline ? { base_head_tree_sha: baseline.base_head_tree_sha, timeout_ms: timeoutMs, baseline } : {}),
         code_checks: code,
         scope,
         active_task: task
@@ -180,6 +199,11 @@ function main() {
         ok: false,
         code: isUsage ? 'USAGE_ERROR' : err?.code || 'FOUNDRY_ERROR',
         error: err?.message || String(err),
+        ...(err?.command !== undefined ? { command: err.command } : {}),
+        ...(err?.exit_code !== undefined ? { exit_code: err.exit_code } : {}),
+        ...(err?.timed_out !== undefined ? { timed_out: err.timed_out } : {}),
+        ...(err?.stdout !== undefined ? { stdout: err.stdout } : {}),
+        ...(err?.stderr !== undefined ? { stderr: err.stderr } : {}),
       })}\n`
     );
     process.exitCode = isUsage ? 2 : 1;
