@@ -179,9 +179,15 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
   }
 
   if (cmd === 'impact') {
-    const target = flags.file ?? rest[0];
-    if (!target) throw new UsageError('foundry impact requires <file>');
-    const payload = computeImpact(root, String(target));
+    const targets = [
+      ...(flags.files ? String(flags.files).split(',') : []),
+      ...(flags.file ? String(flags.file).split(',') : []),
+      ...rest.flatMap((r) => String(r).split(',')),
+    ]
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!targets.length) throw new UsageError('foundry impact requires <files>');
+    const payload = computeImpact(root, targets);
     return { exitCode: 0, payload };
   }
 

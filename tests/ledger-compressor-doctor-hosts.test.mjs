@@ -19,8 +19,11 @@ import {
 } from '../lib/compressor.mjs';
 import {
   analyzeAntigravityTranscript,
+  checkMarkdownRefs,
+  computePackagedTreeDigest,
   detectAntigravityReadTruncation,
   discoverAntigravityTranscripts,
+  inspectInstalledHosts,
 } from '../lib/doctor.mjs';
 import { FOUNDRY_ROOT, resolveProjectRoot, RULESET, SUBAGENT_RULESET } from '../lib/host-adapter.mjs';
 import { evaluateTaskVerification, openTask, resolveLedgerRoot, resolveVerifyTimeoutMs } from '../lib/ledger.mjs';
@@ -999,6 +1002,145 @@ describe('Task 103 — foundry task pick-batch --worktree disjoint validation, -
       else process.env.FOUNDRY_PLUGIN_DATA = prevData;
       rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+});
+
+describe('Task 104 — Pull-only blob-SHA-cached foundry impact, 3-host SHA-256 cache parity (hasGit: false), and case-exact + related_files checkMarkdownRefs()', () => {
+  it('caches impact by git ls-files -s blob SHA with 0 hook auto-injection, verifies SHA-256 tree parity across 3 installed caches (hasGit: false), and catches case mismatches + broken YAML related_files', () => {
+    const repo = makeTempDir('foundry-104-');
+    const fakeHome = makeTempDir('foundry-104-home-');
+    const pkgDir = makeTempDir('foundry-104-pkg-');
+    const dataDir = makeTempDir('foundry-104-data-');
+    const prevData = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+
+    try {
+      // 1. Verify 0 hook auto-injection of impact / doctor across hooks/*.mjs
+      for (const hookName of readdirSync(join(FOUNDRY_ROOT, 'hooks')).filter((f) => f.endsWith('.mjs'))) {
+        const src = readFileSync(join(FOUNDRY_ROOT, 'hooks', hookName), 'utf8');
+        assert.doesNotMatch(src, /computeImpact|doctor\.mjs/, `${hookName} must never auto-inject foundry impact`);
+      }
+
+      // 2. Git blob-SHA-cached `foundry impact <files>` (multi-file + exported symbols + cache hits)
+      initGitRepo(repo);
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      mkdirSync(join(repo, 'tests'), { recursive: true });
+      writeFileSync(join(repo, 'src', 'core.mjs'), 'export function runCore() { return 1; }\nexport const CORE_VER = 2;\n');
+      writeFileSync(join(repo, 'src', 'util.mjs'), 'export const fmt = (x) => String(x);\n');
+      writeFileSync(
+        join(repo, 'src', 'app.mjs'),
+        "// import './fake.mjs'\nimport { runCore } from './core.mjs';\nimport { fmt } from './util.mjs';\nexport const start = () => fmt(runCore());\n"
+      );
+      writeFileSync(
+        join(repo, 'tests', 'core.test.mjs'),
+        "import { runCore } from '../src/core.mjs';\nrunCore();\n"
+      );
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init impact repo'], { cwd: repo });
+
+      const imp1 = executeCli(['impact', 'src/core.mjs', 'src/util.mjs'], repo);
+      assert.equal(imp1.exitCode, 0);
+      assert.deepEqual(imp1.payload.targets, ['src/core.mjs', 'src/util.mjs']);
+      assert.deepEqual(imp1.payload.exported_symbols['src/core.mjs'], ['CORE_VER', 'runCore']);
+      assert.ok(imp1.payload.direct_callers.includes('src/app.mjs'));
+      assert.ok(imp1.payload.direct_callers.includes('tests/core.test.mjs'));
+      assert.ok(imp1.payload.related_tests.includes('tests/core.test.mjs'));
+      assert.equal(imp1.payload.cache.misses, 4);
+      assert.equal(imp1.payload.cache.hits, 0);
+
+      // Second call hits 100% git ls-files -s blob-SHA cache in $PLUGIN_DATA (0 misses!)
+      const imp2 = executeCli(['impact', 'src/core.mjs'], repo);
+      assert.equal(imp2.payload.cache.hits, 4);
+      assert.equal(imp2.payload.cache.misses, 0);
+
+      // Uncommitted edit to src/util.mjs invalidates ONLY src/util.mjs (3 hits, 1 miss!)
+      writeFileSync(join(repo, 'src', 'util.mjs'), 'export const fmt = (x) => `[${x}]`;\nexport function trimIt(s) { return s.trim(); }\n');
+      const imp3 = executeCli(['impact', 'src/util.mjs'], repo);
+      assert.equal(imp3.payload.cache.hits, 3);
+      assert.equal(imp3.payload.cache.misses, 1);
+      assert.deepEqual(imp3.payload.exported_symbols, ['fmt', 'trimIt']);
+
+      // 3. SHA-256 packaged file-tree parity across 3 installed caches with hasGit: false
+      initGitRepo(pkgDir);
+      mkdirSync(join(pkgDir, '.claude-plugin'), { recursive: true });
+      mkdirSync(join(pkgDir, '.codex-plugin'), { recursive: true });
+      mkdirSync(join(pkgDir, 'hooks'), { recursive: true });
+      writeFileSync(join(pkgDir, 'plugin.json'), JSON.stringify({ name: 'foundry', version: '2.0.0' }));
+      writeFileSync(join(pkgDir, '.claude-plugin', 'plugin.json'), JSON.stringify({ name: 'foundry', version: '2.0.0' }));
+      writeFileSync(join(pkgDir, '.codex-plugin', 'plugin.json'), JSON.stringify({ name: 'foundry', version: '2.0.0' }));
+      writeFileSync(join(pkgDir, 'hooks', 'post-tool.mjs'), 'export const v = 1;\n');
+      execFileSync('git', ['add', '.'], { cwd: pkgDir });
+      execFileSync('git', ['commit', '-q', '-m', 'pkg'], { cwd: pkgDir });
+      // Add an untracked local file in pkgDir (e.g., ROADMAP.jsonl) -> must NOT affect packaged tree digest
+      writeFileSync(join(pkgDir, 'ROADMAP.jsonl'), '{"_foreman_format":2}\n');
+
+      const claudeCache = join(fakeHome, '.claude', 'plugins', 'cache', 'foundry', 'foundry', '2.0.0');
+      const codexCache = join(fakeHome, '.codex', 'plugins', 'cache', 'foundry', 'foundry', '2.0.0');
+      const agCache = join(fakeHome, '.gemini', 'config', 'plugins', 'foundry');
+      for (const dest of [claudeCache, codexCache, agCache]) {
+        for (const rel of ['plugin.json', '.claude-plugin/plugin.json', '.codex-plugin/plugin.json', 'hooks/post-tool.mjs']) {
+          mkdirSync(join(dest, rel, '..'), { recursive: true });
+          writeFileSync(join(dest, rel), readFileSync(join(pkgDir, rel)));
+        }
+      }
+      writeFileSync(
+        join(fakeHome, '.claude', 'plugins', 'installed_plugins.json'),
+        JSON.stringify({ plugins: { 'foundry@foundry': [{ version: '2.0.0', installPath: claudeCache }] } })
+      );
+
+      const pkgDigest = computePackagedTreeDigest(pkgDir);
+      assert.equal(pkgDigest.hasGit, true);
+      const parityOk = inspectInstalledHosts(fakeHome, pkgDir);
+      for (const host of ['claude', 'codex', 'antigravity']) {
+        assert.equal(parityOk.hosts[host].hasGit, false, `${host} cache must report hasGit: false`);
+        assert.equal(parityOk.hosts[host].tree_sha256, pkgDigest.tree_sha256);
+        assert.equal(parityOk.hosts[host].parity, true);
+      }
+      assert.equal(parityOk.cache_parity.exact_parity, true);
+      assert.deepEqual(parityOk.advisories, []);
+
+      // Mutate 1 byte in Codex cache -> parity turns false and reports drifted host
+      writeFileSync(join(codexCache, 'hooks', 'post-tool.mjs'), 'export const v = 999;\n');
+      const parityDrift = inspectInstalledHosts(fakeHome, pkgDir);
+      assert.equal(parityDrift.hosts.codex.parity, false);
+      assert.deepEqual(parityDrift.cache_parity.drifted_hosts, ['codex']);
+      assert.equal(parityDrift.cache_parity.exact_parity, false);
+      assert.ok(parityDrift.advisories.some((a) => a.startsWith('codex:')));
+
+      // 4. Case-exact paths + YAML frontmatter related_files in checkMarkdownRefs()
+      mkdirSync(join(repo, 'docs'), { recursive: true });
+      writeFileSync(join(repo, 'README.md'), '# Exact Title\n\nSee [Core](src/core.mjs).\n');
+      writeFileSync(
+        join(repo, 'docs', 'architecture.md'),
+        [
+          '---',
+          'type: reference',
+          'summary: Test doc',
+          'related_files:',
+          '  - src/core.mjs',
+          '  - SRC/util.mjs',
+          '  - src/missing.mjs',
+          '---',
+          '',
+          '# Architecture',
+          '',
+          'Wrong link casing: [readme](../readme.md#exact-title).',
+        ].join('\n')
+      );
+      const refsRes = checkMarkdownRefs(repo);
+      assert.equal(refsRes.ok, false);
+      const codes = refsRes.findings.map((f) => `${f.code}:${f.target}`);
+      assert.ok(codes.includes('CASE_MISMATCH:SRC/util.mjs'), `expected frontmatter CASE_MISMATCH, got ${codes}`);
+      assert.ok(codes.includes('BROKEN_RELATED_FILE:src/missing.mjs'), `expected BROKEN_RELATED_FILE, got ${codes}`);
+      assert.ok(codes.includes('CASE_MISMATCH:../readme.md#exact-title'), `expected link CASE_MISMATCH, got ${codes}`);
+    } finally {
+      if (prevData === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevData;
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(fakeHome, { recursive: true, force: true });
+      rmSync(pkgDir, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
     }
   });
 });
