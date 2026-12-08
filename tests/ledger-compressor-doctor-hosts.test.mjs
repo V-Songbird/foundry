@@ -211,8 +211,9 @@ describe('Fix #2, #6 & #14 — Single ROADMAP.jsonl ledger, base_head sealing, e
       ev = evaluateTaskVerification(repo, openTask(repo));
       assert.equal(ev.steps[0].status, 'verified');
 
-      // Close task with --no-run succeeds using the sealed proof
-      const closed = executeCli(['task', 'close', '001', '--no-run'], repo);
+      // An agent-run green step never seals close: --no-run refuses, close runs verify[] itself
+      assert.throws(() => executeCli(['task', 'close', '001', '--no-run'], repo), /Unverified verify\[\] steps/);
+      const closed = executeCli(['task', 'close', '001'], repo);
       assert.equal(closed.exitCode, 0);
       assert.equal(closed.payload.status, 'completed');
       assert.ok(closed.payload.proof.tree_digest);
