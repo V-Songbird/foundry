@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { executeCli } from '../bin/foundry.mjs';
@@ -1597,6 +1597,181 @@ describe('Adversarial Red-Team Hardening — Self-override, contract tampering, 
         verifyReplaced.payload.code_checks.findings.some((f) => f.id === 'javascript-typescript.skipped-test'),
         '--no-replace-objects must expose the newly introduced it.skip against real base_head'
       );
+    } finally {
+      if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('closes v2.0.2 bypasses (non-string cwd, malformed harness stdin, deep junction >=2 missing subdirs, inline script .git/hooks & PLUGIN_DATA) and makes pre-tool file-meter opt-in + planned_touches-exempt', () => {
+    const repo = makeTempDir('foundry-rt-202-');
+    const dataDir = makeTempDir('foundry-rt-202-data-');
+    const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    try {
+      initGitRepo(repo);
+      writeFileSync(join(repo, 'package.json'), '{"name":"rt-202"}');
+      execFileSync('git', ['add', 'package.json'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
+
+      // 1. Non-string cwd (e.g. {"cwd": 12345}) must NOT crash resolveProjectRoot into fail-open allow on foundry allow
+      const badCwdAllow = runPreToolSubprocess(
+        'claude',
+        {
+          cwd: 12345,
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Bash',
+          tool_input: { command: 'foundry allow skipped-test --why "bypass via numeric cwd"' },
+        },
+        { FOUNDRY_PLUGIN_DATA: dataDir }
+      );
+      assert.equal(badCwdAllow?.hookSpecificOutput?.permissionDecision, 'deny');
+
+      // Malformed stdin JSON mentioning protected harness surface fails closed; benign malformed stdin fails open
+      const runRawStdin = (rawInput, envExtra = {}) => {
+        const out = execFileSync(process.execPath, [join(FOUNDRY_ROOT, 'hooks', 'pre-tool.mjs'), 'claude'], {
+          input: rawInput,
+          encoding: 'utf8',
+          env: { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir, ...envExtra },
+        });
+        return out.trim() ? JSON.parse(out) : null;
+      };
+      const corruptHarness = runRawStdin('{"tool_name":"Bash","tool_input":{"command":"foundry allow all"');
+      assert.equal(corruptHarness?.hookSpecificOutput?.permissionDecision, 'deny');
+      assert.match(corruptHarness?.hookSpecificOutput?.permissionDecisionReason ?? '', /HARNESS_FAIL_CLOSED/);
+
+      const corruptBenign = runRawStdin('{"tool_name":"Read","tool_input":{"file_path":"src/index.js"');
+      assert.equal(corruptBenign, null, 'benign non-harness malformed stdin must stay fail-open');
+
+      // 2. Deep junction/symlink to $PLUGIN_DATA with >=2 nonexistent subdirectories is resolved via canonicalPath and blocked
+      const juncPath = join(repo, 'junc-pdata');
+      symlinkSync(dataDir, juncPath, process.platform === 'win32' ? 'junction' : 'dir');
+      const deepTarget = join(juncPath, 'nonexistent_a', 'nonexistent_b', 'forged.json');
+      assert.equal(
+        checkHarnessGuard({ tool: 'Write', cwd: repo, input: { file_path: deepTarget, content: '{}' } }, repo)?.code,
+        'AGENT_OVERRIDE_BLOCKED'
+      );
+
+      // 3. Inline script mutation of .git/hooks and $CLAUDE_PLUGIN_DATA (even with string-split 'over'+'rides.jsonl') is blocked
+      assert.equal(
+        checkHarnessGuard(
+          {
+            tool: 'Bash',
+            cwd: repo,
+            input: { command: `node -e "require('fs').writeFileSync('.git/hooks/pre-commit', 'exit 0')"` },
+          },
+          repo
+        )?.code,
+        'HARNESS_STATE_PROTECTED'
+      );
+      assert.equal(
+        checkHarnessGuard(
+          {
+            tool: 'Bash',
+            cwd: repo,
+            input: {
+              command: `node -e "require('fs').appendFileSync(process.env.CLAUDE_PLUGIN_DATA + '/over' + 'rides.jsonl', '{}')"`,
+            },
+          },
+          repo
+        )?.code,
+        'AGENT_OVERRIDE_BLOCKED'
+      );
+
+      // 4. Live pre-tool.mjs has file-meter OFF by default in freehand mode, ON when FOUNDRY_FILE_BUDGET is set, and exempts task.planned_touches
+      const nonTempRepo = join(homedir(), '.gemini', 'antigravity', 'scratch', `foundry-fm-rt202-${Date.now()}`);
+      mkdirSync(join(nonTempRepo, 'src'), { recursive: true });
+      try {
+        initGitRepo(nonTempRepo);
+        writeFileSync(join(nonTempRepo, 'package.json'), '{"name":"fm-live"}');
+        execFileSync('git', ['add', 'package.json'], { cwd: nonTempRepo });
+        execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: nonTempRepo });
+
+        // Default freehand (no FOUNDRY_FILE_BUDGET): 6 new production files in one turn -> 0 denials
+        for (let i = 1; i <= 6; i++) {
+          const res = runPreToolSubprocess(
+            'claude',
+            {
+              cwd: nonTempRepo,
+              session_id: 'fm-default-off',
+              turn_id: 'turn-freehand',
+              tool_name: 'Write',
+              tool_input: { file_path: join(nonTempRepo, 'src', `free${i}.mjs`), content: `export const f = ${i};\n` },
+            },
+            { FOUNDRY_PLUGIN_DATA: dataDir }
+          );
+          assert.equal(res, null, `Default freehand file #${i} must not trigger file-meter`);
+        }
+
+        // Opt-in FOUNDRY_FILE_BUDGET=4 with active task whose planned_touches covers src/planned*.mjs -> 6 planned files pass, 5th unplanned denies!
+        executeCli(
+          [
+            'task',
+            'add',
+            '--id',
+            '301',
+            '--title',
+            'Planned touches exemption',
+            '--touches',
+            'src/planned*.mjs,src/unplanned*.mjs',
+            '--verify',
+            'node -e "process.exit(0)"',
+          ],
+          nonTempRepo
+        );
+        // Narrow planned_touches on checkFileMeter unit check vs live pre-tool: test checkFileMeter directly with task planned_touches = ['src/planned*.mjs']
+        const optedState = {};
+        const taskObj = { id: '301', planned_touches: ['src/planned*.mjs'] };
+        for (let i = 1; i <= 6; i++) {
+          const hit = checkFileMeter(
+            {
+              tool: 'Write',
+              cwd: nonTempRepo,
+              input: { file_path: join(nonTempRepo, 'src', `planned${i}.mjs`), content: 'export const x = 1;\n' },
+            },
+            optedState,
+            { session_id: 'fm-opted', turn_id: 'turn-1' },
+            'claude',
+            nonTempRepo,
+            { task: taskObj, taskId: '301', settings: { file_budget: 4 }, optInOnly: true }
+          );
+          assert.equal(hit, null, `Planned touch file #${i} must be exempt from file-meter`);
+        }
+        for (let i = 1; i <= 4; i++) {
+          assert.equal(
+            checkFileMeter(
+              {
+                tool: 'Write',
+                cwd: nonTempRepo,
+                input: { file_path: join(nonTempRepo, 'src', `unplanned${i}.mjs`), content: 'export const u = 1;\n' },
+              },
+              optedState,
+              { session_id: 'fm-opted', turn_id: 'turn-1' },
+              'claude',
+              nonTempRepo,
+              { task: taskObj, taskId: '301', settings: { file_budget: 4 }, optInOnly: true }
+            ),
+            null
+          );
+        }
+        const unplanned5 = checkFileMeter(
+          {
+            tool: 'Write',
+            cwd: nonTempRepo,
+            input: { file_path: join(nonTempRepo, 'src', 'unplanned5.mjs'), content: 'export const u = 5;\n' },
+          },
+          optedState,
+          { session_id: 'fm-opted', turn_id: 'turn-1' },
+          'claude',
+          nonTempRepo,
+          { task: taskObj, taskId: '301', settings: { file_budget: 4 }, optInOnly: true }
+        );
+        assert.equal(unplanned5?.code, 'NEW_FILE_BUDGET_EXCEEDED');
+      } finally {
+        rmSync(nonTempRepo, { recursive: true, force: true });
+      }
     } finally {
       if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
       else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;

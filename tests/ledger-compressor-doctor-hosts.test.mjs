@@ -14,6 +14,7 @@ import {
   NOTE_TEXT,
   removeSessionSidecars,
   runPostToolCompression,
+  SECTION_HEADER_RE,
   sessionSidecarDir,
   sidecarHash,
 } from '../lib/compressor.mjs';
@@ -2234,6 +2235,110 @@ describe('Bloque B & C — Antigravity post-tool loop-meter skip, lightweight ro
       else process.env.FOUNDRY_PLUGIN_DATA = prevData;
       rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+});
+
+describe('v2.0.2 — Section-aware output compression, Slim Docs reachability (UNLINKED_PUBLIC_DOC), and trimmed RULESET', () => {
+  it('preserves section headers in order without cross-section splicing, avoids TAP/diff/REPL false positives, lists crossed headers, and emits sidecar TOC', () => {
+    // 1. Strict SECTION_HEADER_RE avoids TAP, comments, unified diffs, dividers, and REPL lines
+    assert.equal(SECTION_HEADER_RE.test('=== ponytail'), true);
+    assert.equal(SECTION_HEADER_RE.test('=== Summary of foundry ==='), true);
+    assert.equal(SECTION_HEADER_RE.test('## Findings'), true);
+    assert.equal(SECTION_HEADER_RE.test('--- .private ---'), true);
+    assert.equal(SECTION_HEADER_RE.test('# Subtest: suite 1'), false);
+    assert.equal(SECTION_HEADER_RE.test('# pass 42'), false);
+    assert.equal(SECTION_HEADER_RE.test('--- a/lib/compressor.mjs'), false);
+    assert.equal(SECTION_HEADER_RE.test('--- b/lib/compressor.mjs'), false);
+    assert.equal(SECTION_HEADER_RE.test('================'), false);
+    assert.equal(SECTION_HEADER_RE.test('----------------'), false);
+    assert.equal(SECTION_HEADER_RE.test('>>> x = 1'), false);
+
+    // 2. Three === <repo> sections >40 lines each keep all 3 headers in order and keep every kept data row under its own header
+    const makeSection = (name) => [
+      `=== ${name}`,
+      ...Array.from({ length: 45 }, (_, idx) => `${name}_row_${idx + 1}: value=${(idx + 1) * 7}`),
+    ];
+    const multiSectionInput = [...makeSection('ponytail'), ...makeSection('chisle'), ...makeSection('foundry')].join('\n');
+    const sid = `sec-comp-${Date.now()}`;
+    try {
+      const compressed = compressText(multiSectionInput, { command: 'node compare.js', exitCode: 0, sessionId: sid, noSidecar: true });
+      const outLines = compressed.split('\n');
+      const pIdx = outLines.indexOf('=== ponytail');
+      const cIdx = outLines.indexOf('=== chisle');
+      const fIdx = outLines.indexOf('=== foundry');
+      assert.ok(pIdx !== -1 && cIdx > pIdx && fIdx > cIdx, `Expected all 3 section headers in order, got:\n${compressed}`);
+
+      let activeSection = null;
+      for (const line of outLines) {
+        if (line.startsWith('=== ')) {
+          activeSection = line.slice(4).trim();
+          continue;
+        }
+        const rowMatch = /^(ponytail|chisle|foundry)_row_\d+:/.exec(line);
+        if (rowMatch) {
+          assert.equal(rowMatch[1], activeSection, `Row '${line}' appeared under wrong section '${activeSection}'`);
+        }
+      }
+
+      // 3. >16 sections reports crossed section census in omission marker (must exceed 4,000-char GREP_MIN_CHARS threshold)
+      const twentyTwoSections = Array.from({ length: 24 }, (_, s) => [
+        `=== repo_${s + 1} ===`,
+        ...Array.from({ length: 8 }, (__, r) => `metric_${s + 1}_${r + 1} = ${'v'.repeat(30)}_${r}`),
+      ])
+        .flat()
+        .join('\n');
+      assert.ok(twentyTwoSections.length >= 4000);
+      const manyCompressed = compressText(twentyTwoSections, { command: 'node batch.js', exitCode: 0, noSidecar: true });
+      assert.match(manyCompressed, /crosses section/);
+
+      // 4. >=12 KB multi-section output writes sidecar and includes Sections TOC with L<n> offsets
+      const hugeSections = ['alpha', 'beta', 'gamma']
+        .flatMap((name) => [`=== ${name}`, ...Array.from({ length: 120 }, (_, i) => `${name} detail line ${i + 1}: ${'x'.repeat(35)}`)])
+        .join('\n');
+      assert.ok(hugeSections.length >= 12000);
+      const digest = compressText(hugeSections, { command: 'node huge.js', exitCode: 0, sessionId: sid });
+      assert.match(digest, /Sections \(3 total\):/);
+      assert.match(digest, /L1: === alpha/);
+      assert.match(digest, /L122: === beta/);
+      assert.match(digest, /L243: === gamma/);
+    } finally {
+      removeSessionSidecars(sid);
+    }
+  });
+
+  it('enforces Slim Docs reachability (UNLINKED_PUBLIC_DOC) on docs/{knowledge,apis}/ and verifies trimmed RULESET lengths', () => {
+    assert.equal(RULESET.length, 1279);
+    assert.equal(SUBAGENT_RULESET.length, 716);
+    assert.doesNotMatch(RULESET, /the best code is the code never written/i);
+    assert.doesNotMatch(RULESET, /Never cut: validation at trust boundaries/i);
+    assert.doesNotMatch(SUBAGENT_RULESET, /Never cut: validation at trust boundaries/i);
+
+    const repo = makeTempDir('foundry-slim-docs-');
+    try {
+      initGitRepo(repo);
+      mkdirSync(join(repo, 'docs', 'knowledge', 'private'), { recursive: true });
+      mkdirSync(join(repo, 'docs', 'apis'), { recursive: true });
+      writeFileSync(join(repo, '.gitignore'), 'docs/knowledge/private/\n');
+      writeFileSync(join(repo, 'AGENTS.md'), '# Project\n\nSee [Index](docs/index.md).\n');
+      writeFileSync(join(repo, 'docs', 'index.md'), '# Docs Index\n\n- [Linked Topic](knowledge/linked.md)\n');
+      writeFileSync(join(repo, 'docs', 'knowledge', 'linked.md'), '# Linked Topic\n\nReachable in 2 hops.\n');
+      writeFileSync(join(repo, 'docs', 'knowledge', 'orphan.md'), '# Orphan Topic\n\nNobody links here.\n');
+      writeFileSync(join(repo, 'docs', 'apis', 'orphan-api.md'), '# Orphan API\n\nNobody links here either.\n');
+      writeFileSync(join(repo, 'docs', 'knowledge', 'private', 'notes.md'), '# Private Note\n\nIgnored private scratch.\n');
+
+      const report = checkMarkdownRefs(repo);
+      assert.equal(report.ok, false);
+      const unlinked = report.findings.filter((f) => f.code === 'UNLINKED_PUBLIC_DOC').map((f) => f.file).sort();
+      assert.deepEqual(unlinked, ['docs/apis/orphan-api.md', 'docs/knowledge/orphan.md']);
+
+      // Linking orphan-api.md from README.md and removing orphan.md clears all findings
+      writeFileSync(join(repo, 'README.md'), '# Readme\n\nAPI reference: [API](docs/apis/orphan-api.md).\n');
+      rmSync(join(repo, 'docs', 'knowledge', 'orphan.md'));
+      const cleanReport = checkMarkdownRefs(repo);
+      assert.equal(cleanReport.ok, true, `Expected 0 findings once all public guides are reachable, got ${JSON.stringify(cleanReport.findings)}`);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
     }
   });
 });
