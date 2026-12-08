@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-import { existsSync } from 'node:fs';
-import { isAbsolute, parse, relative, resolve } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { checkLiveScope, collectOverridesForAudit, liveCodeChecks, readOverrides, recordOverride, revokeOverride } from '../lib/code-checks.mjs';
 import { computeImpact, computeImpactMap, runDoctor } from '../lib/doctor.mjs';
-import { resolveProjectRoot } from '../lib/host-adapter.mjs';
+import { FOUNDRY_ROOT, resolveProjectRoot } from '../lib/host-adapter.mjs';
 import {
   evaluateBaselineVerification,
   evaluateTaskVerification,
@@ -117,12 +117,18 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
   const [cmd, ...rest] = flags._;
 
   if (!cmd || cmd === 'help' || (flags.help && !cmd)) {
+    let pkgVersion = '2.0.0';
+    try {
+      pkgVersion = JSON.parse(readFileSync(join(FOUNDRY_ROOT, 'plugin.json'), 'utf8'))?.version || pkgVersion;
+    } catch {
+      /* fallback */
+    }
     return {
       exitCode: 0,
       payload: {
         ok: true,
         name: 'foundry',
-        version: '2.0.0',
+        version: pkgVersion,
         commands: ['task', 'allow', 'doctor', 'verify', 'impact'],
       },
     };

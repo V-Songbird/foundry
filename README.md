@@ -2,7 +2,7 @@
   <img src="assets/banner-light.png#gh-light-mode-only" alt="Foundry" width="900" />
   <img src="assets/banner-dark.png#gh-dark-mode-only" alt="Foundry" width="900" />
   <h1>Foundry 2.0</h1>
-  <p><strong>Deterministic guardrails, single-ledger task orchestration, and context compression in one zero-dependency 3-host plugin.</strong></p>
+  <p><strong>Zero-config deterministic guardrails, context compression, and opt-in task orchestration in one zero-dependency 3-host plugin.</strong></p>
 </div>
 
 <p align="center"><strong>Available on</strong></p>
@@ -16,14 +16,20 @@
 
 <p align="center"><a href="#install"><strong>Install</strong></a> · <a href="#what-foundry-enforces">What Foundry enforces</a> · <a href="#cli-reference">CLI reference</a> · <a href="#development">Development</a> · <a href="#security-and-license">Security &amp; license</a></p>
 
-Foundry 2.0 compiles five former standalone tools (`razor`, `collet`, `foreman`, `anneal`, and `hush`'s deterministic output compressor) into a single zero-dependency Node.js 22+ plugin (`name: "foundry"`, `v2.0.0`) and unified CLI (`bin/foundry.mjs`). Every hook event runs in one process with compact JSON diagnostics and zero cloud dependencies. UI customization for Claude Desktop now lives in its own standalone repository, [Mod Kit](https://github.com/V-Songbird/mod-kit).
+Foundry 2.0 compiles five former standalone tools (`razor`, `collet`, `foreman`, `anneal`, and `hush`'s deterministic output compressor) into a single zero-dependency Node.js 22+ plugin (`name: "foundry"`, `v2.0.1`) and unified CLI (`bin/foundry.mjs`). Install it and code normally with **zero setup or task files**—`ROADMAP.jsonl` activates only when you explicitly start a task. Every hook event runs in one local process with compact JSON diagnostics, zero telemetry, and zero runtime network calls. UI customization for Claude Desktop lives in standalone [Mod Kit](https://github.com/V-Songbird/mod-kit).
 
 ## What Foundry enforces
 
-- **Minimalism & dependency checkpoints:** Injects the 7-rung minimalism ladder at `SessionStart` (`1,370` chars / `~310–340` tokens; `728` chars / `~160–180` tokens on coding subagents, skipped for read-only `Explore`/`Plan`/`research` subagents) and gates undeclared imports, new manifest packages, shell installs, and turn file-creation bursts (`PreToolUse`: `~30 ms` in-process check time, `~67 ms` p50 subprocess on Windows including `~37 ms` Node startup). Monorepo ancestor manifests are unioned automatically, comments/strings/docstrings are blanked before import scanning, and conversation scratchpads stay exempt.
-- **6-language anti-shortcut & test-deletion guards:** Blocks skipped tests, lowered assertions, widened types, and deleted tests against `HEAD` across JavaScript/TypeScript, Python, Go, Rust, JVM, and .NET—while allowing legitimate platform/short-mode guards (`skipIf`, `@DisabledOnOs`, `testing.Short()`, `Box<dyn Any>`). Static JSON catalogues execute with zero dynamic `import()` from target repositories.
-- **Single-ledger `ROADMAP.jsonl` orchestration:** One file holds the project DAG, wave batches, and active task contract. Starting a task (`foundry task start <id>`) seals `base_head` to `HEAD`, restricts writes to `planned_touches`, records `verify[]` command runs via `PostToolUse` (unwrapping exit trailers and top-level exit codes), and seals a content-addressed `sha256` `tree_digest` integrity stamp on `foundry task close`.
-- **Invisible-Unicode guard & deterministic output compression:** Blocks zero-width, bidi, and Unicode tag injections across `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `*.local.md`, `*.override.md`, and `.github/copilot-instructions.md`. Compresses noisy tool outputs on Claude Code with 128-bit `sha256` secret-screened recovery sidecars while preserving chained `ls -la` tabular listings and prompt-cache sentinels across `--resume`.
+### Always-on, zero-config (no `ROADMAP.jsonl` needed)
+
+- **Minimalism & dependency checkpoints:** Injects the 7-rung minimalism ladder at `SessionStart` (`1,370` chars / `~310–340` tokens; `728` chars / `~160–180` tokens on coding subagents, skipped at `0` tokens for read-only `Explore`/`Plan`/`research` subagents) and gates undeclared imports, new manifest packages, shell installs, and turn file-creation bursts (`PreToolUse`: `~30 ms` in-process check time, `~67 ms` p50 subprocess on Windows including `~37 ms` Node startup). Monorepo ancestor manifests are unioned automatically, comments/strings/docstrings are blanked before import scanning, and conversation scratchpads stay exempt.
+- **6-language anti-shortcut, test-deletion & pre-commit guards:** Blocks skipped tests, lowered assertions, widened types, deleted tests against `HEAD`, and pre-commit `HEAD` laundering across JavaScript/TypeScript, Python, Go, Rust, JVM, and .NET—while allowing legitimate platform/short-mode guards (`skipIf`, `@DisabledOnOs`, `testing.Short()`, `Box<dyn Any>`). Static JSON catalogues execute with zero dynamic `import()` from target repositories.
+- **Non-overridable harness & Git baseline integrity:** Blocks agent self-overrides (`foundry allow` mutations are human-terminal-only; `foundry allow --list` remains read-only), protects `$PLUGIN_DATA`, `.foundry/*`, and `.git` hooks/diff drivers, runs Git plumbing with `--no-replace-objects` and `--no-ext-diff`, and detects `assume-unchanged` / `skip-worktree` index hiding.
+- **Invisible-Unicode guard & deterministic output compression:** Blocks zero-width, bidi, and Unicode tag injections across `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `*.local.md`, `*.override.md`, and `.github/copilot-instructions.md` on all three hosts. Compresses noisy tool outputs on Claude Code (`PostToolUse`) while preserving warning/error lines, chained `ls -la` tabular listings, prompt-cache sentinels across `--resume`, and 128-bit `sha256` secret-screened recovery sidecars.
+
+### Opt-in task orchestration (active only when a `ROADMAP.jsonl` task is `in_progress`)
+
+- **Single-ledger `ROADMAP.jsonl` scope & verification:** Repositories without `ROADMAP.jsonl` (or with no `in_progress` task) impose zero file-scope restrictions. Starting a task (`foundry task start <id>`) seals `base_head` to `HEAD`, restricts writes to `planned_touches` (expandable via audited `foundry task widen`), records `verify[]` runs via `PostToolUse` (unwrapping exit trailers and top-level exit codes), and requires `foundry task close` to re-verify scope, 6-language checks, Git index/replace integrity, and `verify[]` before sealing `proof.tree_digest`.
 
 ## Install
 
@@ -72,9 +78,9 @@ Run `node <foundry-root>/bin/foundry.mjs` (or `foundry` when linked on `PATH`). 
 | `foundry task start <id>` | Mark `in_progress` and seal `base_head` to `HEAD` |
 | `foundry task widen --add <path> --why "<reason>"` | Record an audited scope widening on the active task |
 | `foundry task close [<id>] [--commit "<msg>"]` | Verify scope since `base_head`, 6-language checks, and `verify[]`, then seal `proof.tree_digest` |
-| `foundry allow <check> --why "<reason>" [--file <rel\|glob>] [--once] [--permanent]` / `--revoke` | Persist or revoke an audited guardrail override in `$PLUGIN_DATA` (concrete ID only; 24h TTL unless task-scoped, `--once`, or `--permanent`) |
+| `foundry allow <check> --why "<reason>" [--file <rel\|glob>] [--once] [--permanent]` / `--revoke` / `--list` | Human-terminal-only guardrail override in `$PLUGIN_DATA` (blocked from agent tool calls; `--list` is read-only; 24h TTL unless task-scoped, `--once`, or `--permanent`) |
 | `foundry doctor [--hooks] [--refs] [--unused-deps] [--sessions] [--release [--online]] [--json]` | Audit 3-host hook wiring, Markdown links/anchors, unused dependencies, Antigravity `transcript_full.jsonl` evidence, and pre-release readiness |
-| `foundry verify` / `foundry impact <file>` | Run live anti-shortcut checks against `HEAD` or list direct callers and related tests |
+| `foundry verify` / `foundry impact <file> [--map]` | Run live anti-shortcut & Git integrity checks against `HEAD`, or map direct callers and related tests via a blob-SHA index |
 
 ## Development
 

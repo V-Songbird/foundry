@@ -1,6 +1,6 @@
 ---
 name: foundry
-description: Drives the zero-dependency Foundry 2.0 CLI (`foundry`) for single-ledger ROADMAP.jsonl task orchestration, scope widening, audited guardrail overrides, and multi-host diagnostics. Use when picking, starting, widening or closing tasks, auditing hooks/references/unused dependencies, or allowing a deliberate guardrail exception.
+description: Drives the zero-dependency Foundry 2.0 CLI (`foundry`) for single-ledger ROADMAP.jsonl task orchestration, scope widening, override inspection, and multi-host diagnostics. Use when picking, starting, widening or closing tasks, or auditing hooks/references/unused dependencies.
 ---
 
 # Foundry CLI
@@ -20,6 +20,6 @@ Run `node "<foundry-root>/bin/foundry.mjs"` (or `foundry`). Prints one compact J
 
 ## Overrides & Diagnostics
 
-- `foundry allow <check> --why "<reason>" [--file <rel|glob>] [--once] [--permanent]` / `--revoke <check> [--file <rel>]` / `--list` — `$PLUGIN_DATA` overrides (24h TTL unless task-scoped/`--once`/`--permanent`).
+- `foundry allow --list` — list active `$PLUGIN_DATA` overrides (granting/revoking overrides via `foundry allow <check> --why ...` is human-terminal-only).
 - `foundry doctor [--hooks] [--strict-parity] [--refs] [--unused-deps] [--sessions] [--release [--online]] [--repo <dir>] [--json]`
 - `foundry verify [--id <id>] [--baseline] [--timeout-ms <ms>]` / `foundry impact <files>` / `foundry impact --map [files|globs]`

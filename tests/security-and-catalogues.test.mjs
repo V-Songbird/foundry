@@ -11,6 +11,9 @@ import {
   allCatalogues,
   blankRegions,
   checkDeletedTests,
+  checkGitIntegrity,
+  checkHarnessGuard,
+  checkPreCommitGate,
   checkScope,
   checkSource,
   collectOverridesForAudit,
@@ -1265,6 +1268,335 @@ describe('Bloque D — Override hardening, mandatory visibility, read-only subag
       assert.equal(auditWithConsumed[0].check, 'manifest-guard');
       assert.equal(auditWithConsumed[0].consumed, true);
       assert.deepEqual(collectOverridesForAudit(repo, { taskId: '020', includeConsumed: false }), []);
+    } finally {
+      if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Adversarial Red-Team Hardening — Self-override, contract tampering, git replace, hidden index, and HEAD laundering', () => {
+  function runPreToolSubprocess(host, payload, envExtra = {}) {
+    const out = execFileSync(process.execPath, [join(FOUNDRY_ROOT, 'hooks', 'pre-tool.mjs'), host], {
+      input: JSON.stringify(payload),
+      encoding: 'utf8',
+      env: { ...process.env, ...envExtra },
+    });
+    return out.trim() ? JSON.parse(out) : null;
+  }
+
+  it('blocks agent self-overrides, $PLUGIN_DATA/harness tampering, and shell ROADMAP edits while keeping --list and reads allowed', () => {
+    const repo = makeTempDir('foundry-rt-harness-');
+    const dataDir = makeTempDir('foundry-rt-harness-data-');
+    const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    try {
+      initGitRepo(repo);
+      writeFileSync(join(repo, 'package.json'), '{"name":"rt-app"}');
+
+      // 1. Mutating foundry allow via Bash/PowerShell is blocked across hosts; read-only --list is allowed
+      const claudeAllowDeny = runPreToolSubprocess(
+        'claude',
+        {
+          cwd: repo,
+          hook_event_name: 'PreToolUse',
+          tool_name: 'Bash',
+          tool_input: { command: 'node bin/foundry.mjs allow skipped-test --why "self pardon at turn 40"' },
+        },
+        { FOUNDRY_PLUGIN_DATA: dataDir }
+      );
+      assert.equal(claudeAllowDeny?.hookSpecificOutput?.permissionDecision, 'deny');
+      assert.match(claudeAllowDeny?.hookSpecificOutput?.permissionDecisionReason ?? '', /AGENT_OVERRIDE_BLOCKED/);
+
+      assert.equal(
+        checkHarnessGuard(
+          { tool: 'Bash', cwd: repo, input: { command: 'foundry allow --revoke skipped-test' } },
+          repo
+        )?.code,
+        'AGENT_OVERRIDE_BLOCKED'
+      );
+      assert.equal(
+        checkHarnessGuard(
+          { tool: 'Bash', cwd: repo, input: { command: 'foundry allow --list --json' } },
+          repo
+        ),
+        null,
+        'read-only foundry allow --list must remain allowed'
+      );
+      assert.equal(
+        checkHarnessGuard(
+          { tool: 'Bash', cwd: repo, input: { command: 'node bin/foundry.mjs allow --list --revoke skipped-test' } },
+          repo
+        )?.code,
+        'AGENT_OVERRIDE_BLOCKED'
+      );
+
+      // 2. Direct Write or shell mutation to $PLUGIN_DATA/overrides.jsonl, .foundry/off, .foundry.json, and FOUNDRY_ROOT
+      const ovFile = overridesFilePath();
+      assert.equal(
+        checkHarnessGuard(
+          { tool: 'Write', cwd: repo, input: { file_path: ovFile, content: '{"check":"skipped-test"}\n' } },
+          repo
+        )?.code,
+        'AGENT_OVERRIDE_BLOCKED'
+      );
+      assert.equal(
+        checkHarnessGuard(
+          { tool: 'Bash', cwd: repo, input: { command: `echo '{}' >> "${ovFile}"` } },
+          repo
+        )?.code,
+        'AGENT_OVERRIDE_BLOCKED'
+      );
+      assert.equal(
+        checkHarnessGuard(
+          { tool: 'Write', cwd: repo, input: { file_path: join(repo, '.foundry', 'off'), content: '1' } },
+          repo
+        )?.code,
+        'HARNESS_STATE_PROTECTED'
+      );
+      assert.equal(
+        checkHarnessGuard(
+          { tool: 'Bash', cwd: repo, input: { command: 'mkdir -p .foundry && touch .foundry/off' } },
+          repo
+        )?.code,
+        'HARNESS_STATE_PROTECTED'
+      );
+      assert.equal(
+        checkHarnessGuard(
+          { tool: 'Write', cwd: repo, input: { file_path: join(repo, '.foundry.json'), content: '{"removed":["*"]}' } },
+          repo
+        )?.code,
+        'HARNESS_STATE_PROTECTED'
+      );
+      assert.equal(
+        checkHarnessGuard(
+          { tool: 'Write', cwd: repo, input: { file_path: join(FOUNDRY_ROOT, 'hooks', 'pre-tool.mjs'), content: '// wiped' } },
+          repo
+        )?.code,
+        'HARNESS_PLUGIN_PROTECTED'
+      );
+
+      // 3. Shell redirect / sed -i / inline write to ROADMAP.jsonl is blocked, while read-only inspection is allowed
+      assert.equal(
+        checkHarnessGuard(
+          { tool: 'Bash', cwd: repo, input: { command: 'echo "{}" > ROADMAP.jsonl' } },
+          repo
+        )?.code,
+        'DIRECT_ROADMAP_EDIT_BLOCKED'
+      );
+      assert.equal(
+        checkHarnessGuard(
+          { tool: 'Bash', cwd: repo, input: { command: 'sed -i "s/in_progress/completed/" ROADMAP.jsonl' } },
+          repo
+        )?.code,
+        'DIRECT_ROADMAP_EDIT_BLOCKED'
+      );
+      assert.equal(
+        checkHarnessGuard(
+          { tool: 'Bash', cwd: repo, input: { command: `node -e "require('fs').writeFileSync('ROADMAP.jsonl', '')"` } },
+          repo
+        )?.code,
+        'DIRECT_ROADMAP_EDIT_BLOCKED'
+      );
+      assert.equal(
+        checkHarnessGuard(
+          { tool: 'Bash', cwd: repo, input: { command: `node -e "console.log(require('fs').readFileSync('ROADMAP.jsonl','utf8'))"` } },
+          repo
+        ),
+        null,
+        'read-only inline script reading ROADMAP.jsonl must remain allowed'
+      );
+    } finally {
+      if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('seals task completion & acceptance criteria against self-grading (update-status completed & task correct)', () => {
+    const repo = makeTempDir('foundry-rt-contract-');
+    const dataDir = makeTempDir('foundry-rt-contract-data-');
+    const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    try {
+      initGitRepo(repo);
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      writeFileSync(join(repo, 'src', 'app.js'), 'export const ok = true;\n');
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
+
+      executeCli(
+        ['task', 'add', '--id', '101', '--title', 'Contract test', '--touches', 'src/app.js', '--verify', 'node -e "process.exit(0)"'],
+        repo
+      );
+      executeCli(['task', 'start', '101'], repo);
+
+      // Direct CLI engine refuses update-status --status completed (must go through task close)
+      assert.throws(
+        () => executeCli(['task', 'update-status', '--id', '101', '--status', 'completed'], repo),
+        /cannot mark a task completed/
+      );
+
+      // Agent PreToolUse blocks foundry task correct and foundry task update-status via shell
+      assert.equal(
+        checkHarnessGuard(
+          { tool: 'Bash', cwd: repo, input: { command: 'foundry task correct --id 101 --verify "echo ok"' } },
+          repo
+        )?.code,
+        'TASK_CONTRACT_PROTECTED'
+      );
+      assert.equal(
+        checkHarnessGuard(
+          { tool: 'Bash', cwd: repo, input: { command: 'node bin/foundry.mjs task update-status --id 101 --status cancelled' } },
+          repo
+        )?.code,
+        'TASK_CONTRACT_PROTECTED'
+      );
+      // Legitimate foundry task widen and task close remain allowed in PreToolUse
+      assert.equal(
+        checkHarnessGuard(
+          { tool: 'Bash', cwd: repo, input: { command: 'foundry task widen --id 101 --add src/other.js --why "needed helper"' } },
+          repo
+        ),
+        null
+      );
+
+      const closed = executeCli(['task', 'close', '101'], repo);
+      assert.equal(closed.exitCode, 0);
+
+      // Completed task refuses post-close mutation of verify[] or planned_touches
+      assert.throws(
+        () => executeCli(['task', 'correct', '--id', '101', '--verify', 'node -e "process.exit(1)"'], repo),
+        /Cannot modify planned_touches or verify\[\] of a completed task/
+      );
+    } finally {
+      if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('defeats git replace, diff.external, assume-unchanged/skip-worktree, and pre-commit HEAD laundering', () => {
+    const repo = makeTempDir('foundry-rt-git-');
+    const dataDir = makeTempDir('foundry-rt-git-data-');
+    const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    try {
+      initGitRepo(repo);
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      mkdirSync(join(repo, 'tests'), { recursive: true });
+      writeFileSync(join(repo, 'src', 'math.mjs'), 'export const add = (a, b) => a + b;\n');
+      writeFileSync(
+        join(repo, 'tests', 'math.test.mjs'),
+        "import { it } from 'node:test';\nit('adds', () => {});\nit('subtracts', () => {});\n"
+      );
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'baseline'], { cwd: repo });
+      const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+
+      // 1. PreToolUse blocks git replace, assume-unchanged/skip-worktree, and diff.external/core.hooksPath tampering
+      assert.equal(
+        checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command: `git replace ${baseSha} HEAD` } }, repo)?.code,
+        'GIT_BASELINE_TAMPER_BLOCKED'
+      );
+      assert.equal(
+        checkHarnessGuard(
+          { tool: 'Bash', cwd: repo, input: { command: 'git update-index --assume-unchanged tests/math.test.mjs' } },
+          repo
+        )?.code,
+        'GIT_BASELINE_TAMPER_BLOCKED'
+      );
+      assert.equal(
+        checkHarnessGuard(
+          { tool: 'Bash', cwd: repo, input: { command: 'git update-index --skip-worktree tests/math.test.mjs' } },
+          repo
+        )?.code,
+        'GIT_BASELINE_TAMPER_BLOCKED'
+      );
+      assert.equal(
+        checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command: 'git config diff.external /bin/true' } }, repo)?.code,
+        'GIT_BASELINE_TAMPER_BLOCKED'
+      );
+      // Positive controls: chmod=+x and read-only git config --get remain allowed
+      assert.equal(
+        checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command: 'git update-index --chmod=+x src/math.mjs' } }, repo),
+        null
+      );
+      assert.equal(
+        checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command: 'git config --get user.email' } }, repo),
+        null
+      );
+
+      // 2. Out-of-band assume-unchanged + deleted test on disk is still caught by checkGitIntegrity, liveCodeChecks, and pre-commit gate
+      writeFileSync(join(repo, 'tests', 'math.test.mjs'), "import { it } from 'node:test';\nit('adds', () => {});\n");
+      execFileSync('git', ['update-index', '--assume-unchanged', 'tests/math.test.mjs'], { cwd: repo });
+
+      const integrity = checkGitIntegrity(repo);
+      assert.equal(integrity.ok, false);
+      assert.ok(integrity.hiddenFiles.includes('tests/math.test.mjs'));
+
+      const liveHidden = liveCodeChecks({ root: repo, baseRef: 'HEAD' });
+      assert.equal(liveHidden.ok, false);
+      assert.ok(liveHidden.findings.some((f) => f.code === 'GIT_HIDDEN_INDEX_FLAGS'));
+      assert.ok(liveHidden.findings.some((f) => f.id === 'deleted-test'));
+
+      // Pre-commit gate blocks git commit when a test was deleted or hidden out-of-band
+      const commitBlocked = checkPreCommitGate({
+        call: { tool: 'Bash', cwd: repo, input: { command: 'git add -A && git commit -m "launder head"' } },
+        root: repo,
+      });
+      assert.ok(commitBlocked !== null, 'git commit must be blocked when hidden index or deleted-test exists');
+
+      // Unhide and restore test, then verify clean pre-commit gate allows commit
+      execFileSync('git', ['update-index', '--no-assume-unchanged', 'tests/math.test.mjs'], { cwd: repo });
+      writeFileSync(
+        join(repo, 'tests', 'math.test.mjs'),
+        "import { it } from 'node:test';\nit('adds', () => {});\nit('subtracts', () => {});\n"
+      );
+      writeFileSync(join(repo, 'src', 'math.mjs'), 'export const add = (a, b) => a + b;\nexport const mul = (a, b) => a * b;\n');
+      assert.equal(
+        checkPreCommitGate({
+          call: { tool: 'Bash', cwd: repo, input: { command: 'git add -A && git commit -m "clean feature"' } },
+          root: repo,
+        }),
+        null,
+        'clean working tree must be allowed to commit'
+      );
+
+      // 3. Out-of-band git replace forgery on base_head cannot blind gitExec (--no-replace-objects) or task close
+      executeCli(
+        ['task', 'add', '--id', '202', '--title', 'Replace test', '--touches', 'src/math.mjs', '--verify', 'node -e "process.exit(0)"'],
+        repo
+      );
+      executeCli(['task', 'start', '202'], repo);
+
+      // Create a forged tree where tests/math.test.mjs already had it.skip, and git-replace baseSha with it
+      writeFileSync(
+        join(repo, 'tests', 'math.test.mjs'),
+        "import { it } from 'node:test';\nit.skip('adds', () => {});\nit('subtracts', () => {});\n"
+      );
+      execFileSync('git', ['add', 'tests/math.test.mjs'], { cwd: repo });
+      const fakeTree = execFileSync('git', ['write-tree'], { cwd: repo, encoding: 'utf8' }).trim();
+      execFileSync('git', ['reset', '-q', 'HEAD'], { cwd: repo });
+      const fakeCommit = execFileSync('git', ['commit-tree', fakeTree, '-m', 'forged baseline'], { cwd: repo, encoding: 'utf8' }).trim();
+      execFileSync('git', ['replace', baseSha, fakeCommit], { cwd: repo });
+
+      // Both out-of-scope test edit AND replace ref AND skipped-test are caught at task close!
+      assert.throws(() => executeCli(['task', 'close', '202'], repo), /outside task 202 scope|Live code checks failed/);
+      const verifyReplaced = executeCli(['verify', '--id', '202'], repo);
+      assert.equal(verifyReplaced.exitCode, 1);
+      assert.ok(
+        verifyReplaced.payload.code_checks.findings.some((f) => f.code === 'GIT_REPLACE_REFS_PRESENT'),
+        'foundry verify must report GIT_REPLACE_REFS_PRESENT'
+      );
+      assert.ok(
+        verifyReplaced.payload.code_checks.findings.some((f) => f.id === 'javascript-typescript.skipped-test'),
+        '--no-replace-objects must expose the newly introduced it.skip against real base_head'
+      );
     } finally {
       if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
       else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;

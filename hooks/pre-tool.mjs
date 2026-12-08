@@ -2,6 +2,8 @@
 import {
   activeSpecsForRepo,
   checkDeletedTests,
+  checkHarnessGuard,
+  checkPreCommitGate,
   checkScope,
   checkSource,
   isCheckAllowed,
@@ -38,6 +40,12 @@ function main() {
     }
 
     const call = normalizeCall(host, event, root);
+    const harnessDeny = checkHarnessGuard(call, root);
+    if (harnessDeny) {
+      writePreToolDecision(host, harnessDeny);
+      return;
+    }
+
     const settings = readProjectCheckSettings(root);
     const overrides = readOverrides(root);
     const task = openTask(root);
@@ -88,6 +96,13 @@ function main() {
     }
     if (gateDeny) {
       writePreToolDecision(host, gateDeny);
+      return;
+    }
+
+    // 4b. Pre-commit laundering gate (catches shell-written shortcuts, hidden index flags, and replace refs before HEAD advances)
+    const preCommitDeny = checkPreCommitGate({ call, root, task });
+    if (preCommitDeny) {
+      writePreToolDecision(host, preCommitDeny);
       return;
     }
 
