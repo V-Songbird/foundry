@@ -9,7 +9,7 @@
   "plugins": [
     {
       "name": "foundry",
-      "version": "2.0.2",
+      "version": "2.0.3",
       "source": "./",
       "description": "Compiled 3-host local engineering guardrails and single-ledger task engine for Claude Code, Codex and Antigravity: YAGNI & dependency gates, 6-language anti-shortcut checks, invisible-Unicode guard, output compression, and DAG/wave roadmap CLI.",
       "license": "MIT",

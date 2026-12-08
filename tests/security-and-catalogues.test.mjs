@@ -30,7 +30,7 @@ import {
   TEST_DECLARATION_RULES,
 } from '../lib/code-checks.mjs';
 import { checkDepGuard, checkFileMeter, checkImportGuard, checkManifestGuard } from '../lib/dep-gates.mjs';
-import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
+import { canonicalPath, FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
 
 function makeTempDir(prefix = 'foundry-sec-') {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -855,9 +855,10 @@ describe('Bloque D — Override hardening, mandatory visibility, read-only subag
       // while revokeOverride can still safely remove it.
       const ovPath = overridesFilePath();
       mkdirSync(dataDir, { recursive: true });
+      const legacyRepoKey = process.platform === 'win32' ? canonicalPath(repo).toLowerCase() : canonicalPath(repo);
       appendFileSync(
         ovPath,
-        `${JSON.stringify({ at: new Date().toISOString(), repo: repo.toLowerCase(), check: '*', why: 'legacy wildcard entry' })}\n`,
+        `${JSON.stringify({ at: new Date().toISOString(), repo: legacyRepoKey, check: '*', why: 'legacy wildcard entry' })}\n`,
         'utf8'
       );
       const jsCat = allCatalogues().find((c) => c.id === 'javascript-typescript');

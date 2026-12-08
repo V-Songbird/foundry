@@ -16,7 +16,7 @@
 
 <p align="center"><a href="#install"><strong>Install</strong></a> · <a href="#what-foundry-enforces">What Foundry enforces</a> · <a href="#cli-reference">CLI reference</a> · <a href="#development">Development</a> · <a href="#security-and-license">Security &amp; license</a></p>
 
-Foundry 2.0 compiles five former standalone tools (`razor`, `collet`, `foreman`, `anneal`, and `hush`'s deterministic output compressor) into a single zero-dependency Node.js 22+ plugin (`name: "foundry"`, `v2.0.2`) and unified CLI (`bin/foundry.mjs`). Install it and code normally with **zero setup or task files**—`ROADMAP.jsonl` activates only when you explicitly start a task. Every hook event runs in one local process with compact JSON diagnostics, zero telemetry, and zero runtime network calls. UI customization for Claude Desktop lives in standalone [Mod Kit](https://github.com/V-Songbird/mod-kit).
+Foundry 2.0 compiles five former standalone tools (`razor`, `collet`, `foreman`, `anneal`, and `hush`'s deterministic output compressor) into a single zero-dependency Node.js 22+ plugin (`name: "foundry"`, `v2.0.3`) and unified CLI (`bin/foundry.mjs`). Install it and code normally with **zero setup or task files**—`ROADMAP.jsonl` activates only when you explicitly start a task. Every hook event runs in one local process with compact JSON diagnostics, zero telemetry, and zero runtime network calls. UI customization for Claude Desktop lives in standalone [Mod Kit](https://github.com/V-Songbird/mod-kit).
 
 ## What Foundry enforces
 
