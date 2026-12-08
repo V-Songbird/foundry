@@ -2,8 +2,8 @@
 import { existsSync } from 'node:fs';
 import { isAbsolute, parse, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { checkLiveScope, liveCodeChecks, readOverrides, recordOverride } from '../lib/code-checks.mjs';
-import { computeImpact, runDoctor } from '../lib/doctor.mjs';
+import { checkLiveScope, collectOverridesForAudit, liveCodeChecks, readOverrides, recordOverride, revokeOverride } from '../lib/code-checks.mjs';
+import { computeImpact, computeImpactMap, runDoctor } from '../lib/doctor.mjs';
 import { resolveProjectRoot } from '../lib/host-adapter.mjs';
 import {
   evaluateBaselineVerification,
@@ -31,6 +31,10 @@ const BOOLEAN_FLAGS = new Set([
   'stats',
   'no-run',
   'list',
+  'revoke',
+  'once',
+  'permanent',
+  'map',
   'baseline',
   'refresh',
   'worktree',
@@ -149,8 +153,20 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
       };
     }
     const check = flags.check ?? rest[0];
+    if (flags.revoke) {
+      if (!check) {
+        throw new UsageError('foundry allow --revoke requires <check> [--file <rel>] [--why "<reason>"]');
+      }
+      const revoked = revokeOverride({
+        check,
+        repo: root,
+        file: normalizeOverrideFile(flags.file, root, effectiveCwd),
+        why: typeof flags.why === 'string' ? flags.why : null,
+      });
+      return { exitCode: 0, payload: { ok: true, ...revoked } };
+    }
     if (!check) {
-      throw new UsageError('foundry allow requires <check> --why "<reason>" [--file <rel>] (or --list)');
+      throw new UsageError('foundry allow requires <check> --why "<reason>" [--file <rel>] [--once] [--permanent] (or --list | --revoke)');
     }
     if (!flags.why || typeof flags.why !== 'string') {
       throw new UsageError('foundry allow requires --why "<reason>"');
@@ -161,7 +177,9 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
       why: flags.why,
       repo: root,
       file: normalizeOverrideFile(flags.file, root, effectiveCwd),
-      taskId: active?.id ?? null,
+      taskId: flags.permanent ? null : (active?.id ?? null),
+      once: Boolean(flags.once),
+      permanent: Boolean(flags.permanent),
     });
     return { exitCode: 0, payload: { ok: true, override } };
   }
@@ -214,7 +232,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
 
     const baseRef = String(flags.base || task?.base_head || 'HEAD');
     const timeoutMs = resolveVerifyTimeoutMs(flags['timeout-ms']);
-    const code = liveCodeChecks({ root: targetRoot, baseRef });
+    const code = liveCodeChecks({ root: targetRoot, baseRef, taskId: task?.id ?? null });
     const scope = task ? checkLiveScope({ root: targetRoot, task }) : { fires: false };
     const verification = task ? evaluateTaskVerification(targetRoot, task) : null;
     const baseline = flags.baseline
@@ -226,6 +244,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
         })
       : null;
     const ok = baseline ? baseline.available && baseline.all_passed : code.ok && !scope.fires;
+    const activeOverrides = collectOverridesForAudit(targetRoot, { taskId: task?.id ?? null, includeConsumed: false });
     return {
       exitCode: ok ? 0 : 1,
       payload: {
@@ -234,6 +253,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
         ...(baseline ? { base_head_tree_sha: baseline.base_head_tree_sha, timeout_ms: timeoutMs, baseline } : {}),
         code_checks: code,
         scope,
+        active_overrides: activeOverrides,
         active_task: task
           ? {
               id: task.id,
@@ -254,8 +274,17 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
     ]
       .map((s) => s.trim())
       .filter(Boolean);
-    if (!targets.length) throw new UsageError('foundry impact requires <files>');
     const targetCwd = flags.repo && !flags.cwd ? root : effectiveCwd;
+    if (flags.map) {
+      const limitNum = flags.limit !== undefined ? Number(flags.limit) : undefined;
+      const maxFiles = Number.isFinite(limitNum) && limitNum > 0 ? Math.trunc(limitNum) : undefined;
+      const payload = computeImpactMap(root, targets, {
+        cwd: targetCwd,
+        ...(maxFiles ? { maxFiles } : {}),
+      });
+      return { exitCode: payload.ok === false ? 1 : 0, payload };
+    }
+    if (!targets.length) throw new UsageError('foundry impact requires <files> (or --map [files|globs])');
     const payload = computeImpact(root, targets, { cwd: targetCwd });
     return { exitCode: payload.ok === false ? 1 : 0, payload };
   }

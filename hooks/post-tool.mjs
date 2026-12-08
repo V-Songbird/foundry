@@ -26,16 +26,18 @@ function main() {
       if (task) {
         recordVerificationRun(root, task, outcome.command, outcome.ok);
       }
-      loopMeter =
-        evaluateLoopMeter(root, {
-          task,
-          command: outcome.command,
-          ok: outcome.ok,
-          exitCode: outcome.exitCode,
-          interrupted: outcome.interrupted,
-          outputText: outcome.outputText,
-          sessionKey: sessionIdOf(event),
-        }) || '';
+      if (host !== 'antigravity') {
+        loopMeter =
+          evaluateLoopMeter(root, {
+            task,
+            command: outcome.command,
+            ok: outcome.ok,
+            exitCode: outcome.exitCode,
+            interrupted: outcome.interrupted,
+            outputText: outcome.outputText,
+            sessionKey: sessionIdOf(event),
+          }) || '';
+      }
     }
 
     if (host === 'antigravity') {

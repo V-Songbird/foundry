@@ -19,12 +19,18 @@ import {
 } from '../lib/compressor.mjs';
 import {
   analyzeAntigravityTranscript,
+  antigravityHome,
+  checkFoundryPackage,
   checkMarkdownRefs,
   checkReleaseReadiness,
+  computeImpact,
+  computeImpactMap,
   computePackagedTreeDigest,
   detectAntigravityReadTruncation,
   discoverAntigravityTranscripts,
+  findSessionRepeats,
   inspectInstalledHosts,
+  resolveAntigravityTranscriptPath,
   runDoctor,
 } from '../lib/doctor.mjs';
 import { FOUNDRY_ROOT, isFoundryDisabled, repoHash, resolveProjectRoot, RULESET, SUBAGENT_RULESET } from '../lib/host-adapter.mjs';
@@ -2093,6 +2099,141 @@ describe('Task 106 — Deterministic pre-release readiness gate (foundry doctor 
       rmSync(bareOrigin, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       rmSync(fakeHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       rmSync(pkgDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+});
+
+describe('Bloque B & C — Antigravity post-tool loop-meter skip, lightweight roadmap-reader, modular doctor facade, and foundry impact --map + task start mini-map', () => {
+  it('skips evaluateLoopMeter on Antigravity post-tool while keeping recordVerificationRun active, isolates hot-path hooks on roadmap-reader.mjs, and serves bounded impact --map & task start symbol_map', () => {
+    const repo = makeTempDir('foundry-bc-');
+    const dataDir = makeTempDir('foundry-bc-data-');
+    const prevData = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+
+    try {
+      // 1. Hot-path hooks use lib/roadmap-reader.mjs instead of loading full lib/ledger.mjs
+      for (const hookName of ['pre-tool.mjs', 'session-start.mjs', 'subagent-start.mjs']) {
+        const src = readFileSync(join(FOUNDRY_ROOT, 'hooks', hookName), 'utf8');
+        assert.match(src, /\.\.\/lib\/roadmap-reader\.mjs/, `${hookName} should import from roadmap-reader.mjs`);
+        assert.doesNotMatch(src, /\.\.\/lib\/ledger\.mjs/, `${hookName} must not import full lib/ledger.mjs`);
+      }
+
+      // 2. Modular lib/doctor.mjs facade preserves all domain exports
+      for (const fn of [
+        runDoctor,
+        checkFoundryPackage,
+        inspectInstalledHosts,
+        computePackagedTreeDigest,
+        checkMarkdownRefs,
+        antigravityHome,
+        resolveAntigravityTranscriptPath,
+        discoverAntigravityTranscripts,
+        detectAntigravityReadTruncation,
+        analyzeAntigravityTranscript,
+        findSessionRepeats,
+        computeImpact,
+        computeImpactMap,
+        checkReleaseReadiness,
+      ]) {
+        assert.equal(typeof fn, 'function');
+      }
+
+      // 3. Setup repo with source files for impact --map, task start mini-map, and Antigravity post-tool
+      initGitRepo(repo);
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      mkdirSync(join(repo, 'lib'), { recursive: true });
+      writeFileSync(join(repo, 'src', 'alpha.mjs'), 'export function alphaOne() { return 1; }\nexport const ALPHA_TWO = 2;\n');
+      writeFileSync(join(repo, 'src', 'beta.mjs'), 'export class BetaRunner {}\nexport function betaHelp() {}\n');
+      writeFileSync(join(repo, 'lib', 'helper.mjs'), 'export const helperFn = () => true;\n');
+      writeFileSync(join(repo, 'README.md'), '# Demo\n');
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init bc repo'], { cwd: repo });
+
+      // 4. foundry impact --map (full repo, glob filter, and --limit cap)
+      const mapAll = executeCli(['impact', '--map'], repo);
+      assert.equal(mapAll.exitCode, 0);
+      assert.equal(mapAll.payload.ok, true);
+      assert.equal(mapAll.payload.included, 3);
+      assert.equal(mapAll.payload.truncated, false);
+      assert.deepEqual(mapAll.payload.files['src/alpha.mjs'], ['ALPHA_TWO', 'alphaOne']);
+      assert.deepEqual(mapAll.payload.files['lib/helper.mjs'], ['helperFn']);
+
+      const mapGlob = executeCli(['impact', '--map', 'src/*.mjs'], repo);
+      assert.equal(mapGlob.exitCode, 0);
+      assert.deepEqual(Object.keys(mapGlob.payload.files).sort(), ['src/alpha.mjs', 'src/beta.mjs']);
+
+      const mapCapped = executeCli(['impact', '--map', '--limit', '1'], repo);
+      assert.equal(mapCapped.exitCode, 0);
+      assert.equal(mapCapped.payload.included, 1);
+      assert.equal(mapCapped.payload.total_matched, 3);
+      assert.equal(mapCapped.payload.truncated, true);
+
+      // 5. foundry task start emits bounded symbol_map for planned_touches (globs + non-source/new paths safely ignored)
+      executeCli(
+        [
+          'task',
+          'add',
+          '--id',
+          '301',
+          '--title',
+          'BC test task',
+          '--touches',
+          'src/*.mjs,README.md,src/future.mjs',
+          '--verify',
+          'node -e "process.exit(0)"',
+        ],
+        repo
+      );
+      const started = executeCli(['task', 'start', '301'], repo);
+      assert.equal(started.exitCode, 0);
+      assert.ok(started.payload.symbol_map, 'task start should include bounded symbol_map');
+      assert.deepEqual(Object.keys(started.payload.symbol_map.files).sort(), ['src/alpha.mjs', 'src/beta.mjs']);
+      assert.deepEqual(started.payload.symbol_map.files['src/alpha.mjs'], ['ALPHA_TWO', 'alphaOne']);
+
+      // SessionStart must NOT include symbol_map
+      const ssOut = runHook('session-start.mjs', 'claude', { cwd: repo, session_id: 'ss-bc' }, env, repo);
+      assert.doesNotMatch(ssOut, /symbol_map|ALPHA_TWO/);
+
+      // 6. post-tool.mjs on Antigravity skips evaluateLoopMeter (no loop state written) while still recording verify[] runs
+      const agFailOut = runHook(
+        'post-tool.mjs',
+        'antigravity',
+        {
+          conversationId: 'ag-loop-skip',
+          workspacePaths: [repo],
+          toolCall: { name: 'run_command', args: { CommandLine: 'node -e "process.exit(1)"' } },
+          toolResult: { output: 'Command exited with code 1.\nError: boom' },
+        },
+        env,
+        repo
+      );
+      assert.equal(agFailOut, '{}');
+      assert.equal(existsSync(join(dataDir, 'loop')), false, 'Antigravity post-tool must not create loop-meter state files');
+
+      // Passing verify command on Antigravity MUST still seal verify[] proof via recordVerificationRun
+      const agPassOut = runHook(
+        'post-tool.mjs',
+        'antigravity',
+        {
+          conversationId: 'ag-loop-skip',
+          workspacePaths: [repo],
+          toolCall: { name: 'run_command', args: { CommandLine: 'node -e "process.exit(0)"' } },
+          toolResult: { output: 'Command exited with code 0.\nok' },
+        },
+        env,
+        repo
+      );
+      assert.equal(agPassOut, '{}');
+      const task301 = openTask(repo);
+      const verified = evaluateTaskVerification(repo, task301);
+      assert.equal(verified.allVerified, true, 'Antigravity post-tool must still record passing verify[] runs');
+      assert.equal((verified.proof?.failure_window ?? []).length, 0, 'Antigravity post-tool must not populate loop-meter failure_window');
+    } finally {
+      if (prevData === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevData;
+      rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 });

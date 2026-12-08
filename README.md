@@ -20,9 +20,9 @@ Foundry 2.0 compiles five former standalone tools (`razor`, `collet`, `foreman`,
 
 ## What Foundry enforces
 
-- **Minimalism & dependency checkpoints:** Injects the 7-rung minimalism ladder at `SessionStart` (`~320` tokens; `~170` tokens on subagents) and gates undeclared imports, new manifest packages, shell installs, and turn file-creation bursts (`PreToolUse` in `<40 ms`). Monorepo ancestor manifests are unioned automatically, comments/strings/docstrings are blanked before import scanning, and conversation scratchpads stay exempt.
+- **Minimalism & dependency checkpoints:** Injects the 7-rung minimalism ladder at `SessionStart` (`1,370` chars / `~310–340` tokens; `728` chars / `~160–180` tokens on coding subagents, skipped for read-only `Explore`/`Plan`/`research` subagents) and gates undeclared imports, new manifest packages, shell installs, and turn file-creation bursts (`PreToolUse`: `~30 ms` in-process check time, `~67 ms` p50 subprocess on Windows including `~37 ms` Node startup). Monorepo ancestor manifests are unioned automatically, comments/strings/docstrings are blanked before import scanning, and conversation scratchpads stay exempt.
 - **6-language anti-shortcut & test-deletion guards:** Blocks skipped tests, lowered assertions, widened types, and deleted tests against `HEAD` across JavaScript/TypeScript, Python, Go, Rust, JVM, and .NET—while allowing legitimate platform/short-mode guards (`skipIf`, `@DisabledOnOs`, `testing.Short()`, `Box<dyn Any>`). Static JSON catalogues execute with zero dynamic `import()` from target repositories.
-- **Single-ledger `ROADMAP.jsonl` orchestration:** One file holds the project DAG, wave batches, and active task contract. Starting a task (`foundry task start <id>`) seals `base_head` to `HEAD`, restricts writes to `planned_touches`, records `verify[]` command runs via `PostToolUse` (unwrapping exit trailers and top-level exit codes), and seals a cryptographic `tree_digest` receipt on `foundry task close`.
+- **Single-ledger `ROADMAP.jsonl` orchestration:** One file holds the project DAG, wave batches, and active task contract. Starting a task (`foundry task start <id>`) seals `base_head` to `HEAD`, restricts writes to `planned_touches`, records `verify[]` command runs via `PostToolUse` (unwrapping exit trailers and top-level exit codes), and seals a content-addressed `sha256` `tree_digest` integrity stamp on `foundry task close`.
 - **Invisible-Unicode guard & deterministic output compression:** Blocks zero-width, bidi, and Unicode tag injections across `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `*.local.md`, `*.override.md`, and `.github/copilot-instructions.md`. Compresses noisy tool outputs on Claude Code with 128-bit `sha256` secret-screened recovery sidecars while preserving chained `ls -la` tabular listings and prompt-cache sentinels across `--resume`.
 
 ## Install
@@ -72,7 +72,7 @@ Run `node <foundry-root>/bin/foundry.mjs` (or `foundry` when linked on `PATH`). 
 | `foundry task start <id>` | Mark `in_progress` and seal `base_head` to `HEAD` |
 | `foundry task widen --add <path> --why "<reason>"` | Record an audited scope widening on the active task |
 | `foundry task close [<id>] [--commit "<msg>"]` | Verify scope since `base_head`, 6-language checks, and `verify[]`, then seal `proof.tree_digest` |
-| `foundry allow <check> --why "<reason>" [--file <rel>]` | Persist an audited guardrail override in `$PLUGIN_DATA` (short ID or `<edition>.<id>`) |
+| `foundry allow <check> --why "<reason>" [--file <rel\|glob>] [--once] [--permanent]` / `--revoke` | Persist or revoke an audited guardrail override in `$PLUGIN_DATA` (concrete ID only; 24h TTL unless task-scoped, `--once`, or `--permanent`) |
 | `foundry doctor [--hooks] [--refs] [--unused-deps] [--sessions] [--release [--online]] [--json]` | Audit 3-host hook wiring, Markdown links/anchors, unused dependencies, Antigravity `transcript_full.jsonl` evidence, and pre-release readiness |
 | `foundry verify` / `foundry impact <file>` | Run live anti-shortcut checks against `HEAD` or list direct callers and related tests |
 

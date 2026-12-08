@@ -1,20 +1,32 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { executeCli } from '../bin/foundry.mjs';
+import { evaluateStopGate } from '../hooks/stop.mjs';
+import { buildSubagentStartText, isReadOnlySubagent } from '../hooks/subagent-start.mjs';
 import {
   allCatalogues,
   blankRegions,
   checkDeletedTests,
+  checkScope,
   checkSource,
+  collectOverridesForAudit,
   countTestDecls,
+  DEFAULT_OVERRIDE_TTL_MS,
   eligible,
+  isCheckAllowed,
+  liveCodeChecks,
+  overridesFilePath,
+  readOverrides,
   recordOverride,
+  revokeOverride,
   specsForCatalogue,
   TEST_DECLARATION_RULES,
 } from '../lib/code-checks.mjs';
+import { checkDepGuard, checkFileMeter, checkImportGuard, checkManifestGuard } from '../lib/dep-gates.mjs';
 import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
 
 function makeTempDir(prefix = 'foundry-sec-') {
@@ -495,6 +507,769 @@ describe('Fix #5 — No anti-user clause, pruned false positives, and 6-language
       assert.ok(checkedPairs >= 60, `expected >= 60 catalogue fixture assertions, got ${checkedPairs}`);
     } finally {
       rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Bloque A — foundry allow & isCheckAllowed glob, --file fix, task_id scoping, --revoke, and --once', () => {
+  it('matches glob patterns in ov.file, emits --file in fix messages, enforces ov.task_id scoping, and supports --revoke and --once', () => {
+    const repo = makeTempDir('foundry-allow-a-');
+    const dataDir = makeTempDir('foundry-allow-a-data-');
+    const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    try {
+      initGitRepo(repo);
+      writeFileSync(join(repo, 'package.json'), '{"name":"allow-test"}');
+      mkdirSync(join(repo, 'tests', 'nested'), { recursive: true });
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      writeFileSync(join(repo, 'tests', 'del.test.js'), "it('one', () => {});\nit('two', () => {});\n");
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
+
+      const jsCat = allCatalogues().find((c) => c.id === 'javascript-typescript');
+      const jsSkipSpec = specsForCatalogue(jsCat).find((s) => s.shortId === 'skipped-test');
+      const jsSkipNoRemedy = { ...jsSkipSpec, remedy: '' };
+
+      const skipWrite = (file) => ({
+        tool: 'Write',
+        cwd: repo,
+        input: { file_path: file, content: "it.skip('paused', () => {});\n" },
+      });
+      const cleanWrite = (file) => ({
+        tool: 'Write',
+        cwd: repo,
+        input: { file_path: file, content: "it('clean', () => {});\n" },
+      });
+
+      // 1. Suggested fix messages default to --file "<file>"
+      const srcHit = checkSource({ root: repo, call: skipWrite('tests/a.test.js') }, jsSkipNoRemedy);
+      assert.equal(srcHit.fires, true);
+      assert.ok(srcHit.fix.includes('--file "tests/a.test.js"'), `expected --file in checkSource fix, got: ${srcHit.fix}`);
+
+      const patchHit = checkSource(
+        {
+          root: repo,
+          call: {
+            tool: 'apply_patch',
+            cwd: repo,
+            input: { patch: '*** Begin Patch\n*** Add File: tests/p.test.js\n+it.skip("x", () => {});\n*** End Patch\n' },
+          },
+        },
+        jsSkipNoRemedy
+      );
+      assert.equal(patchHit.fires, true);
+      assert.ok(patchHit.fix.includes('--file "tests/p.test.js"'), `expected --file in apply_patch fix, got: ${patchHit.fix}`);
+
+      const delHit = checkDeletedTests({
+        root: repo,
+        call: { tool: 'Write', cwd: repo, input: { file_path: 'tests/del.test.js', content: "it('one', () => {});\n" } },
+      });
+      assert.equal(delHit.fires, true);
+      assert.ok(delHit.fix.includes('--file "tests/del.test.js"'), `expected --file in checkDeletedTests fix, got: ${delHit.fix}`);
+
+      // 2. Glob patterns in ov.file match via globToRegExp
+      const globAllow = executeCli(['allow', 'skipped-test', '--file', 'tests/*.test.js', '--why', 'quarantine top-level tests'], repo);
+      assert.equal(globAllow.exitCode, 0);
+      assert.equal(globAllow.payload.override.file, 'tests/*.test.js');
+      assert.equal(isCheckAllowed('javascript-typescript.skipped-test', { root: repo, relFile: 'tests/a.test.js' }), true);
+      assert.equal(isCheckAllowed('javascript-typescript.skipped-test', { root: repo, relFile: 'tests/b.test.js' }), true);
+      assert.equal(isCheckAllowed('javascript-typescript.skipped-test', { root: repo, relFile: 'tests/nested/c.test.js' }), false);
+      assert.equal(isCheckAllowed('javascript-typescript.skipped-test', { root: repo, relFile: 'src/d.test.js' }), false);
+
+      const deepGlobAllow = executeCli(['allow', 'skipped-test', '--file', 'tests/**/*.test.js', '--why', 'quarantine nested tests'], repo);
+      assert.equal(deepGlobAllow.exitCode, 0);
+      assert.equal(isCheckAllowed('javascript-typescript.skipped-test', { root: repo, relFile: 'tests/nested/c.test.js' }), true);
+
+      // 3. --revoke removes targeted file-scoped or all matching overrides
+      const revTop = executeCli(['allow', '--revoke', 'skipped-test', '--file', 'tests/*.test.js'], repo);
+      assert.equal(revTop.exitCode, 0);
+      assert.equal(revTop.payload.revoked, 1);
+      // tests/**/*.test.js still allows tests/nested/c.test.js
+      assert.equal(isCheckAllowed('javascript-typescript.skipped-test', { root: repo, relFile: 'tests/nested/c.test.js' }), true);
+
+      const revAll = executeCli(['allow', '--revoke', 'skipped-test'], repo);
+      assert.equal(revAll.exitCode, 0);
+      assert.equal(revAll.payload.revoked, 1);
+      assert.equal(readOverrides(repo).length, 0);
+      assert.equal(isCheckAllowed('javascript-typescript.skipped-test', { root: repo, relFile: 'tests/nested/c.test.js' }), false);
+
+      // 4. ov.task_id scoping: task-scoped overrides only match that active task; unscoped overrides remain repo-wide
+      recordOverride({ check: 'skipped-test', why: 'task 001 only', repo, taskId: '001' });
+      assert.equal(isCheckAllowed('javascript-typescript.skipped-test', { root: repo, relFile: 'tests/a.test.js', taskId: '001' }), true);
+      assert.equal(isCheckAllowed('javascript-typescript.skipped-test', { root: repo, relFile: 'tests/a.test.js', taskId: '002' }), false);
+      assert.equal(isCheckAllowed('javascript-typescript.skipped-test', { root: repo, relFile: 'tests/a.test.js', taskId: null }), false);
+      assert.equal(specsForCatalogue(jsCat, { root: repo, overrides: readOverrides(repo), taskId: '001' }).some((s) => s.shortId === 'skipped-test'), false);
+      assert.equal(specsForCatalogue(jsCat, { root: repo, overrides: readOverrides(repo), taskId: '002' }).some((s) => s.shortId === 'skipped-test'), true);
+
+      revokeOverride({ check: 'skipped-test', repo });
+      assert.equal(readOverrides(repo).length, 0);
+
+      recordOverride({ check: 'skipped-test', why: 'repo-wide unscoped', repo, file: 'tests/global.test.js', taskId: null });
+      assert.equal(isCheckAllowed('javascript-typescript.skipped-test', { root: repo, relFile: 'tests/global.test.js', taskId: '001' }), true);
+      assert.equal(isCheckAllowed('javascript-typescript.skipped-test', { root: repo, relFile: 'tests/global.test.js', taskId: '002' }), true);
+      assert.equal(isCheckAllowed('javascript-typescript.skipped-test', { root: repo, relFile: 'tests/global.test.js', taskId: null }), true);
+      revokeOverride({ check: 'skipped-test', repo });
+
+      // 5. --once consumes on first matching violation, never on clean edits, and blocks subsequent violations
+      const onceAllow = executeCli(
+        ['allow', 'skipped-test', '--file', 'tests/once.test.js', '--why', 'one-shot quarantine', '--once'],
+        repo
+      );
+      assert.equal(onceAllow.exitCode, 0);
+      assert.equal(onceAllow.payload.override.once, true);
+      assert.equal(readOverrides(repo).length, 1);
+
+      // Clean edit must NOT consume --once
+      assert.equal(checkSource({ root: repo, call: cleanWrite('tests/once.test.js') }, jsSkipSpec).fires, false);
+      assert.equal(readOverrides(repo).length, 1);
+
+      // First violating edit is allowed and consumes the --once override
+      assert.equal(checkSource({ root: repo, call: skipWrite('tests/once.test.js') }, jsSkipSpec).fires, false);
+      assert.equal(readOverrides(repo).length, 0);
+
+      // Second violating edit is blocked
+      assert.equal(checkSource({ root: repo, call: skipWrite('tests/once.test.js') }, jsSkipSpec).fires, true);
+    } finally {
+      if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('prevents --once consumption on clean unicode-guard edits, enforces dep-gates --file/--once, and prevents multi-file apply_patch bypass or partial consumption', () => {
+    const repo = makeTempDir('foundry-allow-edge-');
+    const dataDir = makeTempDir('foundry-allow-edge-data-');
+    const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+
+    try {
+      initGitRepo(repo);
+      mkdirSync(join(repo, 'tests'), { recursive: true });
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: 'demo', dependencies: {} }));
+      writeFileSync(join(repo, 'AGENTS.md'), '# Agents\n');
+      writeFileSync(join(repo, 'tests', 'a.test.js'), "it('a1', () => {});\nit('a2', () => {});\n");
+      writeFileSync(join(repo, 'tests', 'b.test.js'), "it('b1', () => {});\nit('b2', () => {});\n");
+      writeFileSync(join(repo, 'src', 'allowed.mjs'), 'export const x = 1;\n');
+      writeFileSync(join(repo, 'src', 'other.mjs'), 'export const y = 2;\n');
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init edge repo'], { cwd: repo });
+
+      const runPreTool = (event) => {
+        const out = execFileSync(process.execPath, [join(FOUNDRY_ROOT, 'hooks', 'pre-tool.mjs'), 'claude'], {
+          cwd: repo,
+          env,
+          input: JSON.stringify(event),
+          encoding: 'utf8',
+        }).trim();
+        return out ? JSON.parse(out) : null;
+      };
+
+      // 1. unicode-guard --once via pre-tool.mjs: clean edit must NOT consume; first hidden-char edit consumes; second denies
+      executeCli(['allow', 'unicode-guard', '--file', 'AGENTS.md', '--once', '--why', 'one-shot unicode'], repo);
+      assert.equal(readOverrides(repo).length, 1);
+
+      const cleanUni = runPreTool({
+        cwd: repo,
+        session_id: 's1',
+        tool_name: 'Write',
+        tool_input: { file_path: join(repo, 'AGENTS.md'), content: '# Clean Agents\n' },
+      });
+      assert.equal(cleanUni, null);
+      assert.equal(readOverrides(repo).length, 1, 'clean edit to AGENTS.md must not consume --once');
+
+      const hiddenFirst = runPreTool({
+        cwd: repo,
+        session_id: 's1',
+        tool_name: 'Write',
+        tool_input: { file_path: join(repo, 'AGENTS.md'), content: '# Hidden\u200B\n' },
+      });
+      assert.equal(hiddenFirst, null, 'first hidden-char edit should be allowed by --once');
+      assert.equal(readOverrides(repo).length, 0, '--once should be consumed after real unicode-guard violation');
+
+      const hiddenSecond = runPreTool({
+        cwd: repo,
+        session_id: 's1',
+        tool_name: 'Write',
+        tool_input: { file_path: join(repo, 'AGENTS.md'), content: '# Hidden\u200B\n' },
+      });
+      assert.equal(hiddenSecond?.hookSpecificOutput?.permissionDecision, 'deny');
+
+      // 2. dep-gates.mjs: --file and --once on import-guard and dep-guard
+      executeCli(['allow', 'import-guard', '--file', 'src/allowed.mjs', '--once', '--why', 'one-shot import'], repo);
+      const igState = {};
+      // Clean edit must not consume
+      assert.equal(
+        checkImportGuard(
+          { tool: 'Write', cwd: repo, input: { file_path: join(repo, 'src', 'allowed.mjs'), content: 'export const x = 2;\n' } },
+          igState,
+          repo
+        ),
+        null
+      );
+      assert.equal(readOverrides(repo).length, 1);
+      // Unrelated file must still be denied without consuming src/allowed.mjs override
+      const otherDeny = checkImportGuard(
+        { tool: 'Write', cwd: repo, input: { file_path: join(repo, 'src', 'other.mjs'), content: "import foo from 'undeclared-a';\n" } },
+        {},
+        repo
+      );
+      assert.equal(otherDeny?.code, 'UNDECLARED_IMPORT');
+      assert.equal(readOverrides(repo).length, 1);
+      // Matching file is allowed once and consumes
+      assert.equal(
+        checkImportGuard(
+          { tool: 'Write', cwd: repo, input: { file_path: join(repo, 'src', 'allowed.mjs'), content: "import bar from 'undeclared-b';\n" } },
+          {},
+          repo
+        ),
+        null
+      );
+      assert.equal(readOverrides(repo).length, 0);
+      // Second violating import is denied
+      const secondImportDeny = checkImportGuard(
+        { tool: 'Write', cwd: repo, input: { file_path: join(repo, 'src', 'allowed.mjs'), content: "import baz from 'undeclared-c';\n" } },
+        {},
+        repo
+      );
+      assert.equal(secondImportDeny?.code, 'UNDECLARED_IMPORT');
+
+      executeCli(['allow', 'dep-guard', '--once', '--why', 'one-shot install'], repo);
+      assert.equal(checkDepGuard({ tool: 'Bash', cwd: repo, input: { command: 'echo hello' } }, {}, repo), null);
+      assert.equal(readOverrides(repo).length, 1, 'non-install bash command must not consume dep-guard --once');
+      assert.equal(checkDepGuard({ tool: 'Bash', cwd: repo, input: { command: 'npm install lodash' } }, {}, repo), null);
+      assert.equal(readOverrides(repo).length, 0, 'install command must consume dep-guard --once');
+      assert.equal(checkDepGuard({ tool: 'Bash', cwd: repo, input: { command: 'npm install axios' } }, {}, repo)?.code, 'NEW_DEPENDENCY_INSTALL');
+
+      // 3. Multi-file apply_patch: deleted-test must NOT bypass tests/b.test.js when only tests/a.test.js has --once, and must NOT consume a's --once
+      executeCli(['allow', 'deleted-test', '--file', 'tests/a.test.js', '--once', '--why', 'allow a delete'], repo);
+      const delBothPatch = [
+        '*** Begin Patch',
+        '*** Update File: tests/a.test.js',
+        '@@',
+        "-it('a2', () => {});",
+        '*** Update File: tests/b.test.js',
+        '@@',
+        "-it('b2', () => {});",
+        '*** End Patch',
+      ].join('\n');
+      const delBothHit = checkDeletedTests({
+        root: repo,
+        call: { tool: 'apply_patch', cwd: repo, input: { patch: delBothPatch } },
+        consume: true,
+      });
+      assert.equal(delBothHit.fires, true, 'must not bypass deleted-test on tests/b.test.js');
+      assert.equal(delBothHit.file, 'tests/b.test.js');
+      assert.equal(readOverrides(repo).length, 1, 'denied multi-file patch must not consume tests/a.test.js --once');
+      revokeOverride({ check: 'deleted-test', repo });
+
+      // 4. Multi-file apply_patch: checkSource and checkScope must NOT partially consume --once when another file in the patch is denied
+      const jsCat = allCatalogues().find((c) => c.id === 'javascript-typescript');
+      const jsSkipSpec = specsForCatalogue(jsCat, { root: repo }).find((s) => s.shortId === 'skipped-test');
+      executeCli(['allow', 'skipped-test', '--file', 'tests/a.test.js', '--once', '--why', 'allow a skip'], repo);
+      const skipBothPatch = [
+        '*** Begin Patch',
+        '*** Update File: tests/a.test.js',
+        '@@',
+        " it('a1', () => {});",
+        "+it.skip('a3', () => {});",
+        '*** Update File: tests/b.test.js',
+        '@@',
+        " it('b1', () => {});",
+        "+it.skip('b3', () => {});",
+        '*** End Patch',
+      ].join('\n');
+      const skipBothHit = checkSource(
+        { root: repo, call: { tool: 'apply_patch', cwd: repo, input: { patch: skipBothPatch } }, consume: true },
+        jsSkipSpec
+      );
+      assert.equal(skipBothHit.fires, true);
+      assert.equal(skipBothHit.file, 'tests/b.test.js');
+      assert.equal(readOverrides(repo).length, 1, 'denied multi-file checkSource patch must not partially consume --once');
+      revokeOverride({ check: 'skipped-test', repo });
+
+      recordOverride({ check: 'scope', file: 'src/allowed.mjs', why: 'one-shot scope', repo, taskId: '99', once: true });
+      const scopeBothPatch = [
+        '*** Begin Patch',
+        '*** Update File: src/allowed.mjs',
+        '@@',
+        '-export const x = 1;',
+        '+export const x = 2;',
+        '*** Update File: src/other.mjs',
+        '@@',
+        '-export const y = 2;',
+        '+export const y = 3;',
+        '*** End Patch',
+      ].join('\n');
+      const scopeBothHit = checkScope({
+        root: repo,
+        task: { id: '99', scope: ['tests/**'] },
+        call: { tool: 'apply_patch', cwd: repo, input: { patch: scopeBothPatch } },
+        consume: true,
+      });
+      assert.equal(scopeBothHit.fires, true);
+      assert.equal(scopeBothHit.file, 'src/other.mjs');
+      assert.equal(readOverrides(repo).length, 1, 'denied multi-file checkScope patch must not partially consume --once');
+    } finally {
+      if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Bloque D — Override hardening, mandatory visibility, read-only subagent skip, and uncovered guardrail branches', () => {
+  it('blocks wildcard *, enforces >=10 non-whitespace --why, applies 24h TTL unless task/--once/--permanent, and surfaces overrides on verify/stop/close', () => {
+    const repo = makeTempDir('foundry-blqd-');
+    const dataDir = makeTempDir('foundry-blqd-data-');
+    const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+
+    try {
+      initGitRepo(repo);
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      mkdirSync(join(repo, 'tests'), { recursive: true });
+      writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: 'blqd-demo', dependencies: {} }));
+      writeFileSync(join(repo, 'src', 'app.mjs'), 'export const v = 1;\n');
+      writeFileSync(join(repo, 'tests', 'app.test.mjs'), "it('one', () => {});\nit('two', () => {});\n");
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init blqd repo'], { cwd: repo });
+
+      // 1. Disallow wildcard * in recordOverride and CLI
+      assert.throws(
+        () => recordOverride({ check: '*', why: 'attempting wildcard bypass', repo }),
+        /wildcard/i
+      );
+      assert.throws(
+        () => executeCli(['allow', 'js.*', '--why', 'attempting partial wildcard'], repo),
+        /wildcard/i
+      );
+
+      // Even if a legacy '*' line exists in overrides.jsonl, isCheckAllowed and specsForCatalogue must ignore it,
+      // while revokeOverride can still safely remove it.
+      const ovPath = overridesFilePath();
+      mkdirSync(dataDir, { recursive: true });
+      appendFileSync(
+        ovPath,
+        `${JSON.stringify({ at: new Date().toISOString(), repo: repo.toLowerCase(), check: '*', why: 'legacy wildcard entry' })}\n`,
+        'utf8'
+      );
+      const jsCat = allCatalogues().find((c) => c.id === 'javascript-typescript');
+      assert.equal(isCheckAllowed('javascript-typescript.skipped-test', { root: repo, relFile: 'tests/app.test.mjs' }), false);
+      assert.equal(
+        specsForCatalogue(jsCat, { root: repo, overrides: readOverrides(repo) }).some((s) => s.shortId === 'skipped-test'),
+        true
+      );
+      assert.deepEqual(collectOverridesForAudit(repo, { includeConsumed: true }), []);
+      const revWild = revokeOverride({ check: '*', repo });
+      assert.equal(revWild.revoked, 1);
+
+      // .foundry.json removed_checks remains intact
+      assert.equal(
+        isCheckAllowed('javascript-typescript.skipped-test', {
+          root: repo,
+          settings: { removed_checks: ['skipped-test'] },
+          overrides: [],
+        }),
+        true
+      );
+
+      // 2. --why requires >= 10 non-whitespace characters
+      assert.throws(() => recordOverride({ check: 'skipped-test', why: 'ok', repo }), /at least 10 non-whitespace/);
+      assert.throws(() => recordOverride({ check: 'skipped-test', why: '  a b c d e f g h i  ', repo }), /at least 10 non-whitespace/);
+
+      // 3. Default 24h TTL vs --permanent vs --once vs taskId, and expiration filtering
+      const baseNow = Date.parse('2026-12-08T00:00:00.000Z');
+      const ttlOv = recordOverride({ check: 'skipped-test', why: 'temporary quarantine override', repo, now: baseNow });
+      assert.equal(ttlOv.expires_at, new Date(baseNow + DEFAULT_OVERRIDE_TTL_MS).toISOString());
+      assert.equal(readOverrides(repo, { now: baseNow + 1000 }).length, 1);
+      assert.equal(readOverrides(repo, { now: baseNow + DEFAULT_OVERRIDE_TTL_MS + 1000 }).length, 0);
+
+      // Expired override passed directly to isCheckAllowed must also be rejected
+      const expiredOv = {
+        at: '2020-01-01T00:00:00.000Z',
+        expires_at: '2020-01-02T00:00:00.000Z',
+        check: 'skipped-test',
+        why: 'already expired entry',
+      };
+      assert.equal(isCheckAllowed('javascript-typescript.skipped-test', { root: repo, overrides: [expiredOv] }), false);
+      revokeOverride({ check: 'skipped-test', repo });
+
+      const permRes = executeCli(
+        ['allow', 'dep-guard', '--why', 'permanent intentional vendored install', '--permanent'],
+        repo
+      );
+      assert.equal(permRes.exitCode, 0);
+      assert.equal(permRes.payload.override.permanent, true);
+      assert.equal(permRes.payload.override.expires_at, undefined);
+      revokeOverride({ check: 'dep-guard', repo });
+
+      // 4. Start a task, add both an active task-scoped override and a consumed --once override, and verify visibility
+      executeCli(
+        ['task', 'add', '--id', '010', '--title', 'Audit overrides task', '--touches', 'src/app.mjs', '--verify', 'node -e "process.exit(0)"'],
+        repo
+      );
+      executeCli(['task', 'start', '010'], repo);
+
+      // Active task-scoped override (no expires_at because task_id is set)
+      const taskOv = executeCli(['allow', 'skipped-test', '--file', 'tests/app.test.mjs', '--why', 'quarantine known flaky test'], repo);
+      assert.equal(taskOv.exitCode, 0);
+      assert.equal(taskOv.payload.override.task_id, '010');
+      assert.equal(taskOv.payload.override.expires_at, undefined);
+
+      // Consumed --once override
+      executeCli(['allow', 'import-guard', '--file', 'src/app.mjs', '--once', '--why', 'one-shot dynamic import check'], repo);
+      assert.equal(
+        checkImportGuard(
+          { tool: 'Write', cwd: repo, input: { file_path: join(repo, 'src', 'app.mjs'), content: "import x from 'unlisted-pkg';\n" } },
+          {},
+          repo,
+          { taskId: '010', consume: true }
+        ),
+        null
+      );
+
+      // Modify src/app.mjs so stop gate & close have real changes
+      writeFileSync(join(repo, 'src', 'app.mjs'), 'export const v = 2;\n');
+
+      // (a) foundry verify includes active_overrides
+      const verifyRes = executeCli(['verify'], repo);
+      assert.equal(verifyRes.exitCode, 0);
+      assert.ok(Array.isArray(verifyRes.payload.active_overrides));
+      assert.equal(verifyRes.payload.active_overrides.length, 1);
+      assert.equal(verifyRes.payload.active_overrides[0].check, 'skipped-test');
+      assert.equal(verifyRes.payload.active_overrides[0].consumed, false);
+
+      // (b) hooks/stop.mjs includes both active and consumed overrides in overrides_used
+      const stopDecision = evaluateStopGate('claude', { cwd: repo, last_assistant_message: 'Updated src/app.mjs.' }, repo);
+      assert.equal(stopDecision?.code, 'OPEN_TASK_UNCLOSED');
+      assert.ok(Array.isArray(stopDecision.overrides_used));
+      assert.equal(stopDecision.overrides_used.length, 2);
+      const stopActive = stopDecision.overrides_used.find((o) => o.check === 'skipped-test');
+      const stopConsumed = stopDecision.overrides_used.find((o) => o.check === 'import-guard');
+      assert.equal(stopActive?.consumed, false);
+      assert.equal(stopConsumed?.consumed, true);
+      assert.equal(stopConsumed?.once, true);
+      assert.equal(stopConsumed?.task_id, '010');
+
+      // (c) foundry task close seals overrides_used inside proof AND top-level payload
+      const closeRes = executeCli(['task', 'close', '010'], repo);
+      assert.equal(closeRes.exitCode, 0);
+      assert.equal(closeRes.payload.overrides_used.length, 2);
+      assert.equal(closeRes.payload.proof.overrides_used.length, 2);
+      const closedAudit = closeRes.payload.proof.overrides_used.find((o) => o.check === 'import-guard');
+      assert.deepEqual(
+        {
+          check: closedAudit.check,
+          file: closedAudit.file,
+          why: closedAudit.why,
+          once: closedAudit.once,
+          task_id: closedAudit.task_id,
+          consumed: closedAudit.consumed,
+        },
+        {
+          check: 'import-guard',
+          file: 'src/app.mjs',
+          why: 'one-shot dynamic import check',
+          once: true,
+          task_id: '010',
+          consumed: true,
+        }
+      );
+      assert.ok(typeof closedAudit.at === 'string' && closedAudit.at.length > 0);
+
+      // (d) --permanent while a task is in_progress remains repo-wide (no task_id) and survives task close
+      executeCli(
+        ['task', 'add', '--id', '011', '--title', 'Permanent override task', '--touches', 'src/app.mjs', '--verify', 'node -e "process.exit(0)"'],
+        repo
+      );
+      executeCli(['task', 'start', '011'], repo);
+      const permActiveRes = executeCli(
+        ['allow', 'dep-guard', '--why', 'permanent vendored package policy', '--permanent'],
+        repo
+      );
+      assert.equal(permActiveRes.exitCode, 0);
+      assert.equal(permActiveRes.payload.override.permanent, true);
+      assert.equal(permActiveRes.payload.override.task_id, undefined);
+      assert.equal(permActiveRes.payload.override.expires_at, undefined);
+      assert.equal(isCheckAllowed('dep-guard', { root: repo, taskId: '999' }), true);
+      revokeOverride({ check: 'dep-guard', repo });
+
+      // (e) collectOverridesForAudit since filter excludes repo-wide consumed --once overrides from before task start
+      const preTaskOnce = recordOverride({
+        check: 'dep-guard',
+        why: 'pre-task one-shot install check',
+        repo,
+        once: true,
+        now: Date.parse('2026-12-08T00:00:00.000Z'),
+      });
+      assert.equal(preTaskOnce.once, true);
+      assert.equal(isCheckAllowed('dep-guard', { root: repo, consume: true }), true);
+      const futureSince = new Date(Date.now() + 60_000).toISOString();
+      assert.equal(
+        collectOverridesForAudit(repo, { taskId: '011', since: futureSince, includeConsumed: true }).some(
+          (o) => o.check === 'dep-guard' && o.consumed === true
+        ),
+        false
+      );
+      assert.equal(
+        collectOverridesForAudit(repo, { taskId: '011', since: '2020-01-01T00:00:00.000Z', includeConsumed: true }).some(
+          (o) => o.check === 'dep-guard' && o.consumed === true
+        ),
+        true
+      );
+    } finally {
+      if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('skips SUBAGENT_RULESET for read-only subagents (Explore, Plan, research) and injects active task + hidden-char report for coding subagents', () => {
+    const repo = makeTempDir('foundry-subagent-');
+    const dataDir = makeTempDir('foundry-subagent-data-');
+    const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+
+    try {
+      initGitRepo(repo);
+      writeFileSync(join(repo, 'README.md'), '# Demo\n');
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
+
+      // Unit checks across all 4 field names, case variations, and empty-string fallthrough
+      assert.equal(isReadOnlySubagent({ agent_type: 'Explore' }), true);
+      assert.equal(isReadOnlySubagent({ subagent_type: 'PLAN' }), true);
+      assert.equal(isReadOnlySubagent({ agentType: 'research' }), true);
+      assert.equal(isReadOnlySubagent({ subagentType: 'Explore' }), true);
+      assert.equal(isReadOnlySubagent({ agent_type: '', subagent_type: 'Explore' }), true);
+      assert.equal(isReadOnlySubagent({ agent_type: '   ', agentType: 'Plan' }), true);
+      assert.equal(isReadOnlySubagent({ agent_type: 'general-purpose', subagent_type: 'Explore' }), false);
+      assert.equal(isReadOnlySubagent({ agent_type: 'general-purpose' }), false);
+      assert.equal(isReadOnlySubagent({}), false);
+
+      // Create an active ROADMAP.jsonl task with a hidden zero-width char in title to also exercise withoutHidden().report()
+      writeFileSync(
+        join(repo, 'ROADMAP.jsonl'),
+        `${JSON.stringify({ foundry_roadmap_format: 2 })}\n${JSON.stringify({
+          id: '007',
+          title: 'Build\u200Bfeature',
+          status: 'in_progress',
+          planned_touches: ['src/index.mjs'],
+          verify: [],
+        })}\n`,
+        'utf8'
+      );
+
+      // Subprocess check: read-only subagent emits empty output
+      for (const payload of [
+        { cwd: repo, agent_type: 'Explore' },
+        { cwd: repo, subagent_type: 'Plan' },
+        { cwd: repo, agentType: 'RESEARCH' },
+        { cwd: repo, subagentType: 'explore' },
+      ]) {
+        const out = execFileSync(process.execPath, [join(FOUNDRY_ROOT, 'hooks', 'subagent-start.mjs'), 'claude'], {
+          cwd: repo,
+          env,
+          input: JSON.stringify(payload),
+          encoding: 'utf8',
+        }).trim();
+        assert.equal(out, '', `expected empty output for read-only subagent ${JSON.stringify(payload)}`);
+      }
+
+      // Coding subagent receives SUBAGENT_RULESET, ACTIVE TASK, and Hidden characters omitted report
+      const coderOut = buildSubagentStartText('claude', { cwd: repo, agent_type: 'general-purpose' }, repo);
+      assert.ok(coderOut.includes('RAZOR ACTIVE'));
+      assert.ok(coderOut.includes('ACTIVE TASK [007]: Buildfeature'));
+      assert.ok(coderOut.includes('Hidden characters omitted: title (U+200B).'));
+
+      // Disabled repo emits empty output
+      mkdirSync(join(repo, '.foundry'), { recursive: true });
+      writeFileSync(join(repo, '.foundry', 'off'), '');
+      assert.equal(buildSubagentStartText('claude', { cwd: repo, agent_type: 'general-purpose' }, repo), '');
+    } finally {
+      if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('covers manifest-guard --file/--once, file-meter --file/--once, stop.mjs Claude transcript questions, and liveCodeChecks deleted tests', () => {
+    const repo = makeTempDir('foundry-cov-');
+    const dataDir = makeTempDir('foundry-cov-data-');
+    const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+
+    try {
+      initGitRepo(repo);
+      mkdirSync(join(repo, 'pkg-a'), { recursive: true });
+      mkdirSync(join(repo, 'pkg-b'), { recursive: true });
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      mkdirSync(join(repo, 'tests'), { recursive: true });
+      const basePkg = JSON.stringify({ name: 'a', dependencies: {} }, null, 2);
+      writeFileSync(join(repo, 'pkg-a', 'package.json'), basePkg);
+      writeFileSync(join(repo, 'pkg-b', 'package.json'), basePkg);
+      writeFileSync(join(repo, 'tests', 'core.test.mjs'), "it('one', () => {});\nit('two', () => {});\n");
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init cov repo'], { cwd: repo });
+
+      // 1. manifest-guard --file and --once
+      executeCli(['allow', 'manifest-guard', '--file', 'pkg-a/package.json', '--once', '--why', 'one-shot manifest dep addition'], repo);
+      // Clean edit to pkg-a/package.json (no new dep) must NOT consume --once
+      assert.equal(
+        checkManifestGuard(
+          {
+            tool: 'Write',
+            cwd: repo,
+            input: { file_path: join(repo, 'pkg-a', 'package.json'), content: JSON.stringify({ name: 'a', version: '1.0.1', dependencies: {} }) },
+          },
+          {},
+          repo
+        ),
+        null
+      );
+      assert.equal(readOverrides(repo).length, 1);
+
+      // Violating edit to pkg-b/package.json is denied without consuming pkg-a's --once
+      const pkgBDeny = checkManifestGuard(
+        {
+          tool: 'Write',
+          cwd: repo,
+          input: { file_path: join(repo, 'pkg-b', 'package.json'), content: JSON.stringify({ name: 'b', dependencies: { axios: '^1.0.0' } }) },
+        },
+        {},
+        repo
+      );
+      assert.equal(pkgBDeny?.code, 'NEW_MANIFEST_DEPENDENCY');
+      assert.equal(readOverrides(repo).length, 1);
+
+      // Violating edit to pkg-a/package.json is allowed once and consumes
+      assert.equal(
+        checkManifestGuard(
+          {
+            tool: 'Write',
+            cwd: repo,
+            input: { file_path: join(repo, 'pkg-a', 'package.json'), content: JSON.stringify({ name: 'a', dependencies: { lodash: '^4.0.0' } }) },
+          },
+          {},
+          repo
+        ),
+        null
+      );
+      assert.equal(readOverrides(repo).length, 0);
+
+      // Second violating edit to pkg-a/package.json is denied
+      const pkgADeny = checkManifestGuard(
+        {
+          tool: 'Write',
+          cwd: repo,
+          input: { file_path: join(repo, 'pkg-a', 'package.json'), content: JSON.stringify({ name: 'a', dependencies: { chalk: '^5.0.0' } }) },
+        },
+        {},
+        repo
+      );
+      assert.equal(pkgADeny?.code, 'NEW_MANIFEST_DEPENDENCY');
+
+      // 2. file-meter --file and --once (use non-temp virtual root so tmpdir() exemption does not skip metering)
+      const fmRoot = join(FOUNDRY_ROOT, '.foundry-virtual-filemeter-test');
+      recordOverride({ check: 'file-meter', file: 'src/file5.mjs', once: true, why: 'allow fifth production module once', repo: fmRoot });
+      const fmState = {};
+      const fmEvent = { session_id: 'fm-s1', turn_id: 't1' };
+      for (let i = 1; i <= 4; i++) {
+        assert.equal(
+          checkFileMeter(
+            { tool: 'Write', cwd: fmRoot, input: { file_path: join(fmRoot, 'src', `file${i}.mjs`), content: `export const n = ${i};\n` } },
+            fmState,
+            fmEvent,
+            'claude',
+            fmRoot
+          ),
+          null
+        );
+      }
+      assert.equal(readOverrides(fmRoot).length, 1, 'under-budget writes must not consume file-meter --once');
+      // 5th file matches --file and consumes --once
+      assert.equal(
+        checkFileMeter(
+          { tool: 'Write', cwd: fmRoot, input: { file_path: join(fmRoot, 'src', 'file5.mjs'), content: 'export const n = 5;\n' } },
+          fmState,
+          fmEvent,
+          'claude',
+          fmRoot
+        ),
+        null
+      );
+      assert.equal(readOverrides(fmRoot).length, 0, '5th file exceeding budget must consume file-meter --once');
+      // 6th file is denied
+      const fmDeny = checkFileMeter(
+        { tool: 'Write', cwd: fmRoot, input: { file_path: join(fmRoot, 'src', 'file6.mjs'), content: 'export const n = 6;\n' } },
+        fmState,
+        fmEvent,
+        'claude',
+        fmRoot
+      );
+      assert.equal(fmDeny?.code, 'NEW_FILE_BUDGET_EXCEEDED');
+
+      // 3. stop.mjs Claude JSONL transcript inspection (AskUserQuestion tool_use + trailing question + stop_hook_active + clean tree)
+      executeCli(
+        ['task', 'add', '--id', '020', '--title', 'Stop transcript test', '--touches', 'tests/core.test.mjs', '--verify', 'node -e "process.exit(0)"'],
+        repo
+      );
+      executeCli(['task', 'start', '020'], repo);
+
+      // Clean tree -> null
+      assert.equal(evaluateStopGate('claude', { cwd: repo }, repo), null);
+
+      // Delete a test in tests/core.test.mjs -> liveCodeChecks catches deleted-test against HEAD
+      writeFileSync(join(repo, 'tests', 'core.test.mjs'), "it('one', () => {});\n");
+      const liveRes = liveCodeChecks({ root: repo, baseRef: 'HEAD', taskId: '020' });
+      assert.equal(liveRes.ok, false);
+      assert.ok(liveRes.findings.some((f) => f.id === 'deleted-test' && f.file === 'tests/core.test.mjs'));
+
+      // stop_hook_active -> null
+      assert.equal(evaluateStopGate('claude', { cwd: repo, stop_hook_active: true }, repo), null);
+
+      // Claude transcript with AskUserQuestion tool_use -> null
+      const toolTranscript = join(dataDir, 'claude-tool-q.jsonl');
+      writeFileSync(
+        toolTranscript,
+        [
+          JSON.stringify({ type: 'user', message: { content: 'Fix tests' } }),
+          JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', name: 'AskUserQuestion', input: {} }] } }),
+        ].join('\n'),
+        'utf8'
+      );
+      assert.equal(evaluateStopGate('claude', { cwd: repo, transcript_path: toolTranscript }, repo), null);
+
+      // Claude transcript with trailing prose question -> null
+      const proseTranscript = join(dataDir, 'claude-prose-q.jsonl');
+      writeFileSync(
+        proseTranscript,
+        [
+          JSON.stringify({ type: 'user', message: { content: 'Fix tests' } }),
+          JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Should I keep test two?' }] } }),
+        ].join('\n'),
+        'utf8'
+      );
+      assert.equal(evaluateStopGate('claude', { cwd: repo, transcript_path: proseTranscript }, repo), null);
+
+      // Also verify collectOverridesForAudit distinguishes consumed vs active-only queries
+      const auditWithConsumed = collectOverridesForAudit(repo, { taskId: '020', includeConsumed: true });
+      assert.equal(auditWithConsumed.length, 1);
+      assert.equal(auditWithConsumed[0].check, 'manifest-guard');
+      assert.equal(auditWithConsumed[0].consumed, true);
+      assert.deepEqual(collectOverridesForAudit(repo, { taskId: '020', includeConsumed: false }), []);
+    } finally {
+      if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
     }
   });
 });

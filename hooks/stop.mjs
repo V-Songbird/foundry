@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { existsSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { checkLiveScope } from '../lib/code-checks.mjs';
+import { checkLiveScope, collectOverridesForAudit } from '../lib/code-checks.mjs';
 import {
   detectHost,
   isFoundryDisabled,
@@ -180,12 +180,19 @@ export function evaluateStopGate(host, event = {}, rootOverride = null) {
     status: s.status,
   }));
 
+  const overridesUsed = collectOverridesForAudit(root, {
+    taskId: task.id,
+    since: task.started_at ?? null,
+    includeConsumed: true,
+  });
+
   return {
     code: 'OPEN_TASK_UNCLOSED',
     task_id: id,
     title,
     changed_files: evaluated.state.changedFiles,
     ...(liveScope.fires ? { out_of_scope: liveScope.outside } : {}),
+    overrides_used: overridesUsed,
     steps,
     msg: `Task ${id} ("${title}") is still in_progress with unclosed changes.`,
     fix: 'Run verify[] commands and `foundry task close` before finishing, or ask the user directly if blocked.',

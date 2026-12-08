@@ -16,8 +16,9 @@ Foundry 2.0 is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`, `
 | `lib/code-checks.mjs`, `catalogue/*.json` | Static 6-language anti-shortcut checks (`0` dynamic `import()`), `blankRegions`, `checkDeletedTests` against `HEAD`, scope guard, and `$PLUGIN_DATA` overrides |
 | `lib/dep-gates.mjs` | Monorepo-unioned `installedDeps`, `dep-guard`, `manifest-guard`, `blankRegions`-backed `import-guard`, `file-meter`, and `auditUnusedDeps` |
 | `lib/compressor.mjs` | Claude Code `PostToolUse` output compressor, `PostToolUse` / `PostToolUseFailure` outcome unwrapping (`[[hush:exit=N]]`, `event.exit_code`), 128-bit `sha256` secret-screened sidecars, `PreCompact` summary |
+| `lib/roadmap-reader.mjs` | Lightweight read-only `ROADMAP.jsonl` reader (`openTask`, `checkRoadmapGuard`, worktree bindings) for hot-path hooks |
 | `lib/ledger.mjs` | Single-ledger `ROADMAP.jsonl` engine: bakery lock, `base_head` sealing, `treeState`, `verify[]` step proofs, factual `loop-meter`, DAG/wave `pick-batch --worktree`, `safeCommitTask` |
-| `lib/doctor.mjs` | `foundry doctor` (`--hooks`, `--refs`, `--unused-deps`, `--sessions` on `transcript_full.jsonl`, `--release [--online]`) and `foundry impact` |
+| `lib/doctor.mjs`, `lib/doctor-*.mjs`, `lib/impact.mjs` | Modular `foundry doctor` facade (`doctor-hooks`, `doctor-refs`, `doctor-sessions`, `doctor-release`) and `foundry impact [--map]` blob-SHA index |
 | `bin/foundry.mjs` | Unified CLI entrypoint (`task`, `allow`, `doctor`, `verify`, `impact`) emitting single-line compact JSON |
 | `skills/foundry/SKILL.md` | Compact `<2 KB` CLI skill shared by Claude Code, Codex, and Antigravity |
 | `ROADMAP.jsonl` | Active single-ledger roadmap (local, gitignored) |
@@ -27,7 +28,7 @@ Foundry 2.0 is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`, `
 
 1. **Zero dynamic code execution from target repositories:** Never call `import()` or execute files from an inspected repository. All check rules live in static `catalogue/*.json` data.
 2. **One ledger (`ROADMAP.jsonl`):** An `in_progress` entry defines `planned_touches` (writable scope), `verify[]` (acceptance commands), and `base_head` (sealed to `HEAD` on `task start`). Direct file edits to `ROADMAP.jsonl` are blocked by `pre-tool.mjs`; mutate via `bin/foundry.mjs task`.
-3. **One process per hook event:** Keep `hooks/pre-tool.mjs` free of heavy subprocesses on clean paths (`<40 ms`) and fail-open on unexpected internal errors.
+3. **One process per hook event:** Keep `hooks/pre-tool.mjs` free of heavy subprocesses on clean paths (`~30 ms` in-process; `~67 ms` p50 subprocess on Windows including Node startup) and fail-open on unexpected internal errors.
 4. **Version parity:** `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `.codex-plugin/plugin.json`, and `plugin.json` must carry identical `"version"` strings (`foundry doctor --hooks` enforces parity).
 
 ## Verification Commands

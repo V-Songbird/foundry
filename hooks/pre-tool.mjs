@@ -22,7 +22,7 @@ import {
   writePreToolDecision,
   writeSessionState,
 } from '../lib/host-adapter.mjs';
-import { checkRoadmapGuard, openTask } from '../lib/ledger.mjs';
+import { checkRoadmapGuard, openTask } from '../lib/roadmap-reader.mjs';
 import { checkUnicodeGuard } from '../lib/unicode-guard.mjs';
 
 const CODE_CHECK_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'apply_patch']);
@@ -40,11 +40,13 @@ function main() {
     const call = normalizeCall(host, event, root);
     const settings = readProjectCheckSettings(root);
     const overrides = readOverrides(root);
+    const task = openTask(root);
+    const taskId = task?.id ?? null;
 
     // 1. Invisible-Unicode instruction-file guard (Fix #11)
-    if (!isCheckAllowed('unicode-guard', { root, settings, overrides })) {
-      const uniDeny = checkUnicodeGuard(call, root, (rel) =>
-        isCheckAllowed('unicode-guard', { root, relFile: rel, settings, overrides })
+    if (!isCheckAllowed('unicode-guard', { root, settings, overrides, taskId, ignoreOnce: true })) {
+      const uniDeny = checkUnicodeGuard(call, root, (rel, opts) =>
+        isCheckAllowed('unicode-guard', { root, relFile: rel, settings, overrides, taskId, consume: opts?.consume ?? true })
       );
       if (uniDeny) {
         writePreToolDecision(host, uniDeny);
@@ -60,9 +62,8 @@ function main() {
     }
 
     // 3. Active ROADMAP.jsonl task scope enforcement (Fix #2 & #5)
-    const task = openTask(root);
     if (task) {
-      const scopeRes = checkScope({ root, task, call, overrides });
+      const scopeRes = checkScope({ root, task, call, overrides, consume: true });
       if (scopeRes.fires) {
         const { fires: _f, harness: _h, ...payload } = scopeRes;
         writePreToolDecision(host, payload);
@@ -74,12 +75,13 @@ function main() {
     const stateId = gateStateId(event);
     const state = readSessionState(stateId);
     const beforeState = JSON.stringify(state);
+    const gateCtx = { overrides, taskId, consume: true };
 
     const gateDeny =
-      checkDepGuard(call, state, root) ||
-      checkManifestGuard(call, state, root) ||
-      checkImportGuard(call, state, root) ||
-      checkFileMeter(call, state, event, host, root);
+      checkDepGuard(call, state, root, gateCtx) ||
+      checkManifestGuard(call, state, root, gateCtx) ||
+      checkImportGuard(call, state, root, gateCtx) ||
+      checkFileMeter(call, state, event, host, root, gateCtx);
 
     if (JSON.stringify(state) !== beforeState) {
       writeSessionState(stateId, state);
@@ -98,9 +100,9 @@ function main() {
         ])
         .filter(Boolean);
 
-      const specs = activeSpecsForRepo(root, { files: touched, settings, overrides });
+      const specs = activeSpecsForRepo(root, { files: touched, settings, overrides, taskId });
       for (const spec of specs) {
-        const hit = checkSource({ root, call, settings, overrides }, spec);
+        const hit = checkSource({ root, call, settings, overrides, taskId, consume: true }, spec);
         if (hit.fires) {
           writePreToolDecision(host, {
             gate: 'code-checks',
@@ -115,7 +117,7 @@ function main() {
         }
       }
 
-      const deletedHit = checkDeletedTests({ root, call, settings, overrides });
+      const deletedHit = checkDeletedTests({ root, call, settings, overrides, taskId, consume: true });
       if (deletedHit.fires) {
         writePreToolDecision(host, {
           gate: 'code-checks',

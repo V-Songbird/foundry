@@ -12,7 +12,7 @@ import {
   transcriptHasRazorActive,
   writeSessionOutput,
 } from '../lib/host-adapter.mjs';
-import { openTask } from '../lib/ledger.mjs';
+import { openTask } from '../lib/roadmap-reader.mjs';
 import { withoutHidden } from '../lib/unicode-guard.mjs';
 
 function formatActiveTaskBlock(task) {
