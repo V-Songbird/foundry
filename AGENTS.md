@@ -11,15 +11,15 @@ Foundry 2.0 is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`) a
 | `plugin.json`, `hooks.json` | Antigravity root plugin manifest and hook wiring |
 | `hooks/hooks.json`, `hooks/codex-hooks.json` | Claude Code and Codex hook wiring (one Node process per lifecycle event) |
 | `hooks/*.mjs` | Unified lifecycle entrypoints: `session-start.mjs`, `subagent-start.mjs`, `pre-tool.mjs`, `post-tool.mjs`, `pre-compact.mjs`, `stop.mjs` |
-| `lib/host-adapter.mjs` | 3-host stdin/stdout normalizer (`claude`, `codex`, `antigravity`), `RULESET` / `SUBAGENT_RULESET`, `apply_patch` & `MultiEdit` simulator, `$PLUGIN_DATA` state |
+| `lib/host-adapter.mjs` | 3-host stdin/stdout normalizer (`claude`, `codex`, `antigravity`), `RULESET` / `SUBAGENT_RULESET`, `apply_patch` & `MultiEdit` simulator, state folder `~/.foundry` (`FOUNDRY_PLUGIN_DATA` overrides it) |
 | `lib/unicode-guard.mjs` | Invisible-Unicode guard across `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `*.local.md`, `*.override.md`, `.github/copilot-instructions.md`, and host rule directories |
-| `lib/code-checks.mjs`, `catalogue/*.json` | Static 6-language anti-shortcut checks (`0` dynamic `import()`), `blankRegions`, `checkDeletedTests` against `HEAD`, scope guard, and `$PLUGIN_DATA` overrides |
+| `lib/code-checks.mjs`, `catalogue/*.json` | Static 6-language anti-shortcut checks (`0` dynamic `import()`), `blankRegions`, `checkDeletedTests` against `HEAD`, scope guard, pre-commit gate, human-only guard, and overrides and the `require-receipt` switch in `~/.foundry` |
 | `lib/dep-gates.mjs` | Monorepo-unioned `installedDeps`, `dep-guard`, `manifest-guard`, `blankRegions`-backed `import-guard`, `file-meter`, and `auditUnusedDeps` |
 | `lib/compressor.mjs` | Claude Code `PostToolUse` output compressor, `PostToolUse` / `PostToolUseFailure` outcome unwrapping (`[[hush:exit=N]]`, `event.exit_code`), 128-bit `sha256` secret-screened sidecars, `PreCompact` summary |
 | `lib/roadmap-reader.mjs` | Lightweight read-only `ROADMAP.jsonl` reader (`openTask`, `checkRoadmapGuard`, worktree bindings) for hot-path hooks |
-| `lib/ledger.mjs` | Single-ledger `ROADMAP.jsonl` engine: bakery lock, `base_head` sealing, `treeState`, `verify[]` step proofs, factual `loop-meter`, DAG/wave `pick-batch --worktree`, `safeCommitTask` |
+| `lib/ledger.mjs`, `lib/proof-runner.mjs` | Single-ledger `ROADMAP.jsonl` engine: bakery lock, `base_head` sealing, `treeState`, `verify[]` run by `task close` with red and frozen proofs against `base_head`, receipt trailers and `verifyCommit`, factual `loop-meter`, DAG/wave `pick-batch --worktree`, `safeCommitTask` |
 | `lib/doctor.mjs`, `lib/doctor-*.mjs`, `lib/impact.mjs` | Modular `foundry doctor` facade (`doctor-hooks`, `doctor-refs`, `doctor-sessions`, `doctor-release`) and `foundry impact [--map]` blob-SHA index |
-| `bin/foundry.mjs` | Unified CLI entrypoint (`task`, `allow`, `doctor`, `verify`, `impact`) emitting single-line compact JSON |
+| `bin/foundry.mjs` | Unified CLI entrypoint (`task`, `allow`, `require-receipt`, `doctor`, `verify`, `impact`) emitting single-line compact JSON |
 | `skills/foundry/SKILL.md` | Compact `<2 KB` CLI skill shared by Claude Code, Codex, and Antigravity |
 | `ROADMAP.jsonl` | Active single-ledger roadmap (local, gitignored) |
 | `tests/*.test.mjs` | Deterministic unit and multi-host subprocess integration tests |
