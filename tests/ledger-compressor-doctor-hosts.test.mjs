@@ -474,10 +474,10 @@ describe('Fix #15 & #16 — Stop hook question passthrough and 3-host compact JS
         assert.equal(out.includes('DRIFT_NOTE'), false);
         const doc = JSON.parse(out);
         if (host === 'antigravity') {
-          assert.match(doc.injectSteps[0].systemMessage.systemMessage, /RAZOR ACTIVE/);
+          assert.match(doc.injectSteps[0].systemMessage.systemMessage, /FOUNDRY ACTIVE/);
           assert.match(doc.injectSteps[0].systemMessage.systemMessage, /FOUNDRY TASK ACTIVE \[001\]/);
         } else {
-          assert.match(doc.hookSpecificOutput.additionalContext, /RAZOR ACTIVE/);
+          assert.match(doc.hookSpecificOutput.additionalContext, /FOUNDRY ACTIVE/);
           assert.match(doc.hookSpecificOutput.additionalContext, /FOUNDRY TASK ACTIVE \[001\]/);
         }
       }
@@ -667,7 +667,7 @@ describe('Task 102 — updatedToolOutput spread, PostToolUseFailure + Codex exit
 
       // 2. RULESET & SUBAGENT_RULESET prune A1 procedural prescriptions while keeping outcome discipline
       for (const block of [RULESET, SUBAGENT_RULESET]) {
-        assert.match(block, /^RAZOR ACTIVE/);
+        assert.match(block, /^FOUNDRY ACTIVE\n/);
         assert.match(block, /Stdlib does it\? Use the stdlib\./);
         assert.doesNotMatch(block, /One search:/i);
         assert.doesNotMatch(block, /move on the instant it comes up empty/i);
@@ -681,7 +681,7 @@ describe('Task 102 — updatedToolOutput spread, PostToolUseFailure + Codex exit
       execFileSync('git', ['add', 'app.js'], { cwd: repo });
       execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
 
-      // settingOff('RULESET') suppresses RAZOR ACTIVE in SessionStart and SubagentStart
+      // settingOff('RULESET') suppresses the ruleset in SessionStart and SubagentStart
       const offOut = runHook(
         'session-start.mjs',
         'claude',
@@ -693,11 +693,11 @@ describe('Task 102 — updatedToolOutput spread, PostToolUseFailure + Codex exit
       const subOffOut = JSON.parse(
         runHook('subagent-start.mjs', 'claude', { cwd: repo, session_id: sid }, { ...env, FOUNDRY_RULESET: 'off' }, repo)
       );
-      assert.doesNotMatch(subOffOut.hookSpecificOutput.additionalContext, /RAZOR ACTIVE/);
+      assert.doesNotMatch(subOffOut.hookSpecificOutput.additionalContext, /FOUNDRY ACTIVE|Cut before adding/);
 
-      // event.source === 'resume' skips re-injecting RULESET when transcript already contains RAZOR ACTIVE
+      // event.source === 'resume' skips re-injecting RULESET when the transcript already contains it
       const transcriptFile = join(repo, 'session.jsonl');
-      writeFileSync(transcriptFile, `${JSON.stringify({ type: 'system', content: 'RAZOR ACTIVE\n...' })}\n`);
+      writeFileSync(transcriptFile, `${JSON.stringify({ type: 'system', content: RULESET })}\n`);
       const resumeDupOut = runHook(
         'session-start.mjs',
         'claude',
@@ -705,7 +705,36 @@ describe('Task 102 — updatedToolOutput spread, PostToolUseFailure + Codex exit
         env,
         repo
       );
-      assert.equal(resumeDupOut, '', 'resume with RAZOR ACTIVE in transcript must not re-inject RULESET');
+      assert.equal(resumeDupOut, '', 'resume with the ruleset in the transcript must not re-inject RULESET');
+      // A transcript written under an older header still counts: the match is on the ladder, not the header.
+      writeFileSync(
+        transcriptFile,
+        `${JSON.stringify({ type: 'system', content: RULESET.replace(/^.*\n/, 'OLDER HEADER\n') })}\n`
+      );
+      assert.equal(
+        runHook(
+          'session-start.mjs',
+          'claude',
+          { cwd: repo, session_id: sid, source: 'resume', transcript_path: transcriptFile },
+          env,
+          repo
+        ),
+        '',
+        'resume with an older header in the transcript must not re-inject RULESET'
+      );
+      // A transcript with neither gets the ruleset again.
+      writeFileSync(transcriptFile, `${JSON.stringify({ type: 'system', content: 'FOUNDRY TASK ACTIVE [001]: x' })}\n`);
+      assert.match(
+        runHook(
+          'session-start.mjs',
+          'claude',
+          { cwd: repo, session_id: sid, source: 'resume', transcript_path: transcriptFile },
+          env,
+          repo
+        ),
+        /FOUNDRY ACTIVE/,
+        'resume without the ruleset in the transcript must inject it'
+      );
       rmSync(transcriptFile, { force: true });
 
       // 3. Raw [foundry and [hush prefixes are escaped without falsely claiming NOTE_TEXT
@@ -1592,9 +1621,9 @@ describe('Task 105 — Primary-to-worktree isolation, fail-closed WORKTREE_MISSI
         'returning to tree A with unrelated command and unrelated error must not trigger false A->B->A'
       );
 
-      // 2. SessionStart deduplicates RULESET on event.source === 'fork' when transcript already has RAZOR ACTIVE
+      // 2. SessionStart deduplicates RULESET on event.source === 'fork' when the transcript already has it
       const forkTranscript = join(repo, 'fork-session.jsonl');
-      writeFileSync(forkTranscript, `${JSON.stringify({ type: 'system', content: 'RAZOR ACTIVE\n...' })}\n`);
+      writeFileSync(forkTranscript, `${JSON.stringify({ type: 'system', content: RULESET })}\n`);
       const forkOut = runHook(
         'session-start.mjs',
         'claude',
@@ -1602,7 +1631,7 @@ describe('Task 105 — Primary-to-worktree isolation, fail-closed WORKTREE_MISSI
         env,
         repo
       );
-      assert.equal(forkOut, '', 'fork with RAZOR ACTIVE in transcript must skip re-injecting RULESET');
+      assert.equal(forkOut, '', 'fork with the ruleset in the transcript must skip re-injecting RULESET');
       rmSync(forkTranscript, { force: true });
 
       // 3. TaskOutput retro-compatible resp.task.output compression
@@ -2325,8 +2354,8 @@ describe('v2.0.2 — Section-aware output compression, Slim Docs reachability (U
   });
 
   it('enforces Slim Docs reachability (UNLINKED_PUBLIC_DOC) on docs/{knowledge,apis}/ and verifies trimmed RULESET lengths', () => {
-    assert.equal(RULESET.length, 1279);
-    assert.equal(SUBAGENT_RULESET.length, 716);
+    assert.equal(RULESET.length, 1281);
+    assert.equal(SUBAGENT_RULESET.length, 718);
     assert.doesNotMatch(RULESET, /the best code is the code never written/i);
     assert.doesNotMatch(RULESET, /Never cut: validation at trust boundaries/i);
     assert.doesNotMatch(SUBAGENT_RULESET, /Never cut: validation at trust boundaries/i);

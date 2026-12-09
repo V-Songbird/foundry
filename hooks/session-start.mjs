@@ -9,7 +9,7 @@ import {
   RULESET,
   settingOff,
   SUBAGENT_RULESET,
-  transcriptHasRazorActive,
+  transcriptHasRuleset,
   writeSessionOutput,
 } from '../lib/host-adapter.mjs';
 import { openTask } from '../lib/roadmap-reader.mjs';
@@ -59,7 +59,7 @@ function main() {
 
     const skipRuleset =
       settingOff('RULESET') ||
-      ((event.source === 'resume' || event.source === 'fork') && transcriptHasRazorActive(event));
+      ((event.source === 'resume' || event.source === 'fork') && transcriptHasRuleset(event));
 
     const blocks = [];
     if (isAntigravitySubagent) {

@@ -16,7 +16,7 @@
 
 <p align="center"><a href="#install"><strong>Install</strong></a> · <a href="#what-foundry-enforces">What Foundry enforces</a> · <a href="#cli-reference">CLI reference</a> · <a href="#development">Development</a> · <a href="#security-and-license">Security &amp; license</a></p>
 
-Foundry 2.0 compiles five former standalone tools (`razor`, `collet`, `foreman`, `anneal`, and `hush`'s deterministic output compressor) into a single zero-dependency Node.js 22+ plugin (`name: "foundry"`, `v2.1.0`) and unified CLI (`bin/foundry.mjs`). Install it and code normally with **zero setup or task files**—`ROADMAP.jsonl` activates only when you explicitly start a task. Every hook event runs in one local process with compact JSON diagnostics, zero telemetry, and zero runtime network calls. UI customization for Claude Desktop lives in standalone [Mod Kit](https://github.com/V-Songbird/mod-kit).
+Foundry 2.0 is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`, `v2.1.0`) with one CLI (`bin/foundry.mjs`). Install it and code normally with **zero setup or task files**—`ROADMAP.jsonl` activates only when you explicitly start a task. Every hook event runs in one local process with compact JSON diagnostics, zero telemetry, and zero runtime network calls. UI customization for Claude Desktop lives in standalone [Mod Kit](https://github.com/V-Songbird/mod-kit).
 
 ## Proof that the work is done
 
@@ -33,7 +33,7 @@ You do not have to read the code or the tests to know whether the work was prove
 
 ### Always-on, zero-config (no `ROADMAP.jsonl` needed)
 
-- **Minimalism & dependency checkpoints:** Injects the 7-rung minimalism ladder at `SessionStart` (`1,279` chars / `~290–320` tokens; `716` chars / `~160–175` tokens on coding subagents, skipped at `0` tokens for read-only `Explore`/`Plan`/`research` subagents) and gates undeclared imports, new manifest packages, shell installs, and opt-in turn file-creation bursts (`FOUNDRY_FILE_BUDGET` / `.foundry.json`, automatically exempting `planned_touches`; `PreToolUse`: `~30 ms` in-process check time, `~67 ms` p50 subprocess on Windows including `~37 ms` Node startup). Monorepo ancestor manifests are unioned automatically, comments/strings/docstrings are blanked before import scanning, and conversation scratchpads stay exempt.
+- **Minimalism & dependency checkpoints:** Injects the 7-rung minimalism ladder at `SessionStart` (`1,281` chars / `~290–320` tokens; `718` chars / `~160–175` tokens on coding subagents, skipped at `0` tokens for read-only `Explore`/`Plan`/`research` subagents) and gates undeclared imports, new manifest packages, shell installs, and opt-in turn file-creation bursts (`FOUNDRY_FILE_BUDGET` / `.foundry.json`, automatically exempting `planned_touches`; `PreToolUse`: `~30 ms` in-process check time, `~67 ms` p50 subprocess on Windows including `~37 ms` Node startup). Monorepo ancestor manifests are unioned automatically, comments/strings/docstrings are blanked before import scanning, and conversation scratchpads stay exempt.
 - **6-language anti-shortcut, test-deletion & pre-commit guards:** Blocks skipped tests, lowered assertions, widened types, deleted tests against `HEAD`, and pre-commit `HEAD` laundering across JavaScript/TypeScript, Python, Go, Rust, JVM, and .NET—while allowing legitimate platform/short-mode guards (`skipIf`, `@DisabledOnOs`, `testing.Short()`, `Box<dyn Any>`). Static JSON catalogues execute with zero dynamic `import()` from target repositories.
 - **Human-terminal overrides & Git baseline integrity:** Blocks agent-side `foundry allow` mutations at the tool-call boundary (`foundry allow --list` remains read-only), protects Foundry's state folder (`~/.foundry`), `.foundry/*`, and `.git` hooks/diff drivers (failing closed on malformed or harness-targeted errors while keeping ordinary checks fail-open), runs Git plumbing with `--no-replace-objects` and `--no-ext-diff`, and detects `assume-unchanged` / `skip-worktree` index hiding.
 - **Invisible-Unicode guard & section-aware output compression:** Blocks zero-width, bidi, and Unicode tag injections across `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `*.local.md`, `*.override.md`, and `.github/copilot-instructions.md` on all three hosts. Compresses noisy tool outputs on Claude Code (`PostToolUse`) while preserving warning/error lines, section boundaries (`===`, `##`, `---`), chained `ls -la` tabular listings, prompt-cache sentinels across `--resume`, and 128-bit `sha256` secret-screened recovery sidecars.
@@ -72,11 +72,11 @@ agy plugin list
 
 ### Upgrading from Foundry 1.x
 
-Foundry 2.0 replaces the five former `@foundry` tools with a single `foundry@foundry` package, and moves UI customization to standalone [Mod Kit](https://github.com/V-Songbird/mod-kit) (`mod-kit@mod-kit`). Remove any 1.x plugins (`razor`, `collet`, `foreman`, `anneal`, `hush`, `mod-kit`) from `@foundry` before or after installing Foundry 2.0 so legacy hooks do not run twice:
+Foundry 2.0 is one package, `foundry@foundry`. UI customization lives in standalone [Mod Kit](https://github.com/V-Songbird/mod-kit) (`mod-kit@mod-kit`). Uninstall every other plugin you installed from `@foundry` under 1.x, before or after installing Foundry 2.0, so old hooks do not run twice:
 
-- **Claude Code:** run `/plugin uninstall <name>@foundry` for each installed 1.x plugin, then `/plugin marketplace update foundry` and `/plugin install foundry@foundry`.
-- **Codex:** run `codex plugin remove <name>@foundry` for each installed 1.x plugin, then `codex plugin marketplace upgrade` and `codex plugin add foundry@foundry`.
-- **Antigravity:** run `agy plugin uninstall <name>` for each installed 1.x plugin, pull `<path-to-clone>`, and run `agy plugin install <path-to-clone>`.
+- **Claude Code:** run `/plugin uninstall <name>@foundry` for each one, then `/plugin marketplace update foundry` and `/plugin install foundry@foundry`.
+- **Codex:** run `codex plugin remove <name>@foundry` for each one, then `codex plugin marketplace upgrade` and `codex plugin add foundry@foundry`.
+- **Antigravity:** run `agy plugin uninstall <name>` for each one, pull `<path-to-clone>`, and run `agy plugin install <path-to-clone>`.
 
 ## CLI reference
 

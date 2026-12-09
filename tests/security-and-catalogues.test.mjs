@@ -1088,7 +1088,7 @@ describe('Bloque D — Override hardening, mandatory visibility, read-only subag
 
       // Coding subagent receives SUBAGENT_RULESET, ACTIVE TASK, and Hidden characters omitted report
       const coderOut = buildSubagentStartText('claude', { cwd: repo, agent_type: 'general-purpose' }, repo);
-      assert.ok(coderOut.includes('RAZOR ACTIVE'));
+      assert.ok(coderOut.includes('FOUNDRY ACTIVE\n'));
       assert.ok(coderOut.includes('ACTIVE TASK [007]: Buildfeature'));
       assert.ok(coderOut.includes('Hidden characters omitted: title (U+200B).'));
 
