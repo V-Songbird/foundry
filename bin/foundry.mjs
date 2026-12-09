@@ -2,7 +2,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { checkLiveScope, collectOverridesForAudit, liveCodeChecks, readOverrides, recordOverride, revokeOverride } from '../lib/code-checks.mjs';
+import { checkLiveScope, collectOverridesForAudit, liveCodeChecks, readOverrides, receiptRequired, recordOverride, revokeOverride, setReceiptRequired } from '../lib/code-checks.mjs';
 import { computeImpact, computeImpactMap, runDoctor } from '../lib/doctor.mjs';
 import { FOUNDRY_ROOT, resolveProjectRoot } from '../lib/host-adapter.mjs';
 import {
@@ -129,7 +129,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
         ok: true,
         name: 'foundry',
         version: pkgVersion,
-        commands: ['task', 'allow', 'doctor', 'verify', 'impact'],
+        commands: ['task', 'allow', 'require-receipt', 'doctor', 'verify', 'impact'],
       },
     };
   }
@@ -188,6 +188,12 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
       permanent: Boolean(flags.permanent),
     });
     return { exitCode: 0, payload: { ok: true, override } };
+  }
+
+  if (cmd === 'require-receipt') {
+    const want = String(rest[0] ?? '').toLowerCase();
+    if (want && want !== 'on' && want !== 'off') throw new UsageError('foundry require-receipt [on|off]');
+    return { exitCode: 0, payload: { ok: true, required: want ? setReceiptRequired(root, want === 'on') : receiptRequired(root) } };
   }
 
   if (cmd === 'doctor') {

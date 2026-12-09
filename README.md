@@ -79,6 +79,7 @@ Run `node <foundry-root>/bin/foundry.mjs` (or `foundry` when linked on `PATH`). 
 | `foundry task widen --add <path> --why "<reason>"` | Record an audited scope widening on the active task |
 | `foundry task close [<id>] [--commit "<msg>"]` | Verify scope since `base_head`, 6-language checks, and `verify[]`, then seal `proof.tree_digest` |
 | `foundry allow <check> --why "<reason>" [--file <rel\|glob>] [--once] [--permanent]` / `--revoke` / `--list` | Human-terminal-only guardrail override, stored in `~/.foundry` (blocked from agent tool calls; `--list` is read-only; 24h TTL unless task-scoped, `--once`, or `--permanent`) |
+| `foundry require-receipt [on\|off]` | Human-terminal-only switch, off by default and set per repository: when on, an agent `git commit` with no open task is refused, so commits go through `foundry task close --commit`. It does not cover `merge`, `cherry-pick` or `rebase`, and `task checkpoint --commit` still writes a commit marked unverified |
 | `foundry doctor [--hooks] [--refs] [--unused-deps] [--sessions] [--release [--online]] [--json]` | Audit 3-host hook wiring, Markdown links/anchors & reachable public `docs/{knowledge,apis}/` guides, unused dependencies, Antigravity `transcript_full.jsonl` evidence, and pre-release readiness |
 | `foundry verify` / `foundry impact <file> [--map]` | Run live anti-shortcut & Git integrity checks against `HEAD`, or map direct callers and related tests via a blob-SHA index |
 

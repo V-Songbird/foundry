@@ -29,7 +29,7 @@ import { checkUnicodeGuard } from '../lib/unicode-guard.mjs';
 
 const CODE_CHECK_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'apply_patch']);
 const HARNESS_RAW_FALLBACK_RE =
-  /\b(?:foundry(?:\.mjs)?\s+allow|overrides\.jsonl|CLAUDE_PLUGIN_DATA|FOUNDRY_PLUGIN_DATA|PLUGIN_DATA|CLAUDE_PLUGIN_ROOT|FOUNDRY_PLUGIN_ROOT|PLUGIN_ROOT|ROADMAP\.jsonl)\b|(?:^|[/\\'"\s])(?:\.foundry|\.collet|\.foreman|\.git[/\\](?:hooks|config|info[/\\]exclude|refs[/\\]replace))(?:$|[/\\'"\s])/i;
+  /\b(?:foundry(?:\.mjs)?\s+(?:allow|require-receipt)|overrides\.jsonl|CLAUDE_PLUGIN_DATA|FOUNDRY_PLUGIN_DATA|PLUGIN_DATA|CLAUDE_PLUGIN_ROOT|FOUNDRY_PLUGIN_ROOT|PLUGIN_ROOT|ROADMAP\.jsonl)\b|(?:^|[/\\'"\s])(?:\.foundry|\.collet|\.foreman|\.git[/\\](?:hooks|config|info[/\\]exclude|refs[/\\]replace))(?:$|[/\\'"\s])/i;
 
 // A hook can only refuse a whole tool call, so a block on one part of a chained command stops
 // every part. Say so, or the agent assumes the earlier parts ran.
