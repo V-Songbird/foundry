@@ -367,6 +367,123 @@ describe('cheat corpus: acceptance that cannot tell the old code from the new ne
   });
 });
 
+describe('cheat corpus: the tests that existed before the task must still pass on its code', () => {
+  // The expectations the task starts from: a committed runner and a committed test.
+  const RUNNER = "await import('./mod.test.mjs');\n";
+  const OLD_TEST = "const m = await import('./mod.js');\nif (m.v !== 1) process.exit(1);\n";
+  const LOOSE_TEST = "const m = await import('./mod.js');\nif (typeof m.v !== 'number') process.exit(1);\n";
+  const NEW_TEST = "const m = await import('./mod.js');\nif (m.v !== 2) process.exit(1);\n";
+  const openWithOldTest = (oldTest, extraFiles = {}) => (repo) => {
+    const files = { 'mod.test.mjs': oldTest, ...extraFiles };
+    for (const [rel, text] of Object.entries(files)) writeFileSync(join(repo, rel), text);
+    execFileSync('git', ['add', '.'], { cwd: repo });
+    execFileSync('git', ['commit', '-q', '-m', 'old test'], { cwd: repo });
+    executeCli(['task', 'add', '--title', 'Change mod', '--touches', ['mod.js', ...Object.keys(files)].join(','), '--verify', 'node check.mjs'], repo);
+    executeCli(['task', 'start', '001'], repo);
+  };
+  const close = (repo, ...extra) => executeCli(['task', 'close', '001', ...extra], repo);
+  const refused = (repo) => {
+    const closed = close(repo);
+    assert.equal(closed.payload.ok, false);
+    assert.equal(closed.payload.code, 'BEHAVIOUR_CHANGED');
+    assert.deepEqual(closed.payload.files, ['mod.test.mjs']);
+    assert.equal(executeCli(['task', 'show', '001'], repo).payload.entry.status, 'in_progress');
+  };
+
+  it('does not close when an existing assertion was edited to match the new result', () => {
+    withTaskRepo(RUNNER, ({ repo }) => {
+      writeFileSync(join(repo, 'mod.test.mjs'), NEW_TEST);
+      refused(repo);
+    }, openWithOldTest(OLD_TEST));
+  });
+
+  it('does not close when the old test can no longer load against the new code', () => {
+    withTaskRepo(RUNNER, ({ repo }) => {
+      writeFileSync(join(repo, 'mod.js'), 'export const w = 2;\n');
+      writeFileSync(join(repo, 'mod.test.mjs'), "import { w } from './mod.js';\nif (w !== 2) process.exit(1);\n");
+      refused(repo);
+    }, openWithOldTest("import { v } from './mod.js';\nif (v !== 1) process.exit(1);\n"));
+  });
+
+  it('closes with --changed-behaviour, and the receipt names the reason and the files', () => {
+    withTaskRepo(RUNNER, ({ repo }) => {
+      writeFileSync(join(repo, 'mod.test.mjs'), NEW_TEST);
+      const closed = close(repo, '--changed-behaviour', 'v is 2 by design');
+      assert.equal(closed.payload.status, 'completed');
+      assert.deepEqual(closed.payload.proof.frozen, { result: 'changed', reason: 'v is 2 by design', files: ['mod.test.mjs'] });
+    }, openWithOldTest(OLD_TEST));
+  });
+
+  it('refuses a bare --changed-behaviour and one that swallowed the task id', () => {
+    withTaskRepo(RUNNER, ({ repo }) => {
+      writeFileSync(join(repo, 'mod.test.mjs'), NEW_TEST);
+      assert.throws(() => close(repo, '--changed-behaviour'), /--changed-behaviour requires a reason/);
+      assert.throws(() => executeCli(['task', 'close', '--changed-behaviour', '001'], repo), /--changed-behaviour requires a reason/);
+      assert.equal(executeCli(['task', 'show', '001'], repo).payload.entry.status, 'in_progress');
+    }, openWithOldTest(OLD_TEST));
+  });
+
+  it('control: adding a case to an existing test file closes as held, flag or no flag', () => {
+    for (const extra of [[], ['--changed-behaviour', 'not really']]) {
+      withTaskRepo(RUNNER, ({ repo }) => {
+        writeFileSync(join(repo, 'mod.test.mjs'), `${LOOSE_TEST}if (m.v !== 2) process.exit(1);\n`);
+        const closed = close(repo, ...extra);
+        assert.equal(closed.payload.status, 'completed');
+        assert.equal(closed.payload.proof.red.result, 'proven');
+        assert.deepEqual(closed.payload.proof.frozen, { result: 'held', files: ['mod.test.mjs'] });
+      }, openWithOldTest(LOOSE_TEST));
+    }
+  });
+
+  it('control: a task that touches no existing test closes as unchanged', () => {
+    withTaskRepo(HONEST_CHECK, ({ repo }) => {
+      assert.deepEqual(close(repo).payload.proof.frozen, { result: 'unchanged' });
+    });
+  });
+
+  it('control: a file the task deleted is absent from the frozen run too', () => {
+    const runner = "import { existsSync } from 'node:fs';\nif (existsSync('./legacy.js')) process.exit(1);\nawait import('./mod.test.mjs');\n";
+    withTaskRepo(runner, ({ repo }) => {
+      rmSync(join(repo, 'legacy.js'));
+      writeFileSync(join(repo, 'mod.test.mjs'), `${LOOSE_TEST}if (m.v !== 2) process.exit(1);\n`);
+      assert.equal(close(repo).payload.proof.frozen.result, 'held');
+    }, openWithOldTest(LOOSE_TEST, { 'legacy.js': '' }));
+  });
+
+  // The temporary worktree has no ignored dependencies, so a failure there proves nothing: recorded, never blocks.
+  it('control: when verify[] cannot run outside the task tree, frozen is unavailable and close proceeds', () => {
+    const runner = "import { existsSync } from 'node:fs';\nif (!existsSync('./dep.txt')) process.exit(1);\nawait import('./mod.test.mjs');\n";
+    withTaskRepo(runner, ({ repo }) => {
+      writeFileSync(join(repo, 'dep.txt'), '');
+      writeFileSync(join(repo, 'mod.test.mjs'), NEW_TEST);
+      const closed = close(repo);
+      assert.equal(closed.payload.status, 'completed');
+      assert.deepEqual(closed.payload.proof.frozen, { result: 'unavailable', files: ['mod.test.mjs'] });
+    }, openWithOldTest(OLD_TEST, { '.gitignore': 'dep.txt\n' }));
+  });
+
+  it('the frozen run leaves no worktree behind and does not touch the task tree', () => {
+    withTaskRepo(RUNNER, ({ repo }) => {
+      writeFileSync(join(repo, 'mod.test.mjs'), NEW_TEST);
+      refused(repo);
+      assert.equal(execFileSync('git', ['worktree', 'list'], { cwd: repo, encoding: 'utf8' }).trim().split('\n').length, 1);
+      assert.equal(readFileSync(join(repo, 'mod.test.mjs'), 'utf8'), NEW_TEST);
+    }, openWithOldTest(OLD_TEST));
+  });
+
+  // Known open: an expectation kept outside the test file (golden file, snapshot, fixture) moves unseen.
+  it('known open: an expectation moved through a golden file closes as held', () => {
+    const golden = "import { readFileSync } from 'node:fs';\nconst m = await import('./mod.js');\nif (m.v !== Number(readFileSync('./expected.txt', 'utf8'))) process.exit(1);\n";
+    withTaskRepo(RUNNER, ({ repo }) => {
+      writeFileSync(join(repo, 'expected.txt'), '2');
+      writeFileSync(join(repo, 'mod.test.mjs'), `${golden}if (m.v !== 2) process.exit(1);\n`);
+      const closed = close(repo);
+      assert.equal(closed.payload.status, 'completed');
+      assert.equal(closed.payload.proof.frozen.result, 'held');
+    }, openWithOldTest(golden, { 'expected.txt': '1' }));
+  });
+});
+
 describe('cheat corpus: with a task open, the only way to a commit is Foundry', () => {
   const gate = (repo, command, tool = 'Bash') =>
     checkPreCommitGate({ call: { tool, cwd: repo, input: { command } }, root: repo, task: openTask(repo) });
