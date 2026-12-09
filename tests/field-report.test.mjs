@@ -1,0 +1,109 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+import { executeCli } from '../bin/foundry.mjs';
+import { checkScope } from '../lib/code-checks.mjs';
+import { collapseTemplates } from '../lib/compressor.mjs';
+import { checkDepGuard } from '../lib/dep-gates.mjs';
+
+// Frictions an agent reported after real tasks under Foundry: blocks and noise that cost a turn
+// without protecting anything.
+
+function withRepo(fn) {
+  const repo = mkdtempSync(join(tmpdir(), 'foundry-field-'));
+  const dataDir = mkdtempSync(join(tmpdir(), 'foundry-field-data-'));
+  const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+  process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    execFileSync('git', ['config', 'user.name', 'Foundry Test'], { cwd: repo });
+    for (const dir of ['src', 'target', 'other']) mkdirSync(join(repo, dir));
+    writeFileSync(join(repo, 'src', 'a.js'), 'export const a = 1;\n');
+    writeFileSync(join(repo, 'target', 'out.txt'), 'built\n');
+    writeFileSync(join(repo, 'other', 'b.js'), 'export const b = 1;\n');
+    writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: 'demo', dependencies: {} }));
+    execFileSync('git', ['add', '.'], { cwd: repo });
+    execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd: repo });
+    return fn(repo, dataDir);
+  } finally {
+    if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+    else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+    rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+}
+
+describe('field report: a copy reads its sources and writes only its destination', () => {
+  const scope = (repo, command, tool = 'Bash') =>
+    checkScope({ root: repo, task: { id: '1', scope: ['src/**'] }, call: { tool, cwd: repo, input: { command } } });
+
+  it('allows copying an out-of-scope file out of the repository', () => {
+    withRepo((repo, scratch) => {
+      assert.equal(scope(repo, `cp target/out.txt "${scratch}/out.txt"`).fires, false);
+      assert.equal(scope(repo, `cp -r target other "${scratch}"`).fires, false);
+      assert.equal(scope(repo, `Copy-Item target/out.txt -Destination "${scratch}"`, 'PowerShell').fires, false);
+      assert.equal(scope(repo, `Copy-Item -Destination "${scratch}" -Path target/out.txt`, 'PowerShell').fires, false);
+    });
+  });
+
+  it('still blocks a copy whose destination is out of scope, wherever the destination is written', () => {
+    withRepo((repo) => {
+      assert.equal(scope(repo, 'cp src/a.js other/b.js').file, 'other/b.js');
+      assert.equal(scope(repo, 'cp -t other src/a.js').file, 'other');
+      assert.equal(scope(repo, 'Copy-Item -Destination other/b.js -Path src/a.js', 'PowerShell').file, 'other/b.js');
+      assert.equal(scope(repo, 'mv other/b.js src/b.js').file, 'other/b.js');
+    });
+  });
+});
+
+describe('field report: a dry-run install adds no dependency', () => {
+  const guard = (repo, command) => checkDepGuard({ tool: 'Bash', cwd: repo, input: { command } }, {}, repo);
+
+  it('lets a dry run through for the managers that have one', () => {
+    withRepo((repo) => {
+      for (const command of ['cargo add --dry-run toml', 'npm install --dry-run axios', 'pip install requests --dry-run', 'uv pip install --dry-run requests']) {
+        assert.equal(guard(repo, command), null, command);
+      }
+    });
+  });
+
+  it('still stops a real install, and a dry-run flag on a manager that has no dry run', () => {
+    withRepo((repo) => {
+      for (const command of ['cargo add toml', 'npm install axios', 'yarn add --dry-run axios', 'pnpm add --dry-run axios', 'npm install axios && echo --dry-run']) {
+        assert.equal(guard(repo, command)?.code, 'NEW_DEPENDENCY_INSTALL', command);
+      }
+    });
+  });
+});
+
+describe('field report: a collapse marker says what the collapsed lines have in common', () => {
+  it('shows the shared shape of collapsed test results', () => {
+    const lines = Array.from({ length: 13 }, (_, i) => `test parser::case_${i} ... ok`);
+    assert.deepEqual(collapseTemplates(lines), [
+      'test parser::case_0 ... ok',
+      '[foundry hook: 12 similar lines collapsed, each of the form: test * ... ok]',
+    ]);
+  });
+});
+
+describe('field report: task widen takes several paths in one call', () => {
+  it('widens every listed path with one audit record each', () => {
+    withRepo((repo) => {
+      executeCli(['task', 'add', '--title', 'T', '--touches', 'src/a.js', '--verify', 'node -e 0', '--no-red', 'fixture'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      const res = executeCli(['task', 'widen', '--add', 'other/b.js, target/out.txt,src/a.js', '--why', 'companion files'], repo);
+      assert.deepEqual(res.payload.planned_touches, ['src/a.js', 'other/b.js', 'target/out.txt']);
+      assert.deepEqual(res.payload.widenings.map((w) => [w.path, w.why]), [
+        ['other/b.js', 'companion files'],
+        ['target/out.txt', 'companion files'],
+        ['src/a.js', 'companion files'],
+      ]);
+      assert.throws(() => executeCli(['task', 'widen', '--add', 'other/c.js,.foundry/x', '--why', 'companion files'], repo), /protected harness path/);
+      assert.deepEqual(executeCli(['task', 'show', '001'], repo).payload.entry.planned_touches, ['src/a.js', 'other/b.js', 'target/out.txt']);
+    });
+  });
+});
