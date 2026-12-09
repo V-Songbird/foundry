@@ -59,6 +59,26 @@ describe('field report: a copy reads its sources and writes only its destination
       assert.equal(scope(repo, 'mv other/b.js src/b.js').file, 'other/b.js');
     });
   });
+
+  it('still names the destination when a redirect follows it or the target flag is combined', () => {
+    withRepo((repo) => {
+      for (const command of [
+        'cp src/a.js other/b.js 2> /dev/null',
+        'cp src/a.js other/b.js 2>/dev/null',
+        'cp src/a.js other/b.js > src/log.txt',
+        'cp src/a.js other/b.js >> src/log.txt 2>&1',
+        'cp src/a.js other/b.js < src/a.js',
+      ]) {
+        assert.equal(scope(repo, command).file, 'other/b.js', command);
+      }
+      assert.equal(scope(repo, 'cp -rt other src/a.js').file, 'other');
+      // What the shell drops or expands after the destination must not become the destination.
+      for (const command of ['cp src/a.js other/b.js # src/a.js', 'cp src/a.js other/b.js $EMPTY', 'cp src/a.js other/b.js `true`']) {
+        assert.equal(scope(repo, command).file, 'other/b.js', command);
+      }
+      assert.equal(scope(repo, 'cp src/a.js src/b.js > other/b.js').file, 'other/b.js');
+    });
+  });
 });
 
 describe('field report: the scope guard leaves alone what git ignores, as the close already does', () => {
