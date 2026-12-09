@@ -98,6 +98,19 @@ describe('field report: the scope guard leaves alone what git ignores, as the cl
     withIgnored((fires) => assert.deepEqual(fires('build/out.txt'), [false, false]));
   });
 
+  it('still blocks the ignored folders of other ecosystems that hold code the tests load', () => {
+    withRepo((repo) => {
+      const dirs = ['.yarn/cache', '.pnpm-store/v3', '.tox/py/lib', '.nox/s', '__pycache__', 'deps/x', 'third_party/y', 'pkg/__pypackages__/3', 'elm-stuff/p', 'Carthage/Build', '.pixi/envs'];
+      writeFileSync(join(repo, '.gitignore'), `${dirs.map((d) => `${d.split('/')[0] === 'pkg' ? '__pypackages__' : d.split('/')[0]}/`).join('\n')}\n`);
+      for (const dir of dirs) {
+        mkdirSync(join(repo, dir), { recursive: true });
+        writeFileSync(join(repo, dir, 'f.js'), 'x\n');
+        const res = checkScope({ root: repo, task: { id: '1', scope: ['src/**'] }, call: { tool: 'Edit', cwd: repo, input: { file_path: join(repo, dir, 'f.js') } } });
+        assert.equal(res.fires, true, dir);
+      }
+    });
+  });
+
   it('still blocks dependency folders, env files, and a tracked file under an ignored folder', () => {
     withIgnored((fires) => {
       for (const rel of ['node_modules/dep/index.js', 'vendor/lib/x.go', '.env', 'target/out.txt', 'other/b.js']) {
