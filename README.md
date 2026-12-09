@@ -78,6 +78,8 @@ Foundry 2.0 is one package, `foundry@foundry`. UI customization lives in standal
 - **Codex:** run `codex plugin remove <name>@foundry` for each one, then `codex plugin marketplace upgrade` and `codex plugin add foundry@foundry`.
 - **Antigravity:** run `agy plugin uninstall <name>` for each one, pull `<path-to-clone>`, and run `agy plugin install <path-to-clone>`.
 
+Settings made for 1.x plugins are not read. Use `FOUNDRY_*` environment variables and `.foundry.json`. Delete or git-ignore any folders those plugins left in your project: a task will not close while untracked files sit outside its scope. An older task archive is the one exception, and its entries are copied into `.foundry/archive.jsonl` the next time you run `foundry task archive`.
+
 ## CLI reference
 
 Run `node <foundry-root>/bin/foundry.mjs` (or `foundry` when linked on `PATH`). All commands emit compact single-line JSON:

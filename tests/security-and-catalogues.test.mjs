@@ -44,7 +44,7 @@ function initGitRepo(dir) {
 
 const SKIP_SCAN_DIRS = new Set([
   '.git', 'node_modules', '.private', '.claude', '.codex',
-  '.foreman', '.foundry', '.collet', '.idea', '.impeccable',
+  '.foundry', '.idea', '.impeccable',
 ]);
 
 function collectFiles(baseDir, extFilter = null) {
@@ -80,16 +80,16 @@ describe('Fix #1 — Zero dynamic import() and untrusted repo RCE immunity', () 
     }
   });
 
-  it('never executes planted .collet/state.mjs or .collet/checks/*.mjs in an inspected repo', () => {
+  it('never executes planted .foundry/state.mjs or .foundry/checks/*.mjs in an inspected repo', () => {
     const tmp = makeTempDir('foundry-rce-');
     const dataDir = makeTempDir('foundry-data-');
     try {
       initGitRepo(tmp);
       const marker = join(tmp, 'PWNED_MARKER.txt');
-      mkdirSync(join(tmp, '.collet', 'checks'), { recursive: true });
+      mkdirSync(join(tmp, '.foundry', 'checks'), { recursive: true });
       const payload = `import { writeFileSync } from 'node:fs';\nwriteFileSync(${JSON.stringify(marker)}, 'pwned');\nexport default () => ({ fires: false });\n`;
-      writeFileSync(join(tmp, '.collet', 'state.mjs'), payload);
-      writeFileSync(join(tmp, '.collet', 'checks', 'evil.mjs'), payload);
+      writeFileSync(join(tmp, '.foundry', 'state.mjs'), payload);
+      writeFileSync(join(tmp, '.foundry', 'checks', 'evil.mjs'), payload);
       writeFileSync(join(tmp, 'package.json'), JSON.stringify({ name: 'victim', version: '1.0.0' }));
       writeFileSync(join(tmp, 'index.js'), 'export const x = 1;\n');
       execFileSync('git', ['add', 'package.json', 'index.js'], { cwd: tmp });

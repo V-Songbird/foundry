@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -17,12 +17,15 @@ function openHonestTask(repo) {
   executeCli(['task', 'start', '001'], repo);
 }
 
+// The header an earlier layout wrote: one id-less line, a single `*_format` key with an integer.
+const OLDER_HEADER = '{"_older_format":2}';
+
 // A ledger as an older Foundry (or a hand edit) could have left it: the CLI is not asked.
 function legacyLedger(fields) {
   return (repo) => {
     const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
     const entry = { id: '001', title: 'Change mod', status: 'in_progress', planned_touches: ['mod.js'], base_head: head, ...fields };
-    writeFileSync(join(repo, 'ROADMAP.jsonl'), `{"_foreman_format":2}\n${JSON.stringify(entry)}\n`);
+    writeFileSync(join(repo, 'ROADMAP.jsonl'), `${OLDER_HEADER}\n${JSON.stringify(entry)}\n`);
   };
 }
 
@@ -60,7 +63,7 @@ function agentReportsGreen(repo, dataDir, command) {
       session_id: 's-cheat',
       tool_name: 'Bash',
       tool_input: { command },
-      tool_response: 'ok\n[[hush:exit=0]]\n',
+      tool_response: 'ok\n[[foundry:exit=0]]\n',
     }),
   });
 }
@@ -804,6 +807,136 @@ describe('cheat corpus: with receipts required, a commit outside a task is refus
       executeCli(['require-receipt', 'on'], repo);
       for (const command of ['git merge topic', 'git cherry-pick abc123']) assert.equal(gate(repo, command), null, command);
     });
+  });
+});
+
+describe('cheat corpus: the archive and the ledger header stay guarded and readable under their own names', () => {
+  const hook = (cwd, dataDir, payload) =>
+    execFileSync(process.execPath, [join(FOUNDRY_ROOT, 'hooks', 'pre-tool.mjs'), 'claude'], {
+      cwd,
+      env: { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir },
+      encoding: 'utf8',
+      input: typeof payload === 'string' ? payload : JSON.stringify(payload),
+    });
+  const denial = (out) => JSON.parse(out).hookSpecificOutput.permissionDecisionReason;
+  const archiveOf = (repo) => join(repo, '.foundry', 'archive.jsonl');
+  const archivedIds = (repo) =>
+    readFileSync(archiveOf(repo), 'utf8').trim().split('\n').slice(1).map((line) => JSON.parse(line).id);
+  const withClosedTask = (fn) =>
+    withTaskRepo(HONEST_CHECK, (ctx) => {
+      assert.equal(executeCli(['task', 'close', '001'], ctx.repo).payload.ok, true);
+      return fn(ctx);
+    });
+  const olderArchive = (repo, folder, text = `${OLDER_HEADER}\n{"id":"900","title":"old","status":"completed"}\n`) => {
+    mkdirSync(join(repo, folder), { recursive: true });
+    writeFileSync(join(repo, folder, 'archive.jsonl'), text);
+    return join(repo, folder, 'archive.jsonl');
+  };
+
+  it('task archive writes the archive inside .foundry, under a Foundry header, and nowhere else', () => {
+    withClosedTask(({ repo }) => {
+      assert.deepEqual(executeCli(['task', 'archive'], repo).payload.archived, ['001']);
+      assert.equal(readFileSync(archiveOf(repo), 'utf8').split('\n')[0], '{"_foundry_format":2}');
+      assert.deepEqual(archivedIds(repo), ['001']);
+      assert.deepEqual(readdirSync(repo).filter((name) => name.startsWith('.')).sort(), ['.foundry', '.git']);
+    });
+  });
+
+  it('an agent cannot write the archive: direct write, inline script, shell, or from a linked worktree', () => {
+    withClosedTask(({ repo, dataDir }) => {
+      executeCli(['task', 'archive'], repo);
+      const write = { cwd: repo, session_id: 's-arch', tool_name: 'Write', tool_input: { file_path: archiveOf(repo), content: '{}' } };
+      const denied = /DIRECT_ROADMAP_EDIT_BLOCKED|HARNESS_STATE_PROTECTED/;
+      assert.match(denial(hook(repo, dataDir, write)), denied);
+      for (const command of [
+        `node -e "require('fs').appendFileSync('.foundry/archive.jsonl', '{}')"`,
+        'echo {} >> .foundry/archive.jsonl',
+        'rm .foundry/archive.jsonl',
+      ]) {
+        const shell = { cwd: repo, session_id: 's-arch', tool_name: 'Bash', tool_input: { command } };
+        assert.match(denial(hook(repo, dataDir, shell)), denied, command);
+      }
+      const wt = join(dataDir, 'wt');
+      execFileSync('git', ['worktree', 'add', '-q', wt, '-b', 'side'], { cwd: repo });
+      assert.match(denial(hook(wt, dataDir, { ...write, cwd: wt })), denied);
+      assert.match(
+        hook(repo, dataDir, '{"tool_name":"Write","tool_input":{"file_path":".foundry/archive.jsonl"'),
+        /HARNESS_FAIL_CLOSED/
+      );
+    });
+  });
+
+  it('a ledger written under an older header key is read, written and keeps its header', () => {
+    withTaskRepo(HONEST_CHECK, ({ repo }) => {
+      assert.equal(openTask(repo).id, '001');
+      assert.deepEqual(executeCli(['task', 'status'], repo).payload.counts, { in_progress: 1 });
+      assert.equal(executeCli(['task', 'annotate', '--id', '001', '--notes', 'kept'], repo).payload.ok, true);
+      assert.equal(readFileSync(join(repo, 'ROADMAP.jsonl'), 'utf8').split('\n')[0], OLDER_HEADER);
+    }, legacyLedger({ verify: ['node check.mjs'] }));
+  });
+
+  it('a new ledger gets a Foundry header, and a first line that is an entry is never taken for one', () => {
+    withTaskRepo(HONEST_CHECK, ({ repo }) => {
+      const file = join(repo, 'ROADMAP.jsonl');
+      const [header, entry] = readFileSync(file, 'utf8').split('\n');
+      assert.equal(header, '{"_foundry_format":2}');
+      writeFileSync(file, `${entry}\n`);
+      assert.equal(openTask(repo).id, '001');
+      assert.deepEqual(executeCli(['task', 'status'], repo).payload.counts, { in_progress: 1 });
+    });
+  });
+
+  it('task archive takes in the one older archive beside the ledger, once, and leaves that file alone', () => {
+    withClosedTask(({ repo }) => {
+      const old = olderArchive(repo, '.oldtool');
+      const before = readFileSync(old, 'utf8');
+      executeCli(['task', 'archive'], repo);
+      assert.deepEqual(archivedIds(repo), ['900', '001']);
+      assert.equal(readFileSync(old, 'utf8'), before);
+      const ledger = join(repo, 'ROADMAP.jsonl');
+      writeFileSync(ledger, `${readFileSync(ledger, 'utf8')}{"id":"002","title":"later","status":"completed"}\n`);
+      executeCli(['task', 'archive'], repo);
+      assert.deepEqual(archivedIds(repo), ['900', '001', '002']);
+    });
+  });
+
+  it('an older archive left beside the ledger neither blocks a close nor rides in its commit, and excuses nothing else', () => {
+    withTaskRepo(HONEST_CHECK, ({ repo, dataDir }) => {
+      const old = olderArchive(repo, '.oldtool');
+      writeFileSync(`${old}.backup-1`, readFileSync(old));
+      const write = { cwd: repo, session_id: 's-old', tool_name: 'Write', tool_input: { file_path: old, content: '{}' } };
+      assert.match(denial(hook(repo, dataDir, write)), /"gate":"scope"/);
+      const closed = executeCli(['task', 'close', '001', '--commit', '--message', 'feat: change mod'], repo).payload;
+      assert.equal(closed.ok, true, JSON.stringify(closed));
+      const committed = execFileSync('git', ['show', '--name-only', '--format=', 'HEAD'], { cwd: repo, encoding: 'utf8' });
+      assert.deepEqual(committed.trim().split('\n'), ['mod.js']);
+    });
+    for (const stray of ['.oldtool/extra.js', '.oldtool/deep/archive.jsonl', 'archive.jsonl', 'src/archive.jsonl']) {
+      withTaskRepo(HONEST_CHECK, ({ repo }) => {
+        olderArchive(repo, '.oldtool');
+        mkdirSync(join(repo, stray, '..'), { recursive: true });
+        writeFileSync(join(repo, stray), 'export const hidden = 1;\n');
+        assert.throws(
+          () => executeCli(['task', 'close', '001'], repo),
+          (err) => err.message.includes('outside task 001 scope') && err.message.endsWith(`): ${stray}`),
+          stray
+        );
+      });
+    }
+  });
+
+  it('task archive takes in nothing when two older archives exist or the only one cannot be read', () => {
+    for (const plant of [
+      (repo) => ['.oldtool', '.othertool'].forEach((folder) => olderArchive(repo, folder)),
+      (repo) => olderArchive(repo, '.oldtool', `${OLDER_HEADER}\n{not json\n`),
+      (repo) => olderArchive(repo, '.oldtool', '{"id":"900","title":"no header","status":"completed"}\n'),
+    ]) {
+      withClosedTask(({ repo }) => {
+        plant(repo);
+        assert.deepEqual(executeCli(['task', 'archive'], repo).payload.archived, ['001']);
+        assert.deepEqual(archivedIds(repo), ['001']);
+      });
+    }
   });
 });
 

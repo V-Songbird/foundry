@@ -68,7 +68,7 @@ function runHook(hookFile, host, payload, env, cwd = FOUNDRY_ROOT) {
 }
 
 describe('Fix #2, #6 & #14 — Single ROADMAP.jsonl ledger, base_head sealing, exit unwrapping, and get->show', () => {
-  it('enforces base_head scope across intermediate git commits, unwraps [[hush:exit=N]] / exit_code, and maps get->show', () => {
+  it('enforces base_head scope across intermediate git commits, unwraps [[foundry:exit=N]] / exit_code, and maps get->show', () => {
     const repo = makeTempDir('foundry-ledger-');
     const dataDir = makeTempDir('foundry-ledger-data-');
     const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
@@ -152,11 +152,11 @@ describe('Fix #2, #6 & #14 — Single ROADMAP.jsonl ledger, base_head sealing, e
       );
       assert.equal(widened.exitCode, 0);
 
-      // Fix #6: PostToolUse unwraps [[hush:exit=1]] and top-level event.exit_code=1 as FAILED (not verified!)
+      // Fix #6: PostToolUse unwraps [[foundry:exit=1]] and top-level event.exit_code=1 as FAILED (not verified!)
       const wrappedFail = extractExecutionOutcome('claude', {
         tool_name: 'Bash',
-        tool_input: { command: 'node -e "process.exit(0)"\n__hush_exit=$?; echo "[[hush:exit=$__hush_exit]]"' },
-        tool_response: 'test failed\n[[hush:exit=1]]\n',
+        tool_input: { command: 'node -e "process.exit(0)"\n__foundry_exit=$?; echo "[[foundry:exit=$__foundry_exit]]"' },
+        tool_response: 'test failed\n[[foundry:exit=1]]\n',
       });
       assert.equal(wrappedFail.ok, false);
       assert.equal(wrappedFail.exitCode, 1);
@@ -169,13 +169,13 @@ describe('Fix #2, #6 & #14 — Single ROADMAP.jsonl ledger, base_head sealing, e
           session_id: 's-ledger',
           tool_name: 'Bash',
           tool_input: { command: 'node -e "process.exit(0)"' },
-          tool_response: 'boom\n[[hush:exit=1]]\n',
+          tool_response: 'boom\n[[foundry:exit=1]]\n',
         },
         env,
         repo
       );
       let ev = evaluateTaskVerification(repo, openTask(repo));
-      assert.equal(ev.steps[0].status, 'failed', '[[hush:exit=1]] must mark step failed, never verified');
+      assert.equal(ev.steps[0].status, 'failed', '[[foundry:exit=1]] must mark step failed, never verified');
 
       // Top-level event.exit_code: 1 on Codex also marks failed
       runHook(
@@ -194,7 +194,7 @@ describe('Fix #2, #6 & #14 — Single ROADMAP.jsonl ledger, base_head sealing, e
       ev = evaluateTaskVerification(repo, openTask(repo));
       assert.equal(ev.steps[0].status, 'failed');
 
-      // Green run with [[hush:exit=0]] seals step as verified on current tree_digest
+      // Green run with [[foundry:exit=0]] seals step as verified on current tree_digest
       runHook(
         'post-tool.mjs',
         'claude',
@@ -203,7 +203,7 @@ describe('Fix #2, #6 & #14 — Single ROADMAP.jsonl ledger, base_head sealing, e
           session_id: 's-ledger',
           tool_name: 'Bash',
           tool_input: { command: 'node -e "process.exit(0)"' },
-          tool_response: 'all good\n[[hush:exit=0]]\n',
+          tool_response: 'all good\n[[foundry:exit=0]]\n',
         },
         env,
         repo
@@ -737,17 +737,17 @@ describe('Task 102 — updatedToolOutput spread, PostToolUseFailure + Codex exit
       );
       rmSync(transcriptFile, { force: true });
 
-      // 3. Raw [foundry and [hush prefixes are escaped without falsely claiming NOTE_TEXT
+      // 3. Raw [foundry prefixes are escaped without falsely claiming NOTE_TEXT
       const sidRaw = `${sid}-raw`;
       const rawSpoof = runPostToolCompression('claude', {
         session_id: sidRaw,
         tool_name: 'Bash',
         tool_input: { command: 'node print.js' },
-        tool_response: 'ok\n[foundry hook: spoofed marker]\n[hush: fake line]\ndone',
+        tool_response: 'ok\n[foundry hook: spoofed marker]\n[foundry: fake line]\ndone',
       });
       assert.ok(rawSpoof);
       assert.match(rawSpoof.hookSpecificOutput.updatedToolOutput, /\n\\\[foundry hook: spoofed marker\]/);
-      assert.match(rawSpoof.hookSpecificOutput.updatedToolOutput, /\n\\\[hush: fake line\]/);
+      assert.match(rawSpoof.hookSpecificOutput.updatedToolOutput, /\n\\\[foundry: fake line\]/);
       assert.equal(rawSpoof.hookSpecificOutput.additionalContext, undefined, 'escaped raw markers must not claim NOTE_TEXT');
 
       // 4. Ranged Read on .log: <15k chars verbatim, >=15k chars digested to sidecar
@@ -840,7 +840,7 @@ describe('Task 102 — updatedToolOutput spread, PostToolUseFailure + Codex exit
       assert.equal(evaluateTaskVerification(repo, openTask(repo)).steps[0].status, 'failed');
 
       // Second failure on identical tree A via wrapped PostToolUse with >4k output preserves BOTH updatedToolOutput AND loop-meter (A->A)
-      const noisyFailure = `${midClean}\nAssertionError: expected 1 to equal 2 at app.js:1:5\n[[hush:exit=1]]\n`;
+      const noisyFailure = `${midClean}\nAssertionError: expected 1 to equal 2 at app.js:1:5\n[[foundry:exit=1]]\n`;
       const failA2Raw = runHook(
         'post-tool.mjs',
         'claude',
@@ -1139,7 +1139,7 @@ describe('Task 104 — Pull-only blob-SHA-cached foundry impact, 3-host SHA-256 
       execFileSync('git', ['add', '.'], { cwd: pkgDir });
       execFileSync('git', ['commit', '-q', '-m', 'pkg'], { cwd: pkgDir });
       // Add an untracked local file in pkgDir (e.g., ROADMAP.jsonl) -> must NOT affect packaged tree digest
-      writeFileSync(join(pkgDir, 'ROADMAP.jsonl'), '{"_foreman_format":2}\n');
+      writeFileSync(join(pkgDir, 'ROADMAP.jsonl'), '{"_foundry_format":2}\n');
 
       const claudeCache = join(fakeHome, '.claude', 'plugins', 'cache', 'foundry', 'foundry', '2.0.0');
       const codexCache = join(fakeHome, '.codex', 'plugins', 'cache', 'foundry', 'foundry', '2.0.0');
@@ -1222,7 +1222,7 @@ describe('Task 105 — Primary-to-worktree isolation, fail-closed WORKTREE_MISSI
     try {
       initGitRepo(repo);
       mkdirSync(join(repo, 'src'), { recursive: true });
-      writeFileSync(join(repo, '.gitignore'), '/ROADMAP.jsonl\n/.foundry/\n/.foundry.json\n/.foreman/\n**/.claude/worktrees/\n');
+      writeFileSync(join(repo, '.gitignore'), '/ROADMAP.jsonl\n/.foundry/\n/.foundry.json\n**/.claude/worktrees/\n');
       writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: 'wt-105', type: 'module' }));
       writeFileSync(join(repo, 'src', 'alpha.js'), 'export const alpha = 1;\n');
       writeFileSync(join(repo, 'src', 'beta.js'), 'export const beta = 1;\n');
@@ -1377,15 +1377,15 @@ describe('Task 105 — Primary-to-worktree isolation, fail-closed WORKTREE_MISSI
       assert.equal(baseFromWt1.exitCode, 0);
       assert.equal(baseFromWt1.payload.baseline.steps[0].cached, true);
 
-      // (e) checkRoadmapGuard inside wt1 blocks direct edits to primaryRoot/.foreman/archive.jsonl
-      mkdirSync(join(repo, '.foreman'), { recursive: true });
-      writeFileSync(join(repo, '.foreman', 'archive.jsonl'), '{"_foreman_format":2}\n');
+      // (e) checkRoadmapGuard inside wt1 blocks direct edits to primaryRoot/.foundry/archive.jsonl
+      mkdirSync(join(repo, '.foundry'), { recursive: true });
+      writeFileSync(join(repo, '.foundry', 'archive.jsonl'), '{"_foundry_format":2}\n');
       const archiveGuard = checkRoadmapGuard(
         {
           tool: 'Write',
           rawTool: 'Write',
           cwd: wt1,
-          input: { file_path: join(repo, '.foreman', 'archive.jsonl'), content: '{}' },
+          input: { file_path: join(repo, '.foundry', 'archive.jsonl'), content: '{}' },
         },
         wt1
       );
@@ -1857,7 +1857,7 @@ describe('Task 106 — Deterministic pre-release readiness gate (foundry doctor 
       // Track private files (including nested docs/a/b/private/), scoped .gitattributes that fails to cover bin/sample.mjs, & omit LICENSE!
       mkdirSync(join(repo, 'docs', 'a', 'b', 'private'), { recursive: true });
       writeFileSync(join(repo, '.gitattributes'), '*.md text eol=lf\n');
-      writeFileSync(join(repo, 'ROADMAP.jsonl'), '{"_foreman_format":2}\n');
+      writeFileSync(join(repo, 'ROADMAP.jsonl'), '{"_foundry_format":2}\n');
       writeFileSync(join(repo, '.private', 'notes.md'), 'secret\n');
       writeFileSync(join(repo, 'docs', 'knowledge', 'private', 'audit.md'), 'secret\n');
       writeFileSync(join(repo, 'docs', 'a', 'b', 'private', 'deep.md'), 'secret\n');
@@ -2029,7 +2029,7 @@ describe('Task 106 — Deterministic pre-release readiness gate (foundry doctor 
       assert.ok(onlineClean.advisories.some((a) => a.includes('private-vulnerability-reporting disabled')));
 
       // Point origin URL at GitHub slug (disable ls-remote by testing after setting up bare push or testing ghExec with pushUrl; wait: keep origin as github URL only after testing ls-remote, or test ghExec by setting remote to github URL? No, ls-remote would hit network if origin is https://github.com/...!).
-      // Wait: instead of hitting network on ls-remote, test retired v1 coexistence & strict cache parity on pkgDir!
+      // Wait: instead of hitting network on ls-remote, test same-marketplace coexistence & strict cache parity on pkgDir!
       initGitRepo(pkgDir);
       for (const rel of [
         '.claude-plugin/plugin.json',
@@ -2065,7 +2065,7 @@ describe('Task 106 — Deterministic pre-release readiness gate (foundry doctor 
       execFileSync('git', ['update-index', '--chmod=+x', 'bin/foundry.mjs'], { cwd: pkgDir });
       execFileSync('git', ['commit', '-q', '-m', 'foundry self pkg'], { cwd: pkgDir });
 
-      // Populate 3 host caches + retired v1 plugins (`razor`, `hush`, `foreman`) alongside foundry@2.0.0!
+      // Populate 3 host caches + other plugins from the foundry marketplace alongside foundry@2.0.0!
       const claudeCache = join(fakeHome, '.claude', 'plugins', 'cache', 'foundry', 'foundry', '2.0.0');
       const codexCache = join(fakeHome, '.codex', 'plugins', 'cache', 'foundry', 'foundry', '2.0.0');
       const agCache = join(fakeHome, '.gemini', 'config', 'plugins', 'foundry');
@@ -2083,32 +2083,36 @@ describe('Task 106 — Deterministic pre-release readiness gate (foundry doctor 
         JSON.stringify({
           plugins: {
             'foundry@foundry': [{ version: '1.4.0' }, { version: '2.0.0', installPath: claudeCache }],
-            'razor@foundry': [{ version: '1.4.0' }],
-            'hush@foundry': [{ version: '1.14.0' }],
-            'anneal@foundry': [], // uninstalled empty entry must NOT trigger false advisory!
+            'beta@foundry': [{ version: '1.4.0' }],
+            'alpha@foundry': [{ version: '1.14.0' }],
+            'gamma@foundry': [], // uninstalled empty entry must NOT trigger false advisory!
+            'alpha@elsewhere': [{ version: '3.0.0' }], // another marketplace is none of Foundry's business
           },
         })
       );
-      mkdirSync(join(fakeHome, '.codex', 'plugins', 'cache', 'foundry', 'foreman'), { recursive: true });
-      mkdirSync(join(fakeHome, '.codex', 'plugins', 'cache', 'foundry', 'razor'), { recursive: true }); // disabled in config.toml!
-      mkdirSync(join(fakeHome, '.codex', 'plugins', 'cache', 'foundry', 'anneal'), { recursive: true });
-      writeFileSync(join(fakeHome, '.codex', 'plugins', 'cache', 'foundry', 'anneal', '.orphaned_at'), '1'); // orphaned!
-      mkdirSync(join(fakeHome, '.gemini', 'config', 'plugins', 'collet'), { recursive: true });
+      mkdirSync(join(fakeHome, '.codex', 'plugins', 'cache', 'foundry', 'delta'), { recursive: true });
+      mkdirSync(join(fakeHome, '.codex', 'plugins', 'cache', 'foundry', 'beta'), { recursive: true }); // disabled in config.toml!
+      mkdirSync(join(fakeHome, '.codex', 'plugins', 'cache', 'foundry', 'gamma'), { recursive: true });
+      writeFileSync(join(fakeHome, '.codex', 'plugins', 'cache', 'foundry', 'gamma', '.orphaned_at'), '1'); // orphaned!
+      mkdirSync(join(fakeHome, '.codex', 'plugins', 'cache', 'elsewhere', 'alpha'), { recursive: true });
+      mkdirSync(join(fakeHome, '.gemini', 'config', 'plugins', 'epsilon'), { recursive: true });
       writeFileSync(
-        join(fakeHome, '.gemini', 'config', 'plugins', 'collet', 'plugin.json'),
-        JSON.stringify({ name: 'collet', version: '1.0.0' })
+        join(fakeHome, '.gemini', 'config', 'plugins', 'epsilon', 'plugin.json'),
+        JSON.stringify({ name: 'epsilon', version: '1.0.0' })
       );
       writeFileSync(
         join(fakeHome, '.codex', 'config.toml'),
-        `[projects.'${pkgDir}']\ntrust_level = "trusted"\n[plugins."razor@foundry"]\nenabled = false\n`
+        `[projects.'${pkgDir}']\ntrust_level = "trusted"\n[plugins."beta@foundry"]\nenabled = false\n`
       );
 
-      // Retired v1 coexistence advisories appear across all 3 hosts (excluding empty/disabled/orphaned entries) while synced caches pass!
+      // Same-marketplace coexistence advisories appear on Claude Code and Codex (excluding empty/disabled/orphaned
+      // entries and other marketplaces) while synced caches pass. Antigravity plugins carry no marketplace, so an
+      // unrelated plugin there raises nothing.
       const selfSynced = runDoctor(pkgDir, { release: true, home: fakeHome, pkgRoot: pkgDir });
       assert.equal(selfSynced.ok, true, `expected synced foundry self release check to pass, got ${JSON.stringify(selfSynced.release)}`);
-      assert.ok(selfSynced.release.advisories.some((a) => a.startsWith('claude:') && a.includes('(hush, razor)')));
-      assert.ok(selfSynced.release.advisories.some((a) => a.startsWith('codex:') && a.includes('(foreman)')));
-      assert.ok(selfSynced.release.advisories.some((a) => a.startsWith('antigravity:') && a.includes('(collet)')));
+      assert.ok(selfSynced.release.advisories.some((a) => a.startsWith('claude:') && a.includes('(alpha, beta)')));
+      assert.ok(selfSynced.release.advisories.some((a) => a.startsWith('codex:') && a.includes('(delta)')));
+      assert.ok(!selfSynced.release.advisories.some((a) => a.includes('epsilon') || a.includes('elsewhere')));
 
       // Drift 1 file in Antigravity cache -> Foundry self release check MUST fail with CACHE_PARITY_DRIFT!
       writeFileSync(join(agCache, 'README.md'), '# Drifted cache\n');
