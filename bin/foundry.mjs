@@ -16,6 +16,7 @@ import {
   resolveVerifyTimeoutMs,
   runTaskCommand,
   splitVerifySteps,
+  verifyCommit,
 } from '../lib/ledger.mjs';
 
 const BOOLEAN_FLAGS = new Set([
@@ -200,6 +201,18 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
       strictParity: Boolean(flags['strict-parity']),
     });
     return { exitCode: payload.ok === false ? 1 : 0, payload };
+  }
+
+  if (cmd === 'verify' && flags.commit !== undefined) {
+    if (typeof flags.commit !== 'string' || flags.commit.startsWith('-')) {
+      throw new Error('foundry verify --commit requires a commit: --commit <sha> [--verify "<cmd>"]');
+    }
+    const payload = verifyCommit(root, {
+      commit: flags.commit,
+      commands: flags.verify ?? flags.cmd,
+      timeoutMs: resolveVerifyTimeoutMs(flags['timeout-ms']),
+    });
+    return { exitCode: payload.ok ? 0 : 1, payload };
   }
 
   if (cmd === 'verify') {
