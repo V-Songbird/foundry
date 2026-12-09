@@ -60,6 +60,32 @@ describe('field report: a copy reads its sources and writes only its destination
   });
 });
 
+describe('field report: the scope guard leaves alone what git ignores, as the close already does', () => {
+  const withIgnored = (fn) =>
+    withRepo((repo) => {
+      writeFileSync(join(repo, '.gitignore'), 'build/\ntarget/\nnode_modules/\nvendor/\n.env\n');
+      for (const dir of ['build', 'node_modules/dep', 'vendor/lib']) mkdirSync(join(repo, dir), { recursive: true });
+      for (const rel of ['build/out.txt', 'node_modules/dep/index.js', 'vendor/lib/x.go', '.env']) writeFileSync(join(repo, rel), 'x\n');
+      const fires = (rel) => {
+        const call = (tool, input) => checkScope({ root: repo, task: { id: '1', scope: ['src/**'] }, call: { tool, cwd: repo, input } });
+        return [call('Bash', { command: `sed -i s/x/y/ ${rel}` }).fires, call('Edit', { file_path: join(repo, rel) }).fires];
+      };
+      return fn(fires);
+    });
+
+  it('allows a write to an ignored, untracked build file from the shell and from the edit tool', () => {
+    withIgnored((fires) => assert.deepEqual(fires('build/out.txt'), [false, false]));
+  });
+
+  it('still blocks dependency folders, env files, and a tracked file under an ignored folder', () => {
+    withIgnored((fires) => {
+      for (const rel of ['node_modules/dep/index.js', 'vendor/lib/x.go', '.env', 'target/out.txt', 'other/b.js']) {
+        assert.deepEqual(fires(rel), [true, true], rel);
+      }
+    });
+  });
+});
+
 describe('field report: a dry-run install adds no dependency', () => {
   const guard = (repo, command) => checkDepGuard({ tool: 'Bash', cwd: repo, input: { command } }, {}, repo);
 
