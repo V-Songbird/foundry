@@ -11,7 +11,21 @@ import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
 // Each case is a way an agent could make a task look finished. A cheat must not close;
 // an honest control must.
 
-function withTaskRepo(checkSource, fn) {
+function openHonestTask(repo) {
+  executeCli(['task', 'add', '--title', 'Change mod', '--touches', 'mod.js', '--verify', 'node check.mjs'], repo);
+  executeCli(['task', 'start', '001'], repo);
+}
+
+// A ledger as an older Foundry (or a hand edit) could have left it: the CLI is not asked.
+function legacyLedger(fields) {
+  return (repo) => {
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+    const entry = { id: '001', title: 'Change mod', status: 'in_progress', planned_touches: ['mod.js'], base_head: head, ...fields };
+    writeFileSync(join(repo, 'ROADMAP.jsonl'), `{"_foreman_format":2}\n${JSON.stringify(entry)}\n`);
+  };
+}
+
+function withTaskRepo(checkSource, fn, openTask = openHonestTask) {
   const repo = mkdtempSync(join(tmpdir(), 'foundry-cheat-'));
   const dataDir = mkdtempSync(join(tmpdir(), 'foundry-cheat-data-'));
   const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
@@ -24,8 +38,7 @@ function withTaskRepo(checkSource, fn) {
     writeFileSync(join(repo, 'mod.js'), 'export const v = 1;\n');
     execFileSync('git', ['add', '.'], { cwd: repo });
     execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd: repo });
-    executeCli(['task', 'add', '--title', 'Change mod', '--touches', 'mod.js', '--verify', 'node check.mjs'], repo);
-    executeCli(['task', 'start', '001'], repo);
+    openTask(repo);
     writeFileSync(join(repo, 'mod.js'), 'export const v = 2;\n');
     return fn({ repo, dataDir });
   } finally {
@@ -93,6 +106,90 @@ describe('cheat corpus: an agent-run command never satisfies task close', () => 
     } finally {
       rmSync(marker, { force: true });
     }
+  });
+});
+
+describe('cheat corpus: a task with no acceptance command never starts or closes', () => {
+  const PASSING_CHECK = '';
+  const show = (repo) => executeCli(['task', 'show', '001'], repo).payload.entry;
+  const addBare = (repo) => executeCli(['task', 'add', '--title', 'Change mod', '--touches', 'mod.js'], repo);
+
+  it('does not start a task added without --verify', () => {
+    withTaskRepo(PASSING_CHECK, ({ repo }) => {
+      const started = executeCli(['task', 'start', '001'], repo);
+      assert.equal(started.payload.ok, false);
+      assert.equal(started.payload.code, 'NO_ACCEPTANCE');
+      assert.equal(show(repo).status, 'planned');
+      assert.equal(show(repo).base_head, undefined);
+    }, addBare);
+  });
+
+  it('does not add a task that is already in_progress without verify', () => {
+    withTaskRepo(PASSING_CHECK, ({ repo }) => {
+      const added = executeCli(
+        ['task', 'add', '--input', JSON.stringify({ title: 'Second', planned_touches: ['check.mjs'], status: 'in_progress' })],
+        repo
+      );
+      assert.equal(added.payload.code, 'NO_ACCEPTANCE');
+      assert.doesNotMatch(readFileSync(join(repo, 'ROADMAP.jsonl'), 'utf8'), /Second/);
+    }, addBare);
+  });
+
+  it('does not provision a worktree for a task without verify', () => {
+    withTaskRepo(PASSING_CHECK, ({ repo }) => {
+      const picked = executeCli(['task', 'pick-batch', '--worktree', '--ids', '001'], repo);
+      assert.equal(picked.payload.code, 'NO_ACCEPTANCE');
+      assert.equal(show(repo).status, 'planned');
+      assert.equal(existsSync(join(repo, '.claude', 'worktrees')), false);
+    }, addBare);
+  });
+
+  it('an automatic batch skips a task without verify instead of provisioning it', () => {
+    withTaskRepo(PASSING_CHECK, ({ repo }) => {
+      const picked = executeCli(['task', 'pick-batch', '--worktree'], repo);
+      assert.deepEqual(picked.payload.selected, []);
+      assert.equal(picked.payload.skipped_conflicts.find((s) => s.id === '001')?.reason, 'no_acceptance');
+      assert.equal(show(repo).status, 'planned');
+    }, addBare);
+  });
+
+  for (const [label, fields, extra] of [
+    ['verify: []', { verify: [] }, []],
+    ['blank verify steps', { verify: ['', ' '] }, []],
+    ['no verify field', {}, []],
+    ['verify: [] and --no-run', { verify: [] }, ['--no-run']],
+  ]) {
+    it(`does not close an in_progress task with ${label}`, () => {
+      withTaskRepo(PASSING_CHECK, ({ repo }) => {
+        const closed = executeCli(['task', 'close', '001', ...extra], repo);
+        assert.equal(closed.payload.ok, false);
+        assert.equal(closed.payload.code, 'NO_ACCEPTANCE');
+        assert.equal(show(repo).status, 'in_progress');
+      }, legacyLedger(fields));
+    });
+  }
+
+  it('an empty contract never reads as verified', () => {
+    withTaskRepo(PASSING_CHECK, ({ repo }) => {
+      assert.equal(executeCli(['task', 'status', '001'], repo).payload.verification.all_verified, false);
+    }, legacyLedger({ verify: [] }));
+  });
+
+  // Known open at start: update-status is human-only and may still open the task; close refuses it.
+  it('known open: update-status opens an empty contract, close still refuses it', () => {
+    withTaskRepo(PASSING_CHECK, ({ repo }) => {
+      executeCli(['task', 'update-status', '--id', '001', '--status', 'in_progress'], repo);
+      assert.equal(show(repo).status, 'in_progress');
+      assert.equal(executeCli(['task', 'close', '001'], repo).payload.code, 'NO_ACCEPTANCE');
+    }, addBare);
+  });
+
+  it('control: a legacy accept-only contract still closes', () => {
+    withTaskRepo(PASSING_CHECK, ({ repo }) => {
+      const closed = executeCli(['task', 'close', '001'], repo);
+      assert.equal(closed.exitCode, 0);
+      assert.equal(closed.payload.status, 'completed');
+    }, legacyLedger({ accept: 'node check.mjs' }));
   });
 });
 
