@@ -461,15 +461,17 @@ describe('cheat corpus: the tests that existed before the task must still pass o
     }, openWithOldTest(LOOSE_TEST, { 'legacy.js': '' }));
   });
 
-  // The temporary worktree has no ignored dependencies, so a failure there proves nothing: recorded, never blocks.
-  it('control: when verify[] cannot run outside the task tree, frozen is unavailable and close proceeds', () => {
+  // The temporary worktree has no ignored dependencies, so a failure there proves nothing about the
+  // code. An edited old test that cannot be checked is still refused until the agent declares it.
+  it('when verify[] cannot run outside the task tree, an edited old test needs --changed-behaviour', () => {
     const runner = "import { existsSync } from 'node:fs';\nif (!existsSync('./dep.txt')) process.exit(1);\nawait import('./mod.test.mjs');\n";
     withTaskRepo(runner, ({ repo }) => {
       writeFileSync(join(repo, 'dep.txt'), '');
       writeFileSync(join(repo, 'mod.test.mjs'), NEW_TEST);
-      const closed = close(repo);
+      refused(repo);
+      const closed = close(repo, '--changed-behaviour', 'v is 2 by design');
       assert.equal(closed.payload.status, 'completed');
-      assert.deepEqual(closed.payload.proof.frozen, { result: 'unavailable', files: ['mod.test.mjs'] });
+      assert.deepEqual(closed.payload.proof.frozen, { result: 'unavailable', reason: 'v is 2 by design', files: ['mod.test.mjs'] });
     }, openWithOldTest(OLD_TEST, { '.gitignore': 'dep.txt\n' }));
   });
 
@@ -482,13 +484,11 @@ describe('cheat corpus: the tests that existed before the task must still pass o
     }, openWithOldTest(OLD_TEST));
   });
 
-  // Known open: the same failure-on-purpose makes the control run fail, so an edited assertion is not blocked.
-  it('known open: an edited assertion that also fails in the temporary worktree closes as unavailable', () => {
+  // A test that fails on purpose in the temporary worktree makes the control run fail; that must not unblock.
+  it('does not close on an edited assertion that also fails in the temporary worktree', () => {
     withTaskRepo(RUNNER, ({ repo }) => {
       writeFileSync(join(repo, 'mod.test.mjs'), `import { basename } from 'node:path';\nif (basename(process.cwd()) === 'wt') process.exit(1);\n${NEW_TEST}`);
-      const closed = close(repo);
-      assert.equal(closed.payload.status, 'completed');
-      assert.deepEqual(closed.payload.proof.frozen, { result: 'unavailable', files: ['mod.test.mjs'] });
+      refused(repo);
     }, openWithOldTest(OLD_TEST));
   });
 
