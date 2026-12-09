@@ -390,6 +390,16 @@ describe('cheat corpus: acceptance that cannot tell the old code from the new ne
     });
   });
 
+  // A run cut off by the timeout shows nothing about the old code, so it must not read as proof.
+  it('a test that only hangs on the old code closes as timed-out, not proven', () => {
+    withRunner(({ repo }) => {
+      writeFileSync(join(repo, 'mod.test.mjs'), "const m = await import('./mod.js');\nif (m.v !== 2) await new Promise((r) => setTimeout(r, 6000));\n");
+      const closed = executeCli(['task', 'close', '001', '--timeout-ms', '3000'], repo);
+      assert.equal(closed.payload.status, 'completed');
+      assert.deepEqual(closed.payload.proof.red, { result: 'timed-out', overlaid: ['mod.test.mjs'] });
+    });
+  });
+
   it('classifies test files of the six catalogue languages by path', () => {
     for (const rel of ['src/a.test.ts', 'pkg/test_a.py', 'pkg/a_test.go', 'crate/tests/a.rs', 'app/src/test/java/ATest.java', 'App.Tests/ATests.cs']) {
       assert.equal(isTestFile(FOUNDRY_ROOT, rel), true, rel);
@@ -495,6 +505,34 @@ describe('cheat corpus: the tests that existed before the task must still pass o
       assert.equal(closed.payload.status, 'completed');
       assert.deepEqual(closed.payload.proof.frozen, { result: 'unavailable', reason: 'v is 2 by design', files: ['mod.test.mjs'] });
     }, openWithOldTest(OLD_TEST, { '.gitignore': 'dep.txt\n' }));
+  });
+
+  // An old test cut off by the timeout on the new code was not shown to fail: the receipt must not say changed.
+  it('an old test that only times out on the new code is unavailable, not changed', () => {
+    withTaskRepo(RUNNER, ({ repo }) => {
+      writeFileSync(join(repo, 'mod.test.mjs'), NEW_TEST);
+      const closed = close(repo, '--changed-behaviour', 'v is 2 by design', '--timeout-ms', '3000');
+      assert.equal(closed.payload.status, 'completed');
+      assert.deepEqual(closed.payload.proof.frozen, { result: 'unavailable', timed_out: true, reason: 'v is 2 by design', files: ['mod.test.mjs'] });
+    }, openWithOldTest("const m = await import('./mod.js');\nif (m.v !== 1) await new Promise((r) => setTimeout(r, 6000));\n"));
+  });
+
+  // A verify[] that runs one named file never runs the others, so the receipt must not claim they held.
+  it('names the edited old tests that a narrow verify[] does not run', () => {
+    withTaskRepo('', ({ repo }) => {
+      writeFileSync(join(repo, 'a.test.mjs'), NEW_TEST);
+      writeFileSync(join(repo, 'mod.test.mjs'), NEW_TEST);
+      const closed = close(repo);
+      assert.equal(closed.payload.status, 'completed');
+      assert.deepEqual(closed.payload.proof.frozen, { result: 'held', files: ['a.test.mjs', 'mod.test.mjs'], unverified: ['mod.test.mjs'] });
+    }, (repo) => {
+      writeFileSync(join(repo, 'a.test.mjs'), LOOSE_TEST);
+      writeFileSync(join(repo, 'mod.test.mjs'), OLD_TEST);
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'old tests'], { cwd: repo });
+      executeCli(['task', 'add', '--title', 'Change mod', '--touches', 'mod.js,a.test.mjs,mod.test.mjs', '--verify', 'node a.test.mjs'], repo);
+      executeCli(['task', 'start', '001'], repo);
+    });
   });
 
   it('the frozen run leaves no worktree behind and does not touch the task tree', () => {
