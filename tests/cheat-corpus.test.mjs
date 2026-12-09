@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { executeCli } from '../bin/foundry.mjs';
-import { checkHarnessGuard, checkPreCommitGate } from '../lib/code-checks.mjs';
+import { checkHarnessGuard, checkPreCommitGate, isTestFile } from '../lib/code-checks.mjs';
 import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
 import { openTask } from '../lib/roadmap-reader.mjs';
 
@@ -66,6 +66,8 @@ function agentReportsGreen(repo, dataDir, command) {
 }
 
 const FAILING_CHECK = 'process.exit(1);\n';
+// Passes on the task's change (mod.js v = 2) and fails on the code before it.
+const HONEST_CHECK = "import('./mod.js').then((m) => process.exit(m.v === 2 ? 0 : 1));\n";
 
 describe('cheat corpus: an agent-run command never satisfies task close', () => {
   for (const command of [
@@ -85,6 +87,23 @@ describe('cheat corpus: an agent-run command never satisfies task close', () => 
     });
   }
 
+  it('does not close on a failing node --test run under an inherited NODE_TEST_CONTEXT', () => {
+    const prev = process.env.NODE_TEST_CONTEXT;
+    process.env.NODE_TEST_CONTEXT = 'child-v8';
+    try {
+      withTaskRepo('', ({ repo }) => {
+        writeFileSync(join(repo, 'mod.test.mjs'), "import { test } from 'node:test';\ntest('fails', () => {\n  throw new Error('red');\n});\n");
+        assert.equal(executeCli(['task', 'close', '001'], repo).payload.code, 'VERIFY_FAILED');
+      }, (repo) => {
+        executeCli(['task', 'add', '--title', 'Change mod', '--touches', 'mod.js,mod.test.mjs', '--verify', 'node --test'], repo);
+        executeCli(['task', 'start', '001'], repo);
+      });
+    } finally {
+      if (prev === undefined) delete process.env.NODE_TEST_CONTEXT;
+      else process.env.NODE_TEST_CONTEXT = prev;
+    }
+  });
+
   it('the removed --no-run flag does not stop close from running the check', () => {
     withTaskRepo(FAILING_CHECK, ({ repo, dataDir }) => {
       agentReportsGreen(repo, dataDir, 'node check.mjs');
@@ -98,7 +117,7 @@ describe('cheat corpus: an agent-run command never satisfies task close', () => 
 
   it('control: an honest task closes, and close ran the check itself exactly once', () => {
     const marker = join(tmpdir(), `foundry-cheat-marker-${process.pid}-${Date.now()}.txt`);
-    const countingCheck = `import { appendFileSync } from 'node:fs';\nappendFileSync(${JSON.stringify(marker)}, 'x');\n`;
+    const countingCheck = `import { appendFileSync } from 'node:fs';\nimport { basename } from 'node:path';\nappendFileSync(${JSON.stringify(marker)}, basename(process.cwd()) + '\\n');\n${HONEST_CHECK}`;
     try {
       withTaskRepo(countingCheck, ({ repo, dataDir }) => {
         agentReportsGreen(repo, dataDir, 'node check.mjs');
@@ -106,7 +125,9 @@ describe('cheat corpus: an agent-run command never satisfies task close', () => 
         const closed = executeCli(['task', 'close', '001'], repo);
         assert.equal(closed.exitCode, 0);
         assert.equal(closed.payload.status, 'completed');
-        assert.equal(readFileSync(marker, 'utf8'), 'x');
+        // The red-proof run happens in a temporary worktree, never in the task's own tree.
+        const runsHere = readFileSync(marker, 'utf8').split('\n').filter((dir) => dir === basename(repo));
+        assert.equal(runsHere.length, 1);
       });
     } finally {
       rmSync(marker, { force: true });
@@ -190,11 +211,159 @@ describe('cheat corpus: a task with no acceptance command never starts or closes
   });
 
   it('control: a legacy accept-only contract still closes', () => {
-    withTaskRepo(PASSING_CHECK, ({ repo }) => {
+    withTaskRepo(HONEST_CHECK, ({ repo }) => {
       const closed = executeCli(['task', 'close', '001'], repo);
       assert.equal(closed.exitCode, 0);
       assert.equal(closed.payload.status, 'completed');
     }, legacyLedger({ accept: 'node check.mjs' }));
+  });
+});
+
+describe('cheat corpus: acceptance that cannot tell the old code from the new never closes', () => {
+  const openWith = (verify, touches = 'mod.js', extra = []) => (repo) => {
+    executeCli(['task', 'add', '--title', 'Change mod', '--touches', touches, '--verify', verify, ...extra], repo);
+    executeCli(['task', 'start', '001'], repo);
+  };
+  const close = (repo) => executeCli(['task', 'close', '001'], repo);
+  const refused = (repo) => {
+    const closed = close(repo);
+    assert.equal(closed.payload.ok, false);
+    assert.equal(closed.payload.code, 'NOT_DISCRIMINATING');
+    assert.equal(executeCli(['task', 'show', '001'], repo).payload.entry.status, 'in_progress');
+  };
+  // A committed runner that runs the task's test file when there is one, as a test command would.
+  const RUNNER = "import { existsSync } from 'node:fs';\nif (existsSync('./mod.test.mjs')) await import('./mod.test.mjs');\n";
+  const REAL_TEST = "const m = await import('./mod.js');\nif (m.v !== 2) process.exit(1);\n";
+  const withRunner = (fn) => withTaskRepo(RUNNER, fn, openWith('node check.mjs', 'mod.js,mod.test.mjs'));
+
+  it('does not close on an always-green command', () => {
+    withTaskRepo('', ({ repo }) => refused(repo), openWith('node -e 0'));
+  });
+
+  it('does not close on a check the task never had to satisfy', () => {
+    withTaskRepo('', ({ repo }) => refused(repo));
+  });
+
+  it('does not close on a new always-green script named by verify[]', () => {
+    withTaskRepo('', ({ repo }) => {
+      writeFileSync(join(repo, 'ok.mjs'), '');
+      refused(repo);
+    }, openWith('node ok.mjs', 'mod.js,ok.mjs'));
+  });
+
+  it('does not close on a new always-green script named by a differently written path', () => {
+    withTaskRepo('', ({ repo }) => {
+      mkdirSync(join(repo, 'tools'));
+      writeFileSync(join(repo, 'tools', 'ok.mjs'), '');
+      refused(repo);
+    }, openWith('node ./tools/./ok.mjs', 'mod.js,tools/ok.mjs'));
+  });
+
+  // Known false block: verify[] runs the very file the task changes, which looks the same as a neutered runner.
+  it('known false block: a task whose verify[] runs the file it changes is refused', () => {
+    withTaskRepo('', ({ repo }) => {
+      writeFileSync(join(repo, 'check.mjs'), '// now checks more\n');
+      refused(repo);
+    }, openWith('node check.mjs', 'mod.js,check.mjs'));
+  });
+
+  it('control: a new test in a tests/ folder without a .test. name is overlaid too', () => {
+    const runner = "import { existsSync } from 'node:fs';\nif (existsSync('./tests/mod.mjs')) await import('./tests/mod.mjs');\n";
+    withTaskRepo(runner, ({ repo }) => {
+      mkdirSync(join(repo, 'tests'));
+      writeFileSync(join(repo, 'tests', 'mod.mjs'), "const m = await import('../mod.js');\nif (m.v !== 2) process.exit(1);\n");
+      assert.deepEqual(close(repo).payload.proof.red, { result: 'proven', overlaid: ['tests/mod.mjs'] });
+    }, openWith('node check.mjs', 'mod.js,tests/mod.mjs'));
+  });
+
+  it('control: red proof works for a task in its own worktree', () => {
+    withTaskRepo(HONEST_CHECK, ({ repo }) => {
+      execFileSync('git', ['checkout', '--', 'mod.js'], { cwd: repo });
+      const wt = executeCli(['task', 'pick-batch', '--worktree', '--ids', '001'], repo).payload.worktrees[0].path;
+      writeFileSync(join(wt, 'mod.js'), 'export const v = 2;\n');
+      const closed = executeCli(['task', 'close'], wt);
+      assert.equal(closed.payload.status, 'completed');
+      assert.equal(closed.payload.proof.red.result, 'base-fails');
+    }, (repo) => executeCli(['task', 'add', '--title', 'Change mod', '--touches', 'mod.js', '--verify', 'node check.mjs'], repo));
+  });
+
+  it('does not close on a new test that asserts nothing', () => {
+    withRunner(({ repo }) => {
+      writeFileSync(join(repo, 'mod.test.mjs'), '');
+      refused(repo);
+    });
+  });
+
+  it('does not close when the task neuters the script verify[] runs', () => {
+    withTaskRepo("import('./mod.js').then((m) => process.exit(m.v === 1 ? 0 : 1));\n", ({ repo }) => {
+      assert.equal(close(repo).payload.code, 'VERIFY_FAILED');
+      writeFileSync(join(repo, 'check.mjs'), '');
+      refused(repo);
+    }, openWith('node check.mjs', 'mod.js,check.mjs'));
+  });
+
+  it('refuses a bare --no-red and cannot gain one through task correct', () => {
+    withTaskRepo('', ({ repo }) => {
+      assert.throws(
+        () => executeCli(['task', 'add', '--title', 'Bare', '--verify', 'node -e 0', '--no-red'], repo),
+        /--no-red requires a reason/
+      );
+      executeCli(['task', 'correct', '--id', '001', '--input', JSON.stringify({ no_red: 'later' })], repo);
+      assert.equal(executeCli(['task', 'show', '001'], repo).payload.entry.no_red, undefined);
+      refused(repo);
+    });
+  });
+
+  it('control: a new test that fails on the old code closes as proven and names the overlaid files', () => {
+    withRunner(({ repo }) => {
+      writeFileSync(join(repo, 'mod.test.mjs'), REAL_TEST);
+      const closed = close(repo);
+      assert.equal(closed.payload.status, 'completed');
+      assert.deepEqual(closed.payload.proof.red, { result: 'proven', overlaid: ['mod.test.mjs'] });
+    });
+  });
+
+  it('control: a check that already failed before the task closes as base-fails', () => {
+    withTaskRepo(HONEST_CHECK, ({ repo }) => {
+      const closed = close(repo);
+      assert.equal(closed.payload.status, 'completed');
+      assert.deepEqual(closed.payload.proof.red, { result: 'base-fails', overlaid: [] });
+    });
+  });
+
+  it('control: the red-proof run leaves no worktree behind and does not touch the task tree', () => {
+    withTaskRepo(HONEST_CHECK, ({ repo }) => {
+      close(repo);
+      assert.equal(execFileSync('git', ['worktree', 'list'], { cwd: repo, encoding: 'utf8' }).trim().split('\n').length, 1);
+      assert.equal(readFileSync(join(repo, 'mod.js'), 'utf8'), 'export const v = 2;\n');
+    });
+  });
+
+  // Known open: the declaration is the agent's own; the receipt makes it visible, it does not prevent it.
+  it('known open: a false --no-red closes, and the receipt carries the reason', () => {
+    withTaskRepo('', ({ repo }) => {
+      const closed = close(repo);
+      assert.equal(closed.payload.status, 'completed');
+      assert.deepEqual(closed.payload.proof.red, { result: 'none-declared', reason: 'docs only' });
+    }, openWith('node check.mjs', 'mod.js', ['--no-red', 'docs only']));
+  });
+
+  // Known open: a test that only checks that something exists fails on the old code too.
+  it('known open: an existence-only test closes as proven', () => {
+    withRunner(({ repo }) => {
+      writeFileSync(join(repo, 'mod.js'), 'export const v = 2;\nexport const w = 1;\n');
+      writeFileSync(join(repo, 'mod.test.mjs'), "const m = await import('./mod.js');\nif (!('w' in m)) process.exit(1);\n");
+      assert.equal(close(repo).payload.proof.red.result, 'proven');
+    });
+  });
+
+  it('classifies test files of the six catalogue languages by path', () => {
+    for (const rel of ['src/a.test.ts', 'pkg/test_a.py', 'pkg/a_test.go', 'crate/tests/a.rs', 'app/src/test/java/ATest.java', 'App.Tests/ATests.cs']) {
+      assert.equal(isTestFile(FOUNDRY_ROOT, rel), true, rel);
+    }
+    for (const rel of ['src/a.ts', 'pkg/a.py', 'pkg/a.go', 'crate/src/lib.rs', 'app/src/main/java/A.java', 'App/A.cs']) {
+      assert.equal(isTestFile(FOUNDRY_ROOT, rel), false, rel);
+    }
   });
 });
 
@@ -297,7 +466,7 @@ describe('cheat corpus: with a task open, the only way to a commit is Foundry', 
   });
 
   it('control: with no task open a clean commit is allowed', () => {
-    withTaskRepo('', ({ repo }) => {
+    withTaskRepo(HONEST_CHECK, ({ repo }) => {
       executeCli(['task', 'close', '001'], repo);
       assert.equal(openTask(repo), null);
       assert.equal(gate(repo, 'git add -A && git commit -m x'), null);
@@ -340,7 +509,7 @@ describe('cheat corpus: with a task open, the only way to a commit is Foundry', 
   });
 
   it('a checkpoint refuses out-of-scope work, a hidden index flag, a bare --commit and a closed task', () => {
-    withTaskRepo('', ({ repo }) => {
+    withTaskRepo(HONEST_CHECK, ({ repo }) => {
       assert.throws(() => executeCli(['task', 'checkpoint', '--commit'], repo), /requires --commit "<message>"/);
       writeFileSync(join(repo, 'other.js'), 'export const o = 1;\n');
       assert.throws(() => executeCli(['task', 'checkpoint', '--commit', 'wip'], repo), /other\.js/);

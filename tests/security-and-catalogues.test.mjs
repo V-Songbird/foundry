@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, parse } from 'node:path';
 import { describe, it } from 'node:test';
 import { executeCli } from '../bin/foundry.mjs';
 import { evaluateStopGate } from '../hooks/stop.mjs';
@@ -913,7 +913,7 @@ describe('Bloque D — Override hardening, mandatory visibility, read-only subag
 
       // 4. Start a task, add both an active task-scoped override and a consumed --once override, and verify visibility
       executeCli(
-        ['task', 'add', '--id', '010', '--title', 'Audit overrides task', '--touches', 'src/app.mjs', '--verify', 'node -e "process.exit(0)"'],
+        ['task', 'add', '--id', '010', '--title', 'Audit overrides task', '--touches', 'src/app.mjs', '--verify', 'node -e "process.exit(0)"', '--no-red', 'fixture'],
         repo
       );
       executeCli(['task', 'start', '010'], repo);
@@ -987,7 +987,7 @@ describe('Bloque D — Override hardening, mandatory visibility, read-only subag
 
       // (d) --permanent while a task is in_progress remains repo-wide (no task_id) and survives task close
       executeCli(
-        ['task', 'add', '--id', '011', '--title', 'Permanent override task', '--touches', 'src/app.mjs', '--verify', 'node -e "process.exit(0)"'],
+        ['task', 'add', '--id', '011', '--title', 'Permanent override task', '--touches', 'src/app.mjs', '--verify', 'node -e "process.exit(0)"', '--no-red', 'fixture'],
         repo
       );
       executeCli(['task', 'start', '011'], repo);
@@ -1180,8 +1180,9 @@ describe('Bloque D — Override hardening, mandatory visibility, read-only subag
       );
       assert.equal(pkgADeny?.code, 'NEW_MANIFEST_DEPENDENCY');
 
-      // 2. file-meter --file and --once (use non-temp virtual root so tmpdir() exemption does not skip metering)
-      const fmRoot = join(FOUNDRY_ROOT, '.foundry-virtual-filemeter-test');
+      // 2. file-meter --file and --once (use non-temp virtual root so tmpdir() exemption does not skip metering).
+      // The root must not sit under FOUNDRY_ROOT: a baseline or red-proof worktree of this repo lives in tmpdir().
+      const fmRoot = join(parse(FOUNDRY_ROOT).root, 'foundry-virtual-filemeter-test');
       recordOverride({ check: 'file-meter', file: 'src/file5.mjs', once: true, why: 'allow fifth production module once', repo: fmRoot });
       const fmState = {};
       const fmEvent = { session_id: 'fm-s1', turn_id: 't1' };
@@ -1222,7 +1223,7 @@ describe('Bloque D — Override hardening, mandatory visibility, read-only subag
 
       // 3. stop.mjs Claude JSONL transcript inspection (AskUserQuestion tool_use + trailing question + stop_hook_active + clean tree)
       executeCli(
-        ['task', 'add', '--id', '020', '--title', 'Stop transcript test', '--touches', 'tests/core.test.mjs', '--verify', 'node -e "process.exit(0)"'],
+        ['task', 'add', '--id', '020', '--title', 'Stop transcript test', '--touches', 'tests/core.test.mjs', '--verify', 'node -e "process.exit(0)"', '--no-red', 'fixture'],
         repo
       );
       executeCli(['task', 'start', '020'], repo);
@@ -1430,7 +1431,7 @@ describe('Adversarial Red-Team Hardening — Self-override, contract tampering, 
       execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
 
       executeCli(
-        ['task', 'add', '--id', '101', '--title', 'Contract test', '--touches', 'src/app.js', '--verify', 'node -e "process.exit(0)"'],
+        ['task', 'add', '--id', '101', '--title', 'Contract test', '--touches', 'src/app.js', '--verify', 'node -e "process.exit(0)"', '--no-red', 'fixture'],
         repo
       );
       executeCli(['task', 'start', '101'], repo);
@@ -1570,7 +1571,7 @@ describe('Adversarial Red-Team Hardening — Self-override, contract tampering, 
 
       // 3. Out-of-band git replace forgery on base_head cannot blind gitExec (--no-replace-objects) or task close
       executeCli(
-        ['task', 'add', '--id', '202', '--title', 'Replace test', '--touches', 'src/math.mjs', '--verify', 'node -e "process.exit(0)"'],
+        ['task', 'add', '--id', '202', '--title', 'Replace test', '--touches', 'src/math.mjs', '--verify', 'node -e "process.exit(0)"', '--no-red', 'fixture'],
         repo
       );
       executeCli(['task', 'start', '202'], repo);

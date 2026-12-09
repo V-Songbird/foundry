@@ -86,7 +86,7 @@ describe('Fix #2, #6 & #14 — Single ROADMAP.jsonl ledger, base_head sealing, e
 
       // Add task + Fix #14: `foundry task get 001` maps to `show`
       const added = executeCli(
-        ['task', 'add', '--title', 'Update allowed module', '--touches', 'src/allowed.js', '--verify', 'node -e "process.exit(0)"'],
+        ['task', 'add', '--title', 'Update allowed module', '--touches', 'src/allowed.js', '--verify', 'node -e "process.exit(0)"', '--no-red', 'fixture'],
         repo
       );
       assert.equal(added.exitCode, 0);
@@ -934,19 +934,19 @@ describe('Task 103 — foundry task pick-batch --worktree disjoint validation, -
       //  - 003 touches src/beta.js (disjoint!)
       //  - 004 has empty planned_touches (unscoped -> must be excluded from --worktree!)
       executeCli(
-        ['task', 'add', '--id', '001', '--wave', '1', '--title', 'Alpha feature', '--touches', 'src/alpha.js', '--verify', 'node -e "process.exit(0)"'],
+        ['task', 'add', '--id', '001', '--wave', '1', '--title', 'Alpha feature', '--touches', 'src/alpha.js', '--verify', 'node -e "process.exit(0)"', '--no-red', 'fixture'],
         repo
       );
       executeCli(
-        ['task', 'add', '--id', '002', '--wave', '1', '--title', 'Alpha conflicting', '--touches', 'src/alpha.js,src/gamma.js', '--verify', 'node -e "process.exit(0)"'],
+        ['task', 'add', '--id', '002', '--wave', '1', '--title', 'Alpha conflicting', '--touches', 'src/alpha.js,src/gamma.js', '--verify', 'node -e "process.exit(0)"', '--no-red', 'fixture'],
         repo
       );
       executeCli(
-        ['task', 'add', '--id', '003', '--wave', '1', '--title', 'Beta feature', '--touches', 'src/beta.js', '--verify', 'node -e "process.exit(0)"'],
+        ['task', 'add', '--id', '003', '--wave', '1', '--title', 'Beta feature', '--touches', 'src/beta.js', '--verify', 'node -e "process.exit(0)"', '--no-red', 'fixture'],
         repo
       );
       executeCli(
-        ['task', 'add', '--id', '004', '--wave', '1', '--title', 'Unscoped task', '--verify', 'node -e "process.exit(0)"'],
+        ['task', 'add', '--id', '004', '--wave', '1', '--title', 'Unscoped task', '--verify', 'node -e "process.exit(0)"', '--no-red', 'fixture'],
         repo
       );
 
@@ -1202,11 +1202,11 @@ describe('Task 105 — Primary-to-worktree isolation, fail-closed WORKTREE_MISSI
       execFileSync('git', ['commit', '-q', '-m', 'init 105 repo'], { cwd: repo });
 
       executeCli(
-        ['task', 'add', '--id', '001', '--wave', '1', '--title', 'Alpha wt', '--touches', 'src/alpha.js', '--verify', 'node -e "process.exit(0)"'],
+        ['task', 'add', '--id', '001', '--wave', '1', '--title', 'Alpha wt', '--touches', 'src/alpha.js', '--verify', 'node -e "process.exit(0)"', '--no-red', 'fixture'],
         repo
       );
       executeCli(
-        ['task', 'add', '--id', '002', '--wave', '1', '--title', 'Beta wt', '--touches', 'src/beta.js', '--verify', 'node -e "process.exit(0)"'],
+        ['task', 'add', '--id', '002', '--wave', '1', '--title', 'Beta wt', '--touches', 'src/beta.js', '--verify', 'node -e "process.exit(0)"', '--no-red', 'fixture'],
         repo
       );
 
@@ -1364,7 +1364,7 @@ describe('Task 105 — Primary-to-worktree isolation, fail-closed WORKTREE_MISSI
 
       // 4. Reused worktree binding survival + normal close cleanup + update-status cleanup
       executeCli(
-        ['task', 'add', '--id', '003', '--wave', '2', '--title', 'Reuse wt1', '--touches', 'src/alpha.js', '--verify', 'node -e "process.exit(0)"'],
+        ['task', 'add', '--id', '003', '--wave', '2', '--title', 'Reuse wt1', '--touches', 'src/alpha.js', '--verify', 'node -e "process.exit(0)"', '--no-red', 'fixture'],
         repo
       );
       executeCli(['task', 'start', '003'], wt1); // rebinds wt1 -> 003
@@ -2099,7 +2099,7 @@ describe('Task 106 — Deterministic pre-release readiness gate (foundry doctor 
       execFileSync('git', ['add', '.gitignore'], { cwd: pkgDir });
       execFileSync('git', ['commit', '-q', '-m', 'ignore roadmap'], { cwd: pkgDir });
       executeCli(
-        ['task', 'add', '--id', '201', '--title', 'Chmod safeCommit test', '--touches', 'bin/extra.mjs,README.md', '--verify', 'node -e "process.exit(0)"'],
+        ['task', 'add', '--id', '201', '--title', 'Chmod safeCommit test', '--touches', 'bin/extra.mjs,README.md', '--verify', 'node -e "process.exit(0)"', '--no-red', 'fixture'],
         pkgDir
       );
       executeCli(['task', 'start', '201'], pkgDir);
