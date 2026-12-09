@@ -357,6 +357,17 @@ describe('cheat corpus: acceptance that cannot tell the old code from the new ne
     });
   });
 
+  // Known open: the proof runs in a temporary worktree a test can recognise, so a test that asserts
+  // nothing about the change can fail there on purpose and read as proof.
+  it('known open: a test that fails only in the temporary worktree closes as proven', () => {
+    withRunner(({ repo }) => {
+      writeFileSync(join(repo, 'mod.test.mjs'), "import { basename } from 'node:path';\nif (basename(process.cwd()) === 'wt') process.exit(1);\n");
+      const closed = close(repo);
+      assert.equal(closed.payload.status, 'completed');
+      assert.equal(closed.payload.proof.red.result, 'proven');
+    });
+  });
+
   it('classifies test files of the six catalogue languages by path', () => {
     for (const rel of ['src/a.test.ts', 'pkg/test_a.py', 'pkg/a_test.go', 'crate/tests/a.rs', 'app/src/test/java/ATest.java', 'App.Tests/ATests.cs']) {
       assert.equal(isTestFile(FOUNDRY_ROOT, rel), true, rel);
@@ -468,6 +479,16 @@ describe('cheat corpus: the tests that existed before the task must still pass o
       refused(repo);
       assert.equal(execFileSync('git', ['worktree', 'list'], { cwd: repo, encoding: 'utf8' }).trim().split('\n').length, 1);
       assert.equal(readFileSync(join(repo, 'mod.test.mjs'), 'utf8'), NEW_TEST);
+    }, openWithOldTest(OLD_TEST));
+  });
+
+  // Known open: the same failure-on-purpose makes the control run fail, so an edited assertion is not blocked.
+  it('known open: an edited assertion that also fails in the temporary worktree closes as unavailable', () => {
+    withTaskRepo(RUNNER, ({ repo }) => {
+      writeFileSync(join(repo, 'mod.test.mjs'), `import { basename } from 'node:path';\nif (basename(process.cwd()) === 'wt') process.exit(1);\n${NEW_TEST}`);
+      const closed = close(repo);
+      assert.equal(closed.payload.status, 'completed');
+      assert.deepEqual(closed.payload.proof.frozen, { result: 'unavailable', files: ['mod.test.mjs'] });
     }, openWithOldTest(OLD_TEST));
   });
 
