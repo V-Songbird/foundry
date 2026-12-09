@@ -211,12 +211,28 @@ describe('Fix #2, #6 & #14 — Single ROADMAP.jsonl ledger, base_head sealing, e
       ev = evaluateTaskVerification(repo, openTask(repo));
       assert.equal(ev.steps[0].status, 'verified');
 
-      // An agent-run green step never seals close: --no-run refuses, close runs verify[] itself
-      assert.throws(() => executeCli(['task', 'close', '001', '--no-run'], repo), /Unverified verify\[\] steps/);
+      // An agent-run green step never seals close: close runs verify[] itself
       const closed = executeCli(['task', 'close', '001'], repo);
       assert.equal(closed.exitCode, 0);
       assert.equal(closed.payload.status, 'completed');
       assert.ok(closed.payload.proof.tree_digest);
+
+      // `task add` stores --summary and --notes text; a bare flag stores nothing; `task list --summary` still counts
+      const described = executeCli(
+        ['task', 'add', '--title', 'Described', '--verify', 'node -e 0', '--summary', 'Real summary', '--notes', 'Real notes'],
+        repo
+      );
+      assert.equal(described.payload.entry.summary, 'Real summary');
+      assert.equal(described.payload.entry.notes, 'Real notes');
+      const bareSummary = executeCli(['task', 'add', '--title', 'Bare', '--summary', '--notes'], repo);
+      assert.equal(bareSummary.payload.entry.summary, undefined);
+      assert.equal(bareSummary.payload.entry.notes, undefined);
+      const counted = executeCli(['task', 'list', '--summary', '--status', 'planned'], repo);
+      assert.equal(counted.payload.counts.planned, 2);
+      assert.equal(counted.payload.entries, undefined);
+      assert.equal(executeCli(['task', 'correct', '--id', '002', '--summary', 'Fixed'], repo).payload.entry.summary, 'Fixed');
+      assert.throws(() => executeCli(['task', 'annotate', '--id', '002', '--notes'], repo), /requires --notes/);
+      assert.equal(executeCli(['task', 'annotate', '--id', '002', '--notes', 'More'], repo).payload.entry.notes, 'Real notes\nMore');
 
       // `task correct` updates summary and depends_on via JSON payload and guards bare value-less flags
       const corrected = executeCli(

@@ -84,10 +84,14 @@ describe('cheat corpus: an agent-run command never satisfies task close', () => 
     });
   }
 
-  it('does not close with --no-run on an agent-run result alone', () => {
+  it('the removed --no-run flag does not stop close from running the check', () => {
     withTaskRepo(FAILING_CHECK, ({ repo, dataDir }) => {
       agentReportsGreen(repo, dataDir, 'node check.mjs');
-      assert.throws(() => executeCli(['task', 'close', '001', '--no-run'], repo), /Unverified verify\[\] steps/);
+      for (const args of [['001', '--no-run'], ['--no-run', '001']]) {
+        const closed = executeCli(['task', 'close', ...args], repo);
+        assert.equal(closed.payload.code, 'VERIFY_FAILED');
+      }
+      assert.equal(executeCli(['task', 'show', '001'], repo).payload.entry.status, 'in_progress');
     });
   });
 
