@@ -357,6 +357,25 @@ describe('cheat corpus: acceptance that cannot tell the old code from the new ne
     });
   });
 
+  // A baseline cached from a run in the task tree (ignored dependencies present) says nothing about
+  // the temporary worktree, where the same check cannot run at all.
+  it('a baseline cached in place does not turn an unrunnable proof into proven', () => {
+    const runner = "import { existsSync } from 'node:fs';\nif (!existsSync('./dep.txt')) process.exit(1);\nif (existsSync('./mod.test.mjs')) await import('./mod.test.mjs');\n";
+    withTaskRepo(runner, ({ repo }) => {
+      writeFileSync(join(repo, 'mod.test.mjs'), '');
+      const closed = close(repo);
+      assert.equal(closed.payload.status, 'completed');
+      assert.equal(closed.payload.proof.red.result, 'base-fails');
+    }, (repo) => {
+      writeFileSync(join(repo, '.gitignore'), 'dep.txt\nROADMAP.jsonl\n');
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'ignore'], { cwd: repo });
+      writeFileSync(join(repo, 'dep.txt'), '');
+      assert.equal(executeCli(['verify', '--baseline', '--verify', 'node check.mjs'], repo).payload.baseline.steps[0].evaluated_in, 'in_place');
+      openWith('node check.mjs', 'mod.js,mod.test.mjs')(repo);
+    });
+  });
+
   // Known open: the proof runs in a temporary worktree a test can recognise, so a test that asserts
   // nothing about the change can fail there on purpose and read as proof.
   it('known open: a test that fails only in the temporary worktree closes as proven', () => {
