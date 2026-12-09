@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { executeCli } from '../bin/foundry.mjs';
@@ -162,6 +162,28 @@ describe('field report: a block on a chained command says that none of it ran', 
       assert.equal('note' in single, false);
       assert.equal(run('git status && ls'), null);
     });
+  });
+});
+
+describe('the terminal and the hooks keep their state in one folder', () => {
+  const ADAPTER = new URL('../lib/host-adapter.mjs', import.meta.url).href;
+  const dataDir = (home, extra) => {
+    const env = { ...process.env, HOME: home, USERPROFILE: home, ...extra };
+    for (const key of ['FOUNDRY_PLUGIN_DATA', 'PLUGIN_DATA', 'CLAUDE_PLUGIN_DATA']) if (!(key in extra)) delete env[key];
+    return execFileSync(process.execPath, ['-e', `import(${JSON.stringify(ADAPTER)}).then((m) => console.log(m.pluginDataDir()))`], { env, encoding: 'utf8' }).trim();
+  };
+
+  it('resolves the same folder under the home directory with or without the host variables', () => {
+    withRepo((home, hostData) => {
+      const terminal = dataDir(home, {});
+      const hook = dataDir(home, { CLAUDE_PLUGIN_DATA: hostData, PLUGIN_DATA: hostData });
+      assert.equal(terminal, resolve(home, '.foundry'));
+      assert.equal(hook, terminal);
+    });
+  });
+
+  it('still honours FOUNDRY_PLUGIN_DATA', () => {
+    withRepo((home, chosen) => assert.equal(dataDir(home, { FOUNDRY_PLUGIN_DATA: chosen }), resolve(chosen)));
   });
 });
 
