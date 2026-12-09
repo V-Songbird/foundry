@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { executeCli } from '../bin/foundry.mjs';
 import { checkScope } from '../lib/code-checks.mjs';
 import { collapseTemplates } from '../lib/compressor.mjs';
@@ -82,6 +83,51 @@ describe('field report: the scope guard leaves alone what git ignores, as the cl
       for (const rel of ['node_modules/dep/index.js', 'vendor/lib/x.go', '.env', 'target/out.txt', 'other/b.js']) {
         assert.deepEqual(fires(rel), [true, true], rel);
       }
+    });
+  });
+});
+
+describe('field report: a block on a chained command says that none of it ran', () => {
+  const HOOK = fileURLToPath(new URL('../hooks/pre-tool.mjs', import.meta.url));
+  const NOTE = 'No part of this command ran: a block refuses the whole call.';
+  const deny = (repo, dataDir, command, host = 'claude') => {
+    const payload =
+      host === 'antigravity'
+        ? { conversationId: 'c-chain', workspacePaths: [repo], toolCall: { name: 'run_command', args: { CommandLine: command, Cwd: repo } } }
+        : { cwd: repo, session_id: 's-chain', tool_name: 'Bash', tool_input: { command } };
+    const out = execFileSync(process.execPath, [HOOK, host], {
+      cwd: repo,
+      env: { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir },
+      encoding: 'utf8',
+      input: JSON.stringify(payload),
+    });
+    const parsed = out ? JSON.parse(out) : {};
+    const reason = host === 'antigravity' ? parsed.reason : parsed.hookSpecificOutput?.permissionDecisionReason;
+    return reason ? JSON.parse(reason) : null;
+  };
+  const withTask = (fn) =>
+    withRepo((repo, dataDir) => {
+      executeCli(['task', 'add', '--title', 'T', '--touches', 'src/a.js', '--verify', 'node -e 0', '--no-red', 'fixture'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      return fn((command, host) => deny(repo, dataDir, command, host));
+    });
+
+  it('adds the note when the blocked command has several parts, on every host', () => {
+    withTask((run) => {
+      for (const host of ['claude', 'codex', 'antigravity']) {
+        const hit = run('git status && echo "a; b" > other/b.js; ls', host);
+        assert.equal(hit.code, 'OUT_OF_SCOPE_WRITE', host);
+        assert.equal(hit.note, NOTE, host);
+      }
+    });
+  });
+
+  it('adds nothing to a single blocked command or to an allowed chain', () => {
+    withTask((run) => {
+      const single = run('echo "a && b; c" > other/b.js');
+      assert.equal(single.code, 'OUT_OF_SCOPE_WRITE');
+      assert.equal('note' in single, false);
+      assert.equal(run('git status && ls'), null);
     });
   });
 });

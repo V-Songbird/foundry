@@ -31,12 +31,20 @@ const CODE_CHECK_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'apply_patch']);
 const HARNESS_RAW_FALLBACK_RE =
   /\b(?:foundry(?:\.mjs)?\s+allow|overrides\.jsonl|CLAUDE_PLUGIN_DATA|FOUNDRY_PLUGIN_DATA|PLUGIN_DATA|CLAUDE_PLUGIN_ROOT|FOUNDRY_PLUGIN_ROOT|PLUGIN_ROOT|ROADMAP\.jsonl)\b|(?:^|[/\\'"\s])(?:\.foundry|\.collet|\.foreman|\.git[/\\](?:hooks|config|info[/\\]exclude|refs[/\\]replace))(?:$|[/\\'"\s])/i;
 
+// A hook can only refuse a whole tool call, so a block on one part of a chained command stops
+// every part. Say so, or the agent assumes the earlier parts ran.
+let chained = false;
+function decide(host, denial) {
+  const note = chained && denial && typeof denial === 'object';
+  writePreToolDecision(host, note ? { ...denial, note: 'No part of this command ran: a block refuses the whole call.' } : denial);
+}
+
 function main() {
   const { raw, event, valid } = readStdinPayload();
   const host = detectHost(process.argv[2], event);
   if (!valid) {
     if (HARNESS_RAW_FALLBACK_RE.test(raw) || /\\u00/i.test(raw)) {
-      writePreToolDecision(host, {
+      decide(host,{
         gate: 'harness-guard',
         code: 'HARNESS_FAIL_CLOSED',
         msg: 'Malformed PreToolUse stdin payload referencing protected harness/repository state; failing closed.',
@@ -44,20 +52,22 @@ function main() {
       });
       return;
     }
-    writePreToolDecision(host, null);
+    decide(host,null);
     return;
   }
   try {
     const root = resolveProjectRoot(event, host);
     if (isFoundryDisabled(root)) {
-      writePreToolDecision(host, null);
+      decide(host,null);
       return;
     }
 
     const call = normalizeCall(host, event, root);
+    const command = typeof call.input?.command === 'string' ? call.input.command : '';
+    chained = command.replace(/'[^']*'|"[^"]*"/g, '').split(/&&|\|\||;|\n/).filter((part) => part.trim()).length > 1;
     const harnessDeny = checkHarnessGuard(call, root);
     if (harnessDeny) {
-      writePreToolDecision(host, harnessDeny);
+      decide(host,harnessDeny);
       return;
     }
 
@@ -72,7 +82,7 @@ function main() {
         isCheckAllowed('unicode-guard', { root, relFile: rel, settings, overrides, taskId, consume: opts?.consume ?? true })
       );
       if (uniDeny) {
-        writePreToolDecision(host, uniDeny);
+        decide(host,uniDeny);
         return;
       }
     }
@@ -80,7 +90,7 @@ function main() {
     // 2. Direct ROADMAP.jsonl / archive mutation guard
     const roadmapDeny = checkRoadmapGuard(call, root);
     if (roadmapDeny) {
-      writePreToolDecision(host, roadmapDeny);
+      decide(host,roadmapDeny);
       return;
     }
 
@@ -89,7 +99,7 @@ function main() {
       const scopeRes = checkScope({ root, task, call, overrides, consume: true });
       if (scopeRes.fires) {
         const { fires: _f, harness: _h, ...payload } = scopeRes;
-        writePreToolDecision(host, payload);
+        decide(host,payload);
         return;
       }
     }
@@ -110,14 +120,14 @@ function main() {
       writeSessionState(stateId, state);
     }
     if (gateDeny) {
-      writePreToolDecision(host, gateDeny);
+      decide(host,gateDeny);
       return;
     }
 
     // 4b. Pre-commit laundering gate (catches shell-written shortcuts, hidden index flags, and replace refs before HEAD advances)
     const preCommitDeny = checkPreCommitGate({ call, root, task });
     if (preCommitDeny) {
-      writePreToolDecision(host, preCommitDeny);
+      decide(host,preCommitDeny);
       return;
     }
 
@@ -134,7 +144,7 @@ function main() {
       for (const spec of specs) {
         const hit = checkSource({ root, call, settings, overrides, taskId, consume: true }, spec);
         if (hit.fires) {
-          writePreToolDecision(host, {
+          decide(host,{
             gate: 'code-checks',
             check: hit.id,
             code: hit.code,
@@ -149,7 +159,7 @@ function main() {
 
       const deletedHit = checkDeletedTests({ root, call, settings, overrides, taskId, consume: true });
       if (deletedHit.fires) {
-        writePreToolDecision(host, {
+        decide(host,{
           gate: 'code-checks',
           check: deletedHit.id,
           code: deletedHit.code,
@@ -162,10 +172,10 @@ function main() {
       }
     }
 
-    writePreToolDecision(host, null);
+    decide(host,null);
   } catch {
     if (HARNESS_RAW_FALLBACK_RE.test(raw)) {
-      writePreToolDecision(host, {
+      decide(host,{
         gate: 'harness-guard',
         code: 'HARNESS_FAIL_CLOSED',
         msg: 'Internal error while evaluating protected harness/repository target; failing closed.',
@@ -173,7 +183,7 @@ function main() {
       });
       return;
     }
-    writePreToolDecision(host, null);
+    decide(host,null);
   }
 }
 
