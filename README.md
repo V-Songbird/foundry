@@ -16,7 +16,18 @@
 
 <p align="center"><a href="#install"><strong>Install</strong></a> · <a href="#what-foundry-enforces">What Foundry enforces</a> · <a href="#cli-reference">CLI reference</a> · <a href="#development">Development</a> · <a href="#security-and-license">Security &amp; license</a></p>
 
-Foundry 2.0 compiles five former standalone tools (`razor`, `collet`, `foreman`, `anneal`, and `hush`'s deterministic output compressor) into a single zero-dependency Node.js 22+ plugin (`name: "foundry"`, `v2.0.3`) and unified CLI (`bin/foundry.mjs`). Install it and code normally with **zero setup or task files**—`ROADMAP.jsonl` activates only when you explicitly start a task. Every hook event runs in one local process with compact JSON diagnostics, zero telemetry, and zero runtime network calls. UI customization for Claude Desktop lives in standalone [Mod Kit](https://github.com/V-Songbird/mod-kit).
+Foundry 2.0 compiles five former standalone tools (`razor`, `collet`, `foreman`, `anneal`, and `hush`'s deterministic output compressor) into a single zero-dependency Node.js 22+ plugin (`name: "foundry"`, `v2.1.0`) and unified CLI (`bin/foundry.mjs`). Install it and code normally with **zero setup or task files**—`ROADMAP.jsonl` activates only when you explicitly start a task. Every hook event runs in one local process with compact JSON diagnostics, zero telemetry, and zero runtime network calls. UI customization for Claude Desktop lives in standalone [Mod Kit](https://github.com/V-Songbird/mod-kit).
+
+## Proof that the work is done
+
+An AI coding agent will tell you a task is finished. Foundry checks it instead of taking its word. When the agent closes a task:
+
+- **Foundry runs the tests itself.** A test run the agent made does not count.
+- **A new test has to mean something.** Foundry runs it against the code as it was before the task, and it must fail there. A test that passes with or without the change proves nothing.
+- **Nothing that worked before may break.** The tests that already existed must still pass on the new code, even if the agent edited them.
+- **Every saved change carries a receipt.** The commit records what was checked and how it came out, and anyone can check it again later with one command.
+
+You do not have to read the code or the tests to know whether the work was proven. The details are in the [CLI reference](#cli-reference).
 
 ## What Foundry enforces
 
@@ -29,7 +40,7 @@ Foundry 2.0 compiles five former standalone tools (`razor`, `collet`, `foreman`,
 
 ### Opt-in task orchestration (active only when a `ROADMAP.jsonl` task is `in_progress`)
 
-- **Single-ledger `ROADMAP.jsonl` scope & verification:** Repositories without `ROADMAP.jsonl` (or with no `in_progress` task) impose zero file-scope restrictions. Starting a task (`foundry task start <id>`) seals `base_head` to `HEAD`, restricts writes to `planned_touches` (expandable via audited `foundry task widen`), records `verify[]` runs via `PostToolUse` (unwrapping exit trailers and top-level exit codes), and requires `foundry task close` to re-verify scope, 6-language checks, Git index/replace integrity, and `verify[]` before sealing `proof.tree_digest`.
+- **Single-ledger `ROADMAP.jsonl` scope & verification:** Repositories without `ROADMAP.jsonl` (or with no `in_progress` task) impose zero file-scope restrictions. Starting a task (`foundry task start <id>`) seals `base_head` to `HEAD`, restricts writes to `planned_touches` (expandable via audited `foundry task widen`), refuses a raw `git commit` while the task is open, and requires `foundry task close` to re-verify scope, 6-language checks and Git index/replace integrity, and to run `verify[]` itself before sealing `proof.tree_digest`: on the task's code, on the code at `base_head` (where a new or changed test must fail), and with the tests that existed before the task (which must still pass). A run of `verify[]` made by the agent does not count.
 
 ## Install
 
@@ -77,7 +88,8 @@ Run `node <foundry-root>/bin/foundry.mjs` (or `foundry` when linked on `PATH`). 
 | `foundry task add \| show \| get \| list \| search` | Manage `ROADMAP.jsonl` entries under an atomic bakery lock |
 | `foundry task start <id>` | Mark `in_progress` and seal `base_head` to `HEAD` |
 | `foundry task widen --add <path> --why "<reason>"` | Record an audited scope widening on the active task |
-| `foundry task close [<id>] [--commit "<msg>"]` | Verify scope since `base_head`, 6-language checks, and `verify[]`, then seal `proof.tree_digest` |
+| `foundry task close [<id>] [--commit "<msg>"]` | Check scope since `base_head` and the 6-language rules, then run `verify[]`: it must pass on the task's code, fail on the code at `base_head` (`NOT_DISCRIMINATING` otherwise, unless the task was added with `--no-red "<why>"`), and the tests that existed before must still pass (`BEHAVIOUR_CHANGED` otherwise, unless closed with `--changed-behaviour "<why>"`). With `--commit`, commit and write the receipt as `Foundry-*` trailers |
+| `foundry task checkpoint --commit "<msg>"` | Commit in-scope work in the middle of a task, marked unverified. A raw `git commit` is refused while a task is open |
 | `foundry allow <check> --why "<reason>" [--file <rel\|glob>] [--once] [--permanent]` / `--revoke` / `--list` | Human-terminal-only guardrail override, stored in `~/.foundry` (blocked from agent tool calls; `--list` is read-only; 24h TTL unless task-scoped, `--once`, or `--permanent`) |
 | `foundry require-receipt [on\|off]` | Human-terminal-only switch, off by default and set per repository: when on, an agent `git commit` with no open task is refused, so commits go through `foundry task close --commit`. It does not cover `merge`, `cherry-pick` or `rebase`, and `task checkpoint --commit` still writes a commit marked unverified |
 | `foundry doctor [--hooks] [--refs] [--unused-deps] [--sessions] [--release [--online]] [--json]` | Audit 3-host hook wiring, Markdown links/anchors & reachable public `docs/{knowledge,apis}/` guides, unused dependencies, Antigravity `transcript_full.jsonl` evidence, and pre-release readiness |
