@@ -1,8 +1,10 @@
 #!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { checkLiveScope, collectOverridesForAudit, liveCodeChecks, readOverrides, receiptRequired, recordOverride, revokeOverride, setReceiptRequired } from '../lib/code-checks.mjs';
+import { compressText } from '../lib/compressor.mjs';
 import { computeImpact, computeImpactMap, runDoctor } from '../lib/doctor.mjs';
 import { FOUNDRY_ROOT, resolveProjectRoot } from '../lib/host-adapter.mjs';
 import {
@@ -129,7 +131,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
         ok: true,
         name: 'foundry',
         version: pkgVersion,
-        commands: ['task', 'allow', 'require-receipt', 'doctor', 'verify', 'impact'],
+        commands: ['task', 'allow', 'require-receipt', 'doctor', 'verify', 'impact', 'run'],
       },
     };
   }
@@ -313,13 +315,69 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
     return { exitCode: payload.ok === false ? 1 : 0, payload };
   }
 
-  throw new UsageError(`Unknown command '${cmd}'. Expected task|allow|require-receipt|doctor|verify|impact.`);
+  if (cmd === 'run') {
+    if (!rest.length) throw new UsageError('foundry run requires a command: foundry run -- <command>');
+    const cmdString =
+      rest.length === 1
+        ? rest[0]
+        : rest.map((arg) => (/\s/.test(arg) && !/^["'].*["']$/.test(arg) ? JSON.stringify(arg) : arg)).join(' ');
+    const { NODE_TEST_CONTEXT: _nested, ...env } = process.env;
+    const res = spawnSync(cmdString, {
+      cwd: effectiveCwd,
+      env,
+      shell: true,
+      encoding: 'utf8',
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const exitCode = typeof res.status === 'number' ? res.status : 1;
+    const parts = [];
+    if (res.stdout) parts.push(res.stdout.replace(/\r?\n$/, ''));
+    if (res.stderr) parts.push(res.stderr.replace(/\r?\n$/, ''));
+    if (!parts.length && res.error) parts.push(res.error.message);
+    const combined = parts.join('\n');
+    const sessionId =
+      process.env.FOUNDRY_SESSION_ID || process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || 'cli-run';
+    const rawOutput = compressText(combined, { command: cmdString, exitCode, sessionId });
+    return { exitCode, rawOutput, payload: null };
+  }
+
+  throw new UsageError(`Unknown command '${cmd}'. Expected task|allow|require-receipt|doctor|verify|impact|run.`);
+}
+
+// Claude Code sets CLAUDECODE in the shells its agent runs, not in the owner's terminal. The harness
+// guard reads command text and misses a CLI path held in a variable; this check sees the process.
+function humanOnlyWrite(argv) {
+  const flags = parseCliArgs(argv);
+  const [cmd, sub] = flags._;
+  if (cmd === 'allow') return !flags.list;
+  if (cmd === 'require-receipt') return sub !== undefined;
+  return cmd === 'task' && (sub === 'correct' || sub === 'update-status');
 }
 
 function main() {
   try {
-    const { exitCode, payload } = executeCli(process.argv.slice(2));
-    process.stdout.write(`${JSON.stringify(payload)}\n`);
+    if (process.env.CLAUDECODE && humanOnlyWrite(process.argv.slice(2))) {
+      process.stdout.write(
+        `${JSON.stringify({
+          ok: false,
+          code: 'HUMAN_ONLY',
+          error: 'This Foundry command changes what the guards accept, and it is running in the agent\'s shell (CLAUDECODE is set).',
+          fix: `Ask the user to run it in their own terminal with node "${join(FOUNDRY_ROOT, 'bin', 'foundry.mjs')}".`,
+        })}\n`
+      );
+      process.exitCode = 1;
+      return;
+    }
+    const { exitCode, payload, rawOutput } = executeCli(process.argv.slice(2));
+    if (typeof rawOutput === 'string') {
+      if (rawOutput.length > 0) {
+        process.stdout.write(rawOutput.endsWith('\n') ? rawOutput : `${rawOutput}\n`);
+      }
+    } else {
+      process.stdout.write(`${JSON.stringify(payload)}\n`);
+    }
     process.exitCode = exitCode;
   } catch (err) {
     const isUsage = err?.code === 'USAGE_ERROR' || /^Unknown task subcommand/.test(String(err?.message || ''));

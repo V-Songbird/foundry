@@ -8,16 +8,20 @@ import { executeCli } from '../bin/foundry.mjs';
 import { evaluateStopGate } from '../hooks/stop.mjs';
 import {
   claimSessionNote,
+  classifyVerboseRunner,
   compressText,
   extractExecutionOutcome,
   isBoundedPrint,
+  isVerboseRunnerCommand,
   NOTE_TEXT,
   removeSessionSidecars,
   runPostToolCompression,
   SECTION_HEADER_RE,
   sessionSidecarDir,
   sidecarHash,
+  unwrapCommand,
 } from '../lib/compressor.mjs';
+import { boundVerifyOutput } from '../lib/ledger.mjs';
 import {
   analyzeAntigravityTranscript,
   antigravityHome,
@@ -2419,6 +2423,175 @@ describe('v2.0.2 — Section-aware output compression, Slim Docs reachability (U
       rmSync(join(repo, 'docs', 'knowledge', 'orphan.md'));
       const cleanReport = checkMarkdownRefs(repo);
       assert.equal(cleanReport.ok, true, `Expected 0 findings once all public guides are reachable, got ${JSON.stringify(cleanReport.findings)}`);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Test/build runner 1-line PASS summary, failure stack frames, foundry run CLI, opt-in PreToolUse wrapper, and ledger verify bounds', () => {
+  it('classifies pure test/build runners while excluding pipes, chains, verbose flags, and inspection commands', () => {
+    assert.equal(classifyVerboseRunner('node --test'), 'test');
+    assert.equal(classifyVerboseRunner('node --test tests/foo.test.mjs'), 'test');
+    assert.equal(classifyVerboseRunner('npm test'), 'test');
+    assert.equal(classifyVerboseRunner('pytest tests/'), 'test');
+    assert.equal(classifyVerboseRunner('cargo test'), 'test');
+    assert.equal(classifyVerboseRunner('go test ./...'), 'test');
+    assert.equal(classifyVerboseRunner('npm run build'), 'build');
+    assert.equal(classifyVerboseRunner('tsc --noEmit'), 'build');
+
+    // Exclusions: pipes, chains, verbose flags, inspection commands
+    assert.equal(isVerboseRunnerCommand('node --test | tail -n 20'), false);
+    assert.equal(isVerboseRunnerCommand('node --test && git status'), false);
+    assert.equal(isVerboseRunnerCommand('pytest -v tests/'), false);
+    assert.equal(isVerboseRunnerCommand('cargo test -- --nocapture'), false);
+    assert.equal(isVerboseRunnerCommand('node --test --reporter=spec'), false);
+    assert.equal(isVerboseRunnerCommand('git diff'), false);
+    assert.equal(isVerboseRunnerCommand('ls -la'), false);
+    assert.equal(isVerboseRunnerCommand('node -e "console.log(1)"'), false);
+
+    // unwrapCommand recovers original command from `foundry run --`
+    assert.equal(unwrapCommand('node "/path/to/bin/foundry.mjs" run -- node --test tests/a.test.mjs'), 'node --test tests/a.test.mjs');
+    assert.equal(unwrapCommand('foundry run -- npm test'), 'npm test');
+  });
+
+  it('compresses clean passing test runs to 1 explanatory line without sidecar CTA, guards 0-test runs, and preserves warnings and failure stack frames', () => {
+    const sid = 'test-runner-comp-1';
+    try {
+      // 1. Clean TAP pass (<4k chars, previously 0% savings) -> 1 line, no "Read with offset" CTA
+      const tapLines = ['TAP version 13'];
+      for (let i = 1; i <= 40; i++) tapLines.push(`ok ${i} - suite/mod-${i}.test.mjs > case ${i} (12ms)`);
+      tapLines.push('1..40', '# tests 40', '# pass 40', '# fail 0', '# duration_ms 1420.5');
+      const tapOut = tapLines.join('\n');
+      const tapComp = compressText(tapOut, { command: 'node --test', exitCode: 0, sessionId: sid });
+      assert.equal(tapComp.split('\n').length, 1);
+      assert.match(tapComp, /^\[foundry hook: PASS — node --test \(\d+ lines: 40 tests, 40 passed, 0 failed, 1\.4s, 0 warnings\)\]$/);
+      assert.doesNotMatch(tapComp, /Read with offset/);
+
+      // 2. Zero-test guard: exit 0 with `# tests 0` / `# pass 0` must NOT collapse to PASS
+      const emptyTap = ['TAP version 13', ...Array.from({ length: 15 }, (_, i) => `# note ${i}`), '# tests 0', '# pass 0', '# fail 0'].join('\n');
+      const emptyComp = compressText(emptyTap, { command: 'node --test', exitCode: 0, sessionId: sid });
+      assert.doesNotMatch(emptyComp, /\[foundry hook: PASS/);
+
+      // 3. Passing run with a warning must NOT collapse to clean PASS
+      const warnTap = ['TAP version 13', ...Array.from({ length: 20 }, (_, i) => `ok ${i + 1} - case ${i + 1}`), 'WARN: deprecated API', '# tests 20', '# pass 20', '# fail 0'].join('\n');
+      const warnComp = compressText(warnTap, { command: 'node --test', exitCode: 0, sessionId: sid });
+      assert.doesNotMatch(warnComp, /\[foundry hook: PASS/);
+      assert.match(warnComp, /WARN: deprecated API/);
+
+      // 4. Passing run matching prompt relevanceTokens must NOT hide that line
+      const relComp = compressText(tapOut, { command: 'node --test', exitCode: 0, sessionId: sid, relevanceTokens: ['mod-17'] });
+      assert.doesNotMatch(relComp, /\[foundry hook: PASS/);
+      assert.match(relComp, /mod-17/);
+
+      // 5. Large failing run (>=12k chars) preserves `not ok` header + error + stack frames with L<n> offsets
+      const failLines = ['TAP version 13'];
+      for (let i = 1; i <= 260; i++) {
+        if (i === 130) {
+          failLines.push('not ok 130 - suite/auth.test.mjs > rejects expired token');
+          failLines.push('  ---');
+          failLines.push('  error: AssertionError [ERR_ASSERTION]: Expected 401, got 200');
+          failLines.push('  stack: |-');
+          failLines.push('    at TestContext.<anonymous> (file:///repo/tests/auth.test.mjs:42:10)');
+          failLines.push('    at Test.runInAsyncScope (node:async_hooks:206:9)');
+          failLines.push('  ...');
+        } else {
+          failLines.push(`ok ${i} - suite/module-${i}.test.mjs > handles case ${i} (14ms)`);
+        }
+      }
+      failLines.push('1..260', '# tests 260', '# pass 259', '# fail 1');
+      const failRaw = failLines.join('\n');
+      assert.ok(failRaw.length >= 12000);
+      const failDigest = compressText(failRaw, { command: 'node --test', exitCode: 1, sessionId: sid });
+      assert.match(failDigest, /not ok 130 - suite\/auth\.test\.mjs/);
+      assert.match(failDigest, /Expected 401, got 200/);
+      assert.match(failDigest, /at TestContext\.<anonymous> \(file:\/\/\/repo\/tests\/auth\.test\.mjs:42:10\)/);
+      assert.ok(failDigest.length < failRaw.length * 0.25);
+    } finally {
+      removeSessionSidecars(sid);
+    }
+  });
+
+  it('executes `foundry run -- <cmd>` with 1-line PASS, preserves failing exit code + frames, and supports opt-in PreToolUse wrapping', () => {
+    const repo = makeTempDir('foundry-run-wrap-');
+    try {
+      initGitRepo(repo);
+      writeFileSync(
+        join(repo, 'pass.test.mjs'),
+        `import { test } from 'node:test';\nimport assert from 'node:assert/strict';\n` +
+          Array.from({ length: 20 }, (_, i) => `test('case ${i + 1}', () => assert.equal(${i + 1}, ${i + 1}));`).join('\n') +
+          '\n'
+      );
+      writeFileSync(
+        join(repo, 'fail.test.mjs'),
+        `import { test } from 'node:test';\nimport assert from 'node:assert/strict';\n` +
+          Array.from({ length: 10 }, (_, i) => `test('ok ${i + 1}', () => assert.equal(1, 1));`).join('\n') +
+          `\ntest('broken case', () => assert.equal(200, 401));\n`
+      );
+
+      // 1. `foundry run -- node --test pass.test.mjs` returns exit 0 and 1-line PASS
+      const passRes = executeCli(['run', '--', 'node', '--test', 'pass.test.mjs'], repo);
+      assert.equal(passRes.exitCode, 0);
+      assert.equal(passRes.rawOutput.split('\n').length, 1);
+      assert.match(passRes.rawOutput, /^\[foundry hook: PASS — node --test pass\.test\.mjs \(/);
+
+      // 2. `foundry run -- node --test fail.test.mjs` preserves non-zero exit code and failure detail
+      const failRes = executeCli(['run', '--', 'node', '--test', 'fail.test.mjs'], repo);
+      assert.notEqual(failRes.exitCode, 0);
+      assert.match(failRes.rawOutput, /broken case|ERR_ASSERTION|200|401/);
+
+      // 3. Opt-in PreToolUse rewrite in Claude Code via `.foundry.json` (`wrap_test_runners: true`)
+      writeFileSync(join(repo, '.foundry.json'), JSON.stringify({ wrap_test_runners: true }));
+      const hookOut = execFileSync(process.execPath, [join(process.cwd(), 'hooks', 'pre-tool.mjs'), 'claude'], {
+        cwd: repo,
+        input: JSON.stringify({
+          hook_event_name: 'PreToolUse',
+          cwd: repo,
+          tool_name: 'Bash',
+          tool_input: { command: 'node --test pass.test.mjs', description: 'Run pass suite' },
+        }),
+        encoding: 'utf8',
+      });
+      const parsed = JSON.parse(hookOut);
+      assert.equal(parsed.hookSpecificOutput?.permissionDecision, 'allow');
+      assert.equal(parsed.hookSpecificOutput?.updatedInput?.description, 'Run pass suite');
+      assert.match(parsed.hookSpecificOutput?.updatedInput?.command, /bin\/foundry\.mjs" run -- node --test pass\.test\.mjs$/);
+
+      // 4. Non-runner command (`git status`) is NOT rewritten even when opt-in is enabled
+      const gitHookOut = execFileSync(process.execPath, [join(process.cwd(), 'hooks', 'pre-tool.mjs'), 'claude'], {
+        cwd: repo,
+        input: JSON.stringify({
+          hook_event_name: 'PreToolUse',
+          cwd: repo,
+          tool_name: 'Bash',
+          tool_input: { command: 'git status' },
+        }),
+        encoding: 'utf8',
+      });
+      assert.equal(gitHookOut.trim(), '');
+
+      // 5. boundVerifyOutput preserves early failure anchor even when followed by >4k noise
+      const earlyFail = [
+        'not ok 1 - early failure',
+        '  error: AssertionError: expected true to be false',
+        '  at file:///repo/early.test.mjs:10:5',
+        ...Array.from({ length: 120 }, (_, i) => `ok ${i + 2} - noisy passing test number ${i + 2} padding padding padding`),
+        'FINAL_TAIL_LINE',
+      ].join('\n');
+      const bounded = boundVerifyOutput(earlyFail, 2000);
+      assert.match(bounded, /not ok 1 - early failure/);
+      assert.match(bounded, /AssertionError: expected true to be false/);
+      assert.match(bounded, /FINAL_TAIL_LINE$/);
+      assert.ok(bounded.length <= 2100);
+
+      // 6. Passing `foundry verify --baseline` omits stdout/stderr on ok steps
+      execFileSync('git', ['add', 'pass.test.mjs'], { cwd: repo, stdio: 'ignore' });
+      execFileSync('git', ['commit', '-m', 'add pass test'], { cwd: repo, stdio: 'ignore' });
+      const baseOk = executeCli(['verify', '--baseline', '--verify', 'node --test pass.test.mjs'], repo);
+      assert.equal(baseOk.exitCode, 0);
+      assert.equal(baseOk.payload.baseline.steps[0].ok, true);
+      assert.equal('stdout' in baseOk.payload.baseline.steps[0], false);
+      assert.equal('stderr' in baseOk.payload.baseline.steps[0], false);
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }

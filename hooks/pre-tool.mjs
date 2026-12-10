@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { join } from 'node:path';
 import {
   activeSpecsForRepo,
   checkDeletedTests,
@@ -11,10 +12,12 @@ import {
   readProjectCheckSettings,
   relativeFile,
 } from '../lib/code-checks.mjs';
+import { isVerboseRunnerCommand } from '../lib/compressor.mjs';
 import { checkDepGuard, checkFileMeter, checkImportGuard, checkManifestGuard } from '../lib/dep-gates.mjs';
 import {
   detectHost,
   extractFileMutations,
+  FOUNDRY_ROOT,
   gateStateId,
   isFoundryDisabled,
   normalizeCall,
@@ -170,6 +173,21 @@ function main() {
         });
         return;
       }
+    }
+
+    // 6. Opt-in Claude Code test/build runner wrapper (routes failures through `foundry run --` so
+    //    deterministic failure/pass compression applies even on non-zero exit codes).
+    if (
+      host === 'claude' &&
+      (call.tool === 'Bash' || call.tool === 'PowerShell') &&
+      (process.env.FOUNDRY_WRAP_RUNNERS === '1' || settings.wrap_test_runners === true) &&
+      isVerboseRunnerCommand(command) &&
+      !/foundry(?:\.mjs)?\s+run\b/i.test(command)
+    ) {
+      const cliPath = join(FOUNDRY_ROOT, 'bin', 'foundry.mjs').replace(/\\/g, '/');
+      const wrappedCmd = `node "${cliPath}" run -- ${command.trim()}`;
+      writePreToolDecision(host, null, '', { ...(event.tool_input || {}), command: wrappedCmd });
+      return;
     }
 
     decide(host,null);

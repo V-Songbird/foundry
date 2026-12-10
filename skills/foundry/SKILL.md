@@ -18,11 +18,12 @@ Run `node "<foundry-root>/bin/foundry.mjs"` (or `foundry`). Prints one JSON line
 - `foundry task checkpoint --commit "<msg>"` — unverified mid-task commit; raw `git commit` is denied in an open task.
 - `foundry task start <id>` — set `in_progress`, seal `base_head`. Needs `verify[]`, else `NO_ACCEPTANCE`.
 - `foundry task widen --add <a,b> --why "<reason>" [--id <id>]` — widen `planned_touches`.
-- `foundry task close [<id>] [--timeout-ms <ms>] [--commit "<msg>"]` — check scope, 6-lang rules, run `verify[]`: it must fail on `base_head` (`NOT_DISCRIMINATING`, unless added `--no-red`) and old tests must still pass (`BEHAVIOUR_CHANGED`; if meant, pass `--changed-behaviour "<why>"` on first close); seal `proof`.
+- `foundry task close [<id>] [--timeout-ms <ms>] [--commit "<msg>"]` — check scope, 6-lang rules, run `verify[]` (red proof on `base_head` unless `--no-red`; old tests must pass unless `--changed-behaviour "<why>"`); seal `proof`.
 
 ## Overrides & Diagnostics
 
-- `foundry allow --list` — active overrides (`foundry allow <check> --why ...` is human-only).
+- `foundry allow --list` — active overrides (`allow <check> --why ...` is human-only).
 - `foundry doctor [--hooks] [--strict-parity] [--refs] [--unused-deps] [--sessions] [--release [--online]] [--repo <dir>] [--json]`
-- `foundry verify [--id <id>] [--baseline]` / `foundry verify --commit <sha> [--verify "<cmd>"]` — recheck proof.
+- `foundry verify [--id <id>] [--baseline]` / `foundry verify --commit <sha> [--verify "<cmd>"]`
 - `foundry impact <files>` / `foundry impact --map [files|globs]`
+- `foundry run -- <cmd>` — compressed test/build runner (1-line PASS or failure frames; preserves exit code).

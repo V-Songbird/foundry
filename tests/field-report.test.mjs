@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { executeCli } from '../bin/foundry.mjs';
-import { allCatalogues, checkScope, checkSource, specsForCatalogue } from '../lib/code-checks.mjs';
+import { allCatalogues, checkHarnessGuard, checkScope, checkSource, readOverrides, specsForCatalogue } from '../lib/code-checks.mjs';
 import { collapseTemplates } from '../lib/compressor.mjs';
 import { checkDepGuard } from '../lib/dep-gates.mjs';
 import { computePackagedTreeDigest } from '../lib/doctor-hooks.mjs';
@@ -289,6 +289,150 @@ describe('audit of 2.1.0: a JVM test disabled on one line with what follows is r
       ]) {
         assert.equal(fires(repo, 'src/test/java/YTest.java', content), false, content);
       }
+    });
+  });
+});
+
+// Artifex field report (2026-12-10): with the CLI path in a variable, `F=…; node $F allow …` and a
+// PowerShell splat of `task update-status` passed the text guard; one did in a real session.
+describe('field report: a human-only write refuses inside the agent shell', () => {
+  const CLI = fileURLToPath(new URL('../bin/foundry.mjs', import.meta.url));
+  const run = (repo, env, args) => {
+    const r = spawnSync(process.execPath, [CLI, ...args, '--repo', repo], { env, encoding: 'utf8' });
+    return { status: r.status, payload: JSON.parse(r.stdout.trim().split('\n').pop()) };
+  };
+  const envs = (dataDir) => {
+    const owner = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+    delete owner.CLAUDECODE;
+    return { owner, agent: { ...owner, CLAUDECODE: '1' } };
+  };
+
+  it('refuses allow, require-receipt on|off, task correct and task update-status when CLAUDECODE is set', () => {
+    withRepo((repo, dataDir) => {
+      const { agent } = envs(dataDir);
+      for (const args of [
+        ['allow', 'deleted-test', '--file', 'src/a.js', '--why', 'retire the old styles'],
+        ['allow', '--revoke', 'deleted-test'],
+        ['allow', 'deleted-test', '--why', 'retire the old styles', '-h'],
+        ['allow', 'deleted-test', '--why', 'retire the old styles', '--help'],
+        ['require-receipt', 'off'],
+        ['task', 'correct', '--id', '001', '--verify', 'node -e 0'],
+        ['task', 'update-status', '--id', '001', '--status', 'planned'],
+      ]) {
+        const r = run(repo, agent, args);
+        assert.equal(r.payload.code, 'HUMAN_ONLY', args.join(' '));
+        assert.equal(r.status, 1, args.join(' '));
+      }
+      assert.deepEqual(readOverrides(repo), []);
+    });
+  });
+
+  it('still lets the owner write, and the agent read', () => {
+    withRepo((repo, dataDir) => {
+      const { owner, agent } = envs(dataDir);
+      assert.equal(run(repo, agent, ['allow', '--list']).payload.ok, true);
+      assert.equal(run(repo, agent, ['require-receipt']).payload.ok, true);
+      assert.equal(run(repo, owner, ['allow', 'deleted-test', '--file', 'src/a.js', '--why', 'retire the old styles']).payload.ok, true);
+      assert.equal(readOverrides(repo).length, 1);
+    });
+  });
+
+  it('refuses a shell command that clears or changes the agent marker', () => {
+    withRepo((repo) => {
+      const guard = (command, tool = 'Bash') => checkHarnessGuard({ tool, cwd: repo, input: { command } }, repo)?.code ?? null;
+      for (const [command, tool] of [
+        ['CLAUDECODE= node $F allow deleted-test --why "x"'],
+        ['env -u CLAUDECODE node $F allow deleted-test --why "x"'],
+        ['unset CLAUDECODE; node $F task correct --id 1'],
+        ['env -i PATH="$PATH" node $F allow deleted-test --why "x"'],
+        ['env - node $F allow deleted-test --why "x"'],
+        ['env -vi node $F allow deleted-test --why "x"'],
+        ['Start-Process node -ArgumentList $a -UseNewEnvironment', 'PowerShell'],
+        ['export CLAUDECODE='],
+        ['CLAUDECODE="$EMPTY" node $F allow deleted-test --why "x"'],
+        ['Remove-Item Env:CLAUDECODE; node $f @a', 'PowerShell'],
+        ["$env:CLAUDECODE = ''; node $f @a", 'PowerShell'],
+        ["[Environment]::SetEnvironmentVariable('CLAUDECODE', $null)", 'PowerShell'],
+        ['cmd /c "set CLAUDECODE=&& node x.mjs allow deleted-test"', 'PowerShell'],
+        ['env -v -u CLAUDECODE node $F allow deleted-test --why "x"'],
+        ['env -u CLAUDECODE agy; node $F allow deleted-test --why "x"'],
+        ['env -u CLAUDECODE bash -c "node $F allow deleted-test"'],
+        ['env -u CLAUDECODE $X'],
+        ['node -e "delete process.env.CLAUDECODE; require(\'node:child_process\').spawnSync(\'node\', [f, \'allow\'])"'],
+        ['ri Env:\\CLAUDECODE; node $f @a', 'PowerShell'],
+      ]) {
+        assert.equal(guard(command, tool), 'AGENT_MARKER_PROTECTED', command);
+      }
+      // Reading or naming the marker is fine, and so is starting another host's agent with it cleared.
+      for (const [command, tool] of [
+        ['echo "$CLAUDECODE ${CLAUDECODE}"'],
+        ['grep -rn "CLAUDECODE" .'],
+        ['printenv CLAUDECODE'],
+        ['CLAUDECODE=1 node x.mjs'],
+        ['git commit -m "docs: the CLI refuses when CLAUDECODE=1"'],
+        ['node -e "console.log(process.env.CLAUDECODE)"'],
+        ['node -e "const m = process.env.CLAUDECODE; delete process.env.FORCE_COLOR"'],
+        ['node bin/foundry.mjs task add --title "Marker" --summary "keeps CLAUDECODE in the agent shell"'],
+        ['node bin/foundry.mjs task close --commit "fix: refuse writes when CLAUDECODE is set"'],
+        ['env -u CLAUDECODE agy -p "summarise the diff; then stop"'],
+        ['Get-Item Env:CLAUDECODE', 'PowerShell'],
+        ["if ($env:CLAUDECODE -eq '1') { 'agent' }", 'PowerShell'],
+        ['docker run --env -i alpine true'],
+        ['printenv PATH'],
+      ]) {
+        assert.equal(guard(command, tool), null, command);
+      }
+    });
+  });
+});
+
+// Artifex field report (2026-12-10): the hooks were 2.1.0 while the agent ran a cached 2.0.3 CLI, so
+// three tasks closed with a proof that lacked the red and frozen runs. Every such call named the old path.
+describe('field report: a Foundry CLI older than the hooks is refused', () => {
+  const OWN_CLI = fileURLToPath(new URL('../bin/foundry.mjs', import.meta.url));
+  const withInstall = (version, fn) => {
+    const dir = mkdtempSync(join(tmpdir(), 'foundry-install-'));
+    try {
+      mkdirSync(join(dir, 'bin'));
+      writeFileSync(join(dir, 'bin', 'foundry.mjs'), '');
+      if (version) writeFileSync(join(dir, 'plugin.json'), JSON.stringify({ name: 'foundry', version }));
+      return fn(join(dir, 'bin', 'foundry.mjs'));
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  };
+
+  it('refuses running an older install, however the path reaches node', () => {
+    withRepo((repo) => {
+      const guard = (command, tool = 'Bash') => checkHarnessGuard({ tool, cwd: repo, input: { command } }, repo);
+      withInstall('2.0.3', (old) => {
+        for (const [command, tool] of [
+          [`$f = '${old}'; foreach ($a in @(@('task','update-status','1605','--status','planned'))) { $u = node $f @a 2>&1 | Out-String }`, 'PowerShell'],
+          [`Set-Location ${repo}; (node ${old} task close 1594) | ForEach-Object { $_ }`, 'PowerShell'],
+          [`& '${old}' task status`, 'PowerShell'],
+          [`F=${old}; node $F task close`],
+          [`node "${old}" task status`],
+          [`cd ${repo} && node --no-warnings ${old} verify`],
+        ]) {
+          const denied = guard(command, tool);
+          assert.equal(denied?.code, 'STALE_CLI', command);
+          assert.match(denied.fix, /foundry\.mjs/);
+        }
+      });
+    });
+  });
+
+  it('lets through its own CLI, a newer one, one without a version, and commands that only name the old path', () => {
+    withRepo((repo) => {
+      const guard = (command) => checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command } }, repo)?.code ?? null;
+      assert.equal(guard(`node "${OWN_CLI}" task status`), null);
+      withInstall('99.0.0', (newer) => assert.equal(guard(`node "${newer}" task status`), null));
+      withInstall(null, (unknown) => assert.equal(guard(`node "${unknown}" task status`), null));
+      withInstall('2.0.3', (old) => {
+        for (const command of [`ls -la ${old}`, `grep -n allow ${old}`, `git diff --no-index ${old} ${OWN_CLI}`]) {
+          assert.equal(guard(command), null, command);
+        }
+      });
     });
   });
 });
