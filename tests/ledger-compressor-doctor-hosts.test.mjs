@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { executeCli } from '../bin/foundry.mjs';
 import { evaluateStopGate } from '../hooks/stop.mjs';
@@ -44,6 +44,7 @@ import {
   resolveLedgerRoot,
   resolveTaskTargetRoot,
   resolveVerifyTimeoutMs,
+  runBoundedVerifyCommand,
   writeEntries,
 } from '../lib/ledger.mjs';
 import { checkDeletedTests, readProjectCheckSettings } from '../lib/code-checks.mjs';
@@ -647,6 +648,37 @@ describe('Task 101 — Lazy baseline verify cache (detached worktree when dirty,
       else process.env.FOUNDRY_VERIFY_TIMEOUT_MS = prevTimeout;
       rmSync(repo, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
       rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+});
+
+describe('Task 130 — a verify[] timeout ends the run on Windows', () => {
+  // Stock Windows has no pwsh; only Node and System32 are on PATH here.
+  it('ends a timed-out verify command at the deadline and kills its process tree', { skip: process.platform !== 'win32' }, () => {
+    const dir = makeTempDir('foundry-130-');
+    const prevPath = process.env.PATH;
+    let pid = 0;
+    try {
+      writeFileSync(join(dir, 'hang.mjs'), "import { writeFileSync } from 'node:fs';\nwriteFileSync('pid.txt', String(process.pid));\nsetTimeout(() => {}, 20000);\n");
+      process.env.PATH = [dirname(process.execPath), join(process.env.SystemRoot || 'C:\\Windows', 'System32')].join(';');
+      const started = Date.now();
+      const run = runBoundedVerifyCommand('node hang.mjs', dir, 3000);
+      const elapsed = Date.now() - started;
+      pid = Number(readFileSync(join(dir, 'pid.txt'), 'utf8'));
+      assert.equal(run.timed_out, true);
+      assert.equal(run.ok, false);
+      assert.equal(run.exit_code, 124);
+      assert.equal(run.timeout_ms, 3000);
+      assert.ok(elapsed < 10000, `returned after ${elapsed} ms`);
+      assert.throws(() => process.kill(pid, 0), 'the hung grandchild is still alive');
+    } finally {
+      process.env.PATH = prevPath;
+      try {
+        if (pid) process.kill(pid);
+        rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      } catch {
+        /* a leaked grandchild may still hold the folder; the assertion above reports it */
+      }
     }
   });
 });
