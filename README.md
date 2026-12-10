@@ -94,7 +94,7 @@ Settings made for 1.x plugins are not read. Use `FOUNDRY_*` environment variable
 
 ## CLI reference
 
-Run `node <foundry-root>/bin/foundry.mjs` (or `foundry` when linked on `PATH`). All commands emit compact single-line JSON:
+Run `node <foundry-root>/bin/foundry.mjs` (or `foundry` when linked on `PATH`). All commands emit compact single-line JSON. Each answer, and each refusal from the hooks, also says which Foundry gave it (`identity`: its version, the command that runs it, its state folder and the project it read), and a suggested `foundry allow` comes as one line per file that can be pasted as is:
 
 | Command | Purpose |
 | --- | --- |

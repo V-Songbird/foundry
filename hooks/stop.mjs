@@ -4,10 +4,12 @@ import { pathToFileURL } from 'node:url';
 import { checkLiveScope, collectOverridesForAudit } from '../lib/code-checks.mjs';
 import {
   detectHost,
+  foundryIdentity,
   isFoundryDisabled,
   readStdinJson,
   readTailLines,
   resolveProjectRoot,
+  runnableFix,
   writeStopDecision,
 } from '../lib/host-adapter.mjs';
 import { evaluateTaskVerification, openTask, writeTaskProof } from '../lib/ledger.mjs';
@@ -204,7 +206,10 @@ function main() {
   const host = detectHost(process.argv[2], event);
   try {
     const decision = evaluateStopGate(host, event);
-    writeStopDecision(host, decision);
+    writeStopDecision(
+      host,
+      decision && { ...decision, fix: runnableFix(decision.fix), identity: foundryIdentity(resolveProjectRoot(event, host)) }
+    );
   } catch {
     writeStopDecision(host, null);
   }

@@ -18,12 +18,14 @@ import {
   detectHost,
   extractFileMutations,
   FOUNDRY_ROOT,
+  foundryIdentity,
   gateStateId,
   isFoundryDisabled,
   normalizeCall,
   readSessionState,
   readStdinPayload,
   resolveProjectRoot,
+  runnableFix,
   writePreToolDecision,
   writeSessionState,
 } from '../lib/host-adapter.mjs';
@@ -37,9 +39,11 @@ const HARNESS_RAW_FALLBACK_RE =
 // A hook can only refuse a whole tool call, so a block on one part of a chained command stops
 // every part. Say so, or the agent assumes the earlier parts ran.
 let chained = false;
+let identityRoot = null;
 function decide(host, denial) {
-  const note = chained && denial && typeof denial === 'object';
-  writePreToolDecision(host, note ? { ...denial, note: 'No part of this command ran: a block refuses the whole call.' } : denial);
+  if (!denial || typeof denial !== 'object') return writePreToolDecision(host, denial);
+  const note = chained ? { note: 'No part of this command ran: a block refuses the whole call.' } : {};
+  writePreToolDecision(host, { ...denial, fix: runnableFix(denial.fix), ...note, identity: foundryIdentity(identityRoot) });
 }
 
 function main() {
@@ -60,6 +64,7 @@ function main() {
   }
   try {
     const root = resolveProjectRoot(event, host);
+    identityRoot = root;
     if (isFoundryDisabled(root)) {
       decide(host,null);
       return;

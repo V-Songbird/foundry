@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { executeCli } from '../bin/foundry.mjs';
-import { allCatalogues, checkHarnessGuard, checkScope, checkSource, readOverrides, specsForCatalogue } from '../lib/code-checks.mjs';
+import { allCatalogues, checkDeletedTests, checkHarnessGuard, checkScope, checkSource, readOverrides, specsForCatalogue } from '../lib/code-checks.mjs';
 import { collapseTemplates } from '../lib/compressor.mjs';
 import { checkDepGuard } from '../lib/dep-gates.mjs';
 import { computePackagedTreeDigest } from '../lib/doctor-hooks.mjs';
@@ -495,6 +495,86 @@ describe('field report: a Foundry CLI older than the hooks is refused', () => {
           assert.equal(guard(command), null, command);
         }
       });
+    });
+  });
+});
+
+// Artifex field report (2026-12-10): a deny suggested a bare `foundry allow` for the first file only and
+// no --repo, so six of the owner's seven pastes landed in the wrong repo or an older CLI's store.
+describe('field report: a refusal names the running Foundry and a runnable allow line', () => {
+  const CLI = fileURLToPath(new URL('../bin/foundry.mjs', import.meta.url));
+  const HOOKS = fileURLToPath(new URL('../hooks/', import.meta.url));
+  const VERSION = JSON.parse(readFileSync(new URL('../plugin.json', import.meta.url), 'utf8')).version;
+  const slash = (p) => p.replace(/\\/g, '/');
+  const same = (a, b) => assert.equal(slash(a).toLowerCase(), slash(b).toLowerCase());
+  const hookEnv = (repo, dataDir) => ({ ...process.env, FOUNDRY_PLUGIN_DATA: dataDir, CLAUDE_PROJECT_DIR: repo });
+
+  it('suggests one allow line per deleted test file, with the running CLI and --repo', () => {
+    withRepo((repo) => {
+      mkdirSync(join(repo, 'tests'));
+      writeFileSync(join(repo, 'tests', 'a.test.js'), "it('a', () => {});\n");
+      writeFileSync(join(repo, 'tests', 'b.test.js'), "it('b', () => {});\n");
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'tests'], { cwd: repo });
+      const patch = '*** Begin Patch\n*** Delete File: tests/a.test.js\n*** Delete File: tests/b.test.js\n*** End Patch\n';
+      const hit = checkDeletedTests({ root: repo, call: { tool: 'apply_patch', cwd: repo, input: { patch } } });
+      assert.equal(hit.fires, true);
+      for (const file of ['tests/a.test.js', 'tests/b.test.js']) {
+        assert.ok(hit.fix.includes(`node "${slash(CLI)}" allow deleted-test --repo "${slash(repo)}" --file "${file}"`), hit.fix);
+      }
+    });
+  });
+
+  it('names the running CLI, version, state folder and ledger in every CLI answer', () => {
+    withRepo((repo, dataDir) => {
+      for (const args of [['task', 'status'], ['task', 'show', '999']]) {
+        const r = spawnSync(process.execPath, [CLI, ...args, '--repo', repo], { env: hookEnv(repo, dataDir), encoding: 'utf8' });
+        const { identity } = JSON.parse(r.stdout);
+        assert.equal(identity?.version, VERSION, args.join(' '));
+        assert.equal(identity.cli, `node "${slash(CLI)}"`);
+        same(identity.state, realpathSync.native(dataDir));
+        same(identity.ledger_root, realpathSync.native(repo));
+      }
+    });
+  });
+
+  it('names the running Foundry in a hook refusal and gives its fix the running CLI', () => {
+    withRepo((repo, dataDir) => {
+      const event = {
+        hook_event_name: 'PreToolUse',
+        session_id: 'kf1',
+        cwd: repo,
+        tool_name: 'Bash',
+        tool_input: { command: 'foundry allow skipped-test --why "self pardon here"' },
+      };
+      const out = execFileSync(process.execPath, [join(HOOKS, 'pre-tool.mjs'), 'claude'], {
+        cwd: repo,
+        env: hookEnv(repo, dataDir),
+        encoding: 'utf8',
+        input: JSON.stringify(event),
+      });
+      const reason = JSON.parse(JSON.parse(out).hookSpecificOutput.permissionDecisionReason);
+      assert.equal(reason.code, 'AGENT_OVERRIDE_BLOCKED');
+      assert.equal(reason.identity?.version, VERSION);
+      assert.ok(reason.fix.includes(`node "${slash(CLI)}" allow`), reason.fix);
+    });
+  });
+
+  it('names the running Foundry when the stop gate blocks', () => {
+    withRepo((repo, dataDir) => {
+      executeCli(['task', 'add', '--title', 'Open', '--touches', 'src/a.js', '--verify', 'node -e 0', '--no-red', 'fixture only'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'src', 'a.js'), 'export const a = 2;\n');
+      const out = execFileSync(process.execPath, [join(HOOKS, 'stop.mjs'), 'claude'], {
+        cwd: repo,
+        env: hookEnv(repo, dataDir),
+        encoding: 'utf8',
+        input: JSON.stringify({ cwd: repo, last_assistant_message: 'Done.' }),
+      });
+      const reason = JSON.parse(JSON.parse(out).reason);
+      assert.equal(reason.code, 'OPEN_TASK_UNCLOSED');
+      assert.equal(reason.identity?.version, VERSION);
+      assert.ok(reason.fix.includes(`node "${slash(CLI)}" task close`), reason.fix);
     });
   });
 });

@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { checkLiveScope, collectOverridesForAudit, liveCodeChecks, readOverrides, receiptRequired, recordOverride, revokeOverride, setReceiptRequired } from '../lib/code-checks.mjs';
 import { compressText } from '../lib/compressor.mjs';
 import { computeImpact, computeImpactMap, runDoctor } from '../lib/doctor.mjs';
-import { FOUNDRY_ROOT, resolveProjectRoot } from '../lib/host-adapter.mjs';
+import { FOUNDRY_CLI, FOUNDRY_ROOT, foundryIdentity, resolveProjectRoot } from '../lib/host-adapter.mjs';
 import {
   evaluateBaselineVerification,
   evaluateTaskVerification,
@@ -357,42 +357,51 @@ function humanOnlyWrite(argv) {
 }
 
 function main() {
+  const argv = process.argv.slice(2);
+  // Every answer names the Foundry that gave it, so a stale CLI or another state folder shows at once.
+  const write = (obj) => {
+    let identity;
+    try {
+      const flags = parseCliArgs(argv);
+      const cwd = flags.cwd ? resolve(String(flags.cwd)) : process.cwd();
+      identity = foundryIdentity(flags.repo ? resolve(String(flags.repo)) : resolveProjectRoot({ cwd }, 'claude'));
+    } catch {
+      identity = foundryIdentity();
+    }
+    process.stdout.write(`${JSON.stringify({ ...obj, identity })}\n`);
+  };
   try {
-    if (process.env.CLAUDECODE && humanOnlyWrite(process.argv.slice(2))) {
-      process.stdout.write(
-        `${JSON.stringify({
-          ok: false,
-          code: 'HUMAN_ONLY',
-          error: 'This Foundry command changes what the guards accept, and it is running in the agent\'s shell (CLAUDECODE is set).',
-          fix: `Ask the user to run it in their own terminal with node "${join(FOUNDRY_ROOT, 'bin', 'foundry.mjs')}".`,
-        })}\n`
-      );
+    if (process.env.CLAUDECODE && humanOnlyWrite(argv)) {
+      write({
+        ok: false,
+        code: 'HUMAN_ONLY',
+        error: 'This Foundry command changes what the guards accept, and it is running in the agent\'s shell (CLAUDECODE is set).',
+        fix: `Ask the user to run it in their own terminal with ${FOUNDRY_CLI}.`,
+      });
       process.exitCode = 1;
       return;
     }
-    const { exitCode, payload, rawOutput } = executeCli(process.argv.slice(2));
+    const { exitCode, payload, rawOutput } = executeCli(argv);
     if (typeof rawOutput === 'string') {
       if (rawOutput.length > 0) {
         process.stdout.write(rawOutput.endsWith('\n') ? rawOutput : `${rawOutput}\n`);
       }
     } else {
-      process.stdout.write(`${JSON.stringify(payload)}\n`);
+      write(payload);
     }
     process.exitCode = exitCode;
   } catch (err) {
     const isUsage = err?.code === 'USAGE_ERROR' || /^Unknown task subcommand/.test(String(err?.message || ''));
-    process.stdout.write(
-      `${JSON.stringify({
-        ok: false,
-        code: isUsage ? 'USAGE_ERROR' : err?.code || 'FOUNDRY_ERROR',
-        error: err?.message || String(err),
-        ...(err?.command !== undefined ? { command: err.command } : {}),
-        ...(err?.exit_code !== undefined ? { exit_code: err.exit_code } : {}),
-        ...(err?.timed_out !== undefined ? { timed_out: err.timed_out } : {}),
-        ...(err?.stdout !== undefined ? { stdout: err.stdout } : {}),
-        ...(err?.stderr !== undefined ? { stderr: err.stderr } : {}),
-      })}\n`
-    );
+    write({
+      ok: false,
+      code: isUsage ? 'USAGE_ERROR' : err?.code || 'FOUNDRY_ERROR',
+      error: err?.message || String(err),
+      ...(err?.command !== undefined ? { command: err.command } : {}),
+      ...(err?.exit_code !== undefined ? { exit_code: err.exit_code } : {}),
+      ...(err?.timed_out !== undefined ? { timed_out: err.timed_out } : {}),
+      ...(err?.stdout !== undefined ? { stdout: err.stdout } : {}),
+      ...(err?.stderr !== undefined ? { stderr: err.stderr } : {}),
+    });
     process.exitCode = isUsage ? 2 : 1;
   }
 }
