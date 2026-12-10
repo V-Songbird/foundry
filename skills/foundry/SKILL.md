@@ -5,7 +5,7 @@ description: Drives the Foundry CLI (`foundry`): ROADMAP.jsonl task ledger, scop
 
 # Foundry CLI
 
-Run `node "<foundry-root>/bin/foundry.mjs"` (or `foundry`). Prints one JSON line.
+Run `node "<foundry-root>/bin/foundry.mjs"` (or `foundry`). Prints one JSON line; `<command> [<sub>] --help` lists its flags.
 
 ## Task Ledger (`ROADMAP.jsonl`)
 
@@ -13,7 +13,7 @@ Run `node "<foundry-root>/bin/foundry.mjs"` (or `foundry`). Prints one JSON line
 - `foundry task pick [--wave <n>] [--limit <n>]` — ready tasks.
 - `foundry task pick-batch [--wave <n>] [--max <n>] [--shared <paths>] [--worktree]` — disjoint batch (or worktrees).
 - `foundry task show <id>` — read one entry.
-- `foundry task add --title "<t>" --touches "a.mjs,b.test.mjs" --verify "node --test" [--wave 1] [--depends "001"] [--summary "<s>"] [--notes "<n>"] [--no-red "<why>"]`
+- `foundry task add --title "<t>" --touches "a.mjs,b.test.mjs" --verify "node --test" [--summary "<s>"] [--no-red "<why>"]`
 - `foundry task annotate --id <id> --notes "<n>"` — append a note (`task correct` is human-only).
 - `foundry task checkpoint --commit "<msg>"` — unverified mid-task commit; raw `git commit` is denied in an open task.
 - `foundry task start <id>` — set `in_progress`, seal `base_head`. Needs `verify[]`, else `NO_ACCEPTANCE`.

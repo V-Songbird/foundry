@@ -18,8 +18,82 @@ import {
   resolveVerifyTimeoutMs,
   runTaskCommand,
   splitVerifySteps,
+  TASK_ALIASES,
+  TASK_HELP,
+  TASK_SUBCOMMANDS,
   verifyCommit,
 } from '../lib/ledger.mjs';
+
+const GLOBAL_FLAGS = {
+  repo: 'repository root (default: from --cwd or the current folder)',
+  cwd: 'working folder',
+  json: 'JSON output (always on)',
+  input: 'JSON payload for task add|correct|annotate|update-status|update-deps',
+};
+const ACCEPTED_ANYWHERE = new Set([...Object.keys(GLOBAL_FLAGS), 'payload', 'help', 'h']);
+
+// One row per command: what --help prints and which flags the CLI accepts.
+const COMMAND_HELP = {
+  task: { usage: 'task <subcommand> [flags]', about: 'Read and change the ROADMAP.jsonl ledger; task --help lists every subcommand.', flags: {} },
+  allow: {
+    usage: 'allow <check> --why "<reason>" [--file <rel>] [--once] [--permanent] | allow --list | allow --revoke <check>',
+    about: 'Record, list or revoke a guard override. Human-only except --list.',
+    flags: {
+      why: 'reason (required to record)',
+      file: 'limit the override to one file or glob',
+      once: 'consumed by its first use',
+      permanent: 'not tied to the active task',
+      list: 'list active overrides',
+      revoke: 'revoke an override',
+      check: 'the check id (or positional)',
+    },
+  },
+  'require-receipt': { usage: 'require-receipt [on|off]', about: 'Read the require-receipt switch; on|off is human-only.', flags: {} },
+  doctor: {
+    usage: 'doctor [--hooks] [--strict-parity] [--refs] [--unused-deps] [--sessions] [--release [--online]]',
+    about: 'Diagnostics.',
+    flags: {
+      hooks: 'hook wiring and version parity',
+      'strict-parity': 'with --hooks: also the installed copies',
+      refs: 'references in docs',
+      'unused-deps': 'declared dependencies nothing imports',
+      sessions: 'recent sessions',
+      release: 'release readiness',
+      online: 'with --release: also check the remote',
+    },
+  },
+  verify: {
+    usage: 'verify [<id>] [--baseline [--refresh]] | verify --commit <sha> [--verify "<cmd>"]',
+    about: 'Live code and scope checks for the active task, a baseline run, or a commit receipt check.',
+    flags: {
+      id: 'entry id (default: active task)',
+      base: 'compare with this ref (default: base_head)',
+      baseline: 'run verify[] on the base ref',
+      refresh: 'with --baseline: ignore the cache',
+      cmd: 'command(s) instead of verify[]',
+      verify: 'same as --cmd',
+      commit: 'check the receipt of this commit',
+      'timeout-ms': 'timeout per command',
+    },
+  },
+  impact: {
+    usage: 'impact <files> | impact --map [files|globs] [--limit <n>]',
+    about: 'What depends on the given files.',
+    flags: { files: 'files, comma-separated', file: 'same as --files', map: 'blob-SHA map instead', limit: 'with --map: most files' },
+  },
+  run: { usage: 'run -- <command>', about: 'Run a command and print compressed output; keeps its exit code.', flags: {} },
+};
+
+function helpRow(command, row, extra = {}) {
+  return { exitCode: 0, payload: { ok: true, command, usage: `foundry ${row.usage}`, about: row.about, flags: row.flags, ...extra } };
+}
+
+function rejectUnknownFlags(flags, command, row) {
+  const unknown = Object.keys(flags).filter((k) => k !== '_' && !ACCEPTED_ANYWHERE.has(k) && !Object.hasOwn(row.flags, k));
+  if (!unknown.length) return;
+  const known = Object.keys(row.flags).map((k) => `--${k}`).join(', ') || 'none';
+  throw new UsageError(`Unknown flag ${unknown.map((k) => `--${k}`).join(', ')} for foundry ${command}. Its flags: ${known}; foundry ${command} --help explains them.`);
+}
 
 const BOOLEAN_FLAGS = new Set([
   'json',
@@ -132,9 +206,25 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
         name: 'foundry',
         version: pkgVersion,
         commands: ['task', 'allow', 'require-receipt', 'doctor', 'verify', 'impact', 'run'],
+        help: Object.fromEntries(Object.entries(COMMAND_HELP).map(([name, row]) => [name, { ...row, usage: `foundry ${row.usage}` }])),
+        global_flags: GLOBAL_FLAGS,
       },
     };
   }
+
+  // Read from argv itself: --commit takes the next token even when it is --help.
+  const beforeDashes = argv.includes('--') ? argv.slice(0, argv.indexOf('--')) : argv;
+  const wantsHelp = beforeDashes.some((a) => a === '--help' || a === '-h' || a === '--h');
+  const sub = cmd === 'task' ? rest[0] : undefined;
+  const taskRow = sub ? TASK_HELP[TASK_ALIASES[sub] ?? sub] : undefined;
+  if (wantsHelp && cmd === 'task') {
+    if (!sub) return helpRow('task', COMMAND_HELP.task, { subcommands: TASK_HELP, aliases: TASK_ALIASES });
+    if (!taskRow) throw new UsageError(`Unknown task subcommand '${sub}'. Use ${TASK_SUBCOMMANDS}; task --help lists their flags.`);
+    return helpRow(`task ${sub}`, taskRow, TASK_ALIASES[sub] ? { alias_of: TASK_ALIASES[sub] } : {});
+  }
+  if (wantsHelp && COMMAND_HELP[cmd] && !(cmd === 'run' && rest.length)) return helpRow(cmd, COMMAND_HELP[cmd]);
+  if (taskRow) rejectUnknownFlags(flags, `task ${sub}`, taskRow);
+  else if (cmd !== 'task' && cmd !== 'run' && COMMAND_HELP[cmd]) rejectUnknownFlags(flags, cmd, COMMAND_HELP[cmd]);
 
   const effectiveCwd = flags.cwd ? resolve(defaultCwd, String(flags.cwd)) : resolve(defaultCwd);
   const root = flags.repo
@@ -142,12 +232,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
     : resolveProjectRoot({ cwd: effectiveCwd }, 'claude');
 
   if (cmd === 'task') {
-    const sub = rest[0];
-    if (!sub) {
-      throw new UsageError(
-        'foundry task requires a subcommand: add|show|get|list|search|pick|pick-batch|start|widen|checkpoint|close|status|update-status|correct|annotate|update-deps|archive|check'
-      );
-    }
+    if (!sub) throw new UsageError(`foundry task requires a subcommand: ${TASK_SUBCOMMANDS}; task --help lists their flags.`);
     const taskFlags = { ...flags, _: rest.slice(1) };
     const payload = runTaskCommand(sub, taskFlags, root);
     return { exitCode: payload.ok === false ? 1 : 0, payload };

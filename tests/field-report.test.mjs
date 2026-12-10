@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
@@ -748,5 +748,116 @@ describe('field report: close and --no-red', () => {
     const skill = readFileSync(new URL('../skills/foundry/SKILL.md', import.meta.url), 'utf8');
     const closeLine = skill.split('\n').find((l) => l.includes('foundry task close'));
     assert.ok(closeLine && !/unless `--no-red`/.test(closeLine), closeLine);
+  });
+});
+
+describe('field report: every command answers --help with its own flags', () => {
+  const COMMANDS = ['allow', 'require-receipt', 'doctor', 'verify', 'impact', 'run'];
+  const ledgerSrc = readFileSync(new URL('../lib/ledger.mjs', import.meta.url), 'utf8');
+  const runTaskSrc = ledgerSrc.slice(ledgerSrc.indexOf('export function runTaskCommand'));
+  const SUBS = [...new Set([...runTaskSrc.matchAll(/sub === '([a-z-]+)'/gi)].map((m) => m[1]))];
+  const listFiles = (dir) =>
+    readdirSync(dir, { recursive: true, withFileTypes: true })
+      .filter((d) => d.isFile())
+      .map((d) => {
+        const file = join(d.parentPath ?? d.path, d.name);
+        return `${file}:${readFileSync(file, 'utf8')}`;
+      })
+      .sort();
+  const snapshot = (repo, dataDir) => ({
+    ledger: readFileSync(join(repo, 'ROADMAP.jsonl'), 'utf8'),
+    data: listFiles(dataDir),
+    head: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }),
+    tree: execFileSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' }),
+  });
+  const withOpenTask = (fn) =>
+    withRepo((repo, dataDir) => {
+      executeCli(['task', 'add', '--title', 'T', '--touches', 'src/a.js', '--verify', 'node -e 0'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'src', 'a.js'), 'export const a = 2;\n');
+      fn(repo, dataDir);
+    });
+  const isHelp = (payload) => payload?.ok === true && typeof payload.usage === 'string' && payload.flags && typeof payload.flags === 'object';
+
+  it('reads the subcommands from the dispatcher', () => {
+    for (const sub of ['add', 'close', 'checkpoint', 'annotate', 'correct', 'get', 'finish']) assert.ok(SUBS.includes(sub), sub);
+  });
+
+  it('answers --help and -h for every task subcommand and command, and changes nothing', () => {
+    withOpenTask((repo, dataDir) => {
+      const before = snapshot(repo, dataDir);
+      const calls = [
+        ...SUBS.flatMap((sub) => [['task', sub, '001', '--help'], ['task', sub, '001', '-h']]),
+        ...COMMANDS.flatMap((cmd) => [[cmd, '--help'], [cmd, '-h']]),
+        ['task', 'close', '001', '--commit', '--help'],
+        ['task', 'close', '001', '--commit', '-h'],
+        ['task', 'checkpoint', '--commit', '--help'],
+        ['task', 'add', '--title', 'X', '--verify', 'node -e 0', '--help'],
+        ['task', 'update-status', '--id', '001', '--status', 'cancelled', '--help'],
+        ['verify', '--commit', '--help'],
+        ['allow', 'deleted-test', '--why', 'retire the old styles', '--help'],
+        ['require-receipt', 'on', '--help'],
+      ];
+      for (const args of calls) {
+        const r = executeCli(args, repo);
+        assert.equal(r.exitCode, 0, args.join(' '));
+        assert.ok(isHelp(r.payload), `${args.join(' ')} -> ${JSON.stringify(r.payload)}`);
+      }
+      assert.deepEqual(snapshot(repo, dataDir), before);
+      assert.deepEqual(readOverrides(repo), []);
+      assert.equal(executeCli(['task', 'show', '001'], repo).payload.entry.status, 'in_progress');
+    });
+  });
+
+  it('task --help carries every subcommand with its flags; bare task points to it', () => {
+    withRepo((repo) => {
+      const help = executeCli(['task', '--help'], repo).payload;
+      assert.equal(help.ok, true);
+      for (const sub of SUBS) assert.ok(help.subcommands[sub] || help.aliases[sub], sub);
+      assert.ok(help.subcommands.close.flags['changed-behaviour']);
+      assert.ok(help.subcommands.correct.flags.touches);
+      assert.throws(() => executeCli(['task'], repo), /task --help/);
+      const top = executeCli(['--help'], repo).payload;
+      for (const cmd of COMMANDS) assert.ok(isHelp({ ok: true, ...top.help[cmd] }), cmd);
+      assert.ok(top.help.allow.flags.why);
+      assert.equal(existsSync(join(repo, 'ROADMAP.jsonl')), false);
+    });
+  });
+
+  it('names an unknown flag with the valid ones, without running the command', () => {
+    withOpenTask((repo) => {
+      for (const [args, unknown, valid] of [
+        [['task', 'close', '001', '--frobnicate'], '--frobnicate', '--timeout-ms'],
+        [['task', 'annotate', '--id', '001', '--message', 'x'], '--message', '--notes'],
+        [['doctor', '--hookz'], '--hookz', '--hooks'],
+      ]) {
+        assert.throws(
+          () => executeCli(args, repo),
+          (err) => err.code === 'USAGE_ERROR' && err.message.includes(unknown) && err.message.includes(valid),
+          args.join(' ')
+        );
+      }
+      assert.throws(() => executeCli(['task', 'bogus', '--help'], repo), /Unknown task subcommand/);
+      assert.equal(executeCli(['task', 'show', '001'], repo).payload.entry.status, 'in_progress');
+    });
+  });
+
+  it('keeps human-only writes refused in the agent shell, and answers help elsewhere there', () => {
+    const CLI = fileURLToPath(new URL('../bin/foundry.mjs', import.meta.url));
+    withOpenTask((repo, dataDir) => {
+      const owner = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+      delete owner.CLAUDECODE;
+      const agent = { ...owner, CLAUDECODE: '1' };
+      const run = (env, args) => {
+        const r = spawnSync(process.execPath, [CLI, ...args, '--repo', repo], { env, encoding: 'utf8' });
+        return { status: r.status, payload: JSON.parse(r.stdout.trim().split('\n').pop()) };
+      };
+      assert.equal(run(agent, ['task', 'correct', '--id', '001', '--help']).payload.code, 'HUMAN_ONLY');
+      assert.ok(isHelp(run(owner, ['allow', '--help']).payload));
+      const close = run(agent, ['task', 'close', '001', '--help']);
+      assert.equal(close.status, 0);
+      assert.ok(isHelp(close.payload) && close.payload.identity, JSON.stringify(close.payload));
+      assert.equal(executeCli(['task', 'show', '001'], repo).payload.entry.status, 'in_progress');
+    });
   });
 });
