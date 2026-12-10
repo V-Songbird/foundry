@@ -9,7 +9,7 @@ import { executeCli, parseCliArgs } from '../bin/foundry.mjs';
 import { PRIORITY_WEIGHT, VALID_STATUSES } from '../lib/ledger.mjs';
 import { allCatalogues, checkDeletedTests, checkHarnessGuard, checkScope, checkSource, readOverrides, specsForCatalogue } from '../lib/code-checks.mjs';
 import { collapseTemplates } from '../lib/compressor.mjs';
-import { checkDepGuard } from '../lib/dep-gates.mjs';
+import { checkDepGuard, checkImportGuard } from '../lib/dep-gates.mjs';
 import { evaluateStopGate } from '../hooks/stop.mjs';
 import { computePackagedTreeDigest } from '../lib/doctor-hooks.mjs';
 
@@ -1042,5 +1042,92 @@ describe('field report: reading the overrides into a file is still a read', () =
         assert.equal(guard(repo, command)?.code, 'AGENT_OVERRIDE_BLOCKED', command);
       }
     });
+  });
+});
+
+describe('field report: the import guard skips a drive-letter path and the package naming itself', () => {
+  function importDenial({ manifest, nested, source, call }) {
+    const repo = mkdtempSync(join(tmpdir(), 'foundry-import-'));
+    try {
+      mkdirSync(join(repo, 'src', 'inner'), { recursive: true });
+      if (manifest !== undefined) writeFileSync(join(repo, 'package.json'), typeof manifest === 'string' ? manifest : JSON.stringify(manifest));
+      if (nested !== undefined) writeFileSync(join(repo, 'src', 'inner', 'package.json'), JSON.stringify(nested));
+      writeFileSync(join(repo, 'src', 'a.js'), 'export const a = 1;\n');
+      const file = join(repo, 'src', nested === undefined ? 'main.js' : join('inner', 'main.js'));
+      return checkImportGuard(call ? call(repo) : { tool: 'Write', cwd: repo, input: { file_path: file, content: source } }, {}, repo);
+    } finally {
+      rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }
+  const named = { name: 'demo', exports: { '.': './index.js', './*': './*.js' }, dependencies: {} };
+
+  it('lets a path that starts with a drive letter through', () => {
+    for (const source of ["require('V:/projects/x/y.js');\n", "import y from 'C:\\\\x\\\\y.mjs';\n", "export * from 'c:/x/y.js';\n"]) {
+      assert.equal(importDenial({ manifest: named, source }), null, source);
+    }
+  });
+
+  it('still refuses a drive letter with no separator after it and an undeclared package', () => {
+    assert.deepEqual(importDenial({ manifest: named, source: "require('V:axios');\n" })?.packages, ['V:axios']);
+    assert.deepEqual(importDenial({ manifest: named, source: "import axios from 'axios';\n" })?.packages, ['axios']);
+  });
+
+  it('lets the package import itself by its own name', () => {
+    for (const source of ["import d from 'demo';\n", "import { x } from 'demo/sub';\n", "require('demo/a');\n"]) {
+      assert.equal(importDenial({ manifest: named, source }), null, source);
+    }
+    const scoped = { ...named, name: '@acme/demo' };
+    assert.equal(importDenial({ manifest: scoped, source: "import x from '@acme/demo/sub';\n" }), null);
+  });
+
+  it('refuses a name that only looks like its own', () => {
+    for (const [source, pkg] of [["require('demo-extra/x');\n", 'demo-extra'], ["import x from '@demo/x';\n", '@demo/x'], ["import x from 'Demo';\n", 'Demo']]) {
+      assert.deepEqual(importDenial({ manifest: named, source })?.packages, [pkg], source);
+    }
+    const scoped = { ...named, name: '@acme/demo' };
+    assert.deepEqual(importDenial({ manifest: scoped, source: "import x from 'demo';\n" })?.packages, ['demo']);
+  });
+
+  it('refuses its own name when the manifest gives Node no way to resolve it to itself', () => {
+    const source = "import { x } from 'demo/sub';\n";
+    for (const manifest of [
+      { name: 'demo', dependencies: {} },
+      { name: 'demo', exports: null },
+      { exports: { '.': './index.js' } },
+      { name: '', exports: { '.': './index.js' } },
+      { name: ['demo'], exports: { '.': './index.js' } },
+      '{ "name": "demo", "exports": ',
+    ]) {
+      assert.deepEqual(importDenial({ manifest, source })?.packages, ['demo'], JSON.stringify(manifest));
+    }
+  });
+
+  it('judges the name by the nearest manifest only', () => {
+    const source = "import { x } from 'demo/sub';\n";
+    assert.deepEqual(importDenial({ manifest: named, nested: { private: true }, source })?.packages, ['demo']);
+    assert.deepEqual(importDenial({ manifest: named, nested: { name: 'other', exports: './i.js' }, source })?.packages, ['demo']);
+  });
+
+  it('refuses a name changed in the same edit as the import', () => {
+    const call = (repo) => ({
+      tool: 'apply_patch',
+      cwd: repo,
+      input: {
+        patch: [
+          '*** Begin Patch',
+          '*** Update File: package.json',
+          `-${JSON.stringify(named)}`,
+          `+${JSON.stringify({ ...named, name: 'axios' })}`,
+          '*** Update File: src/a.js',
+          '@@',
+          '-export const a = 1;',
+          "+import axios from 'axios';",
+          '+export const a = 1;',
+          '*** End Patch',
+          '',
+        ].join('\n'),
+      },
+    });
+    assert.deepEqual(importDenial({ manifest: named, call })?.packages, ['axios']);
   });
 });
