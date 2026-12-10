@@ -134,6 +134,8 @@ export function isAskingUserQuestion(host, event = {}) {
   return false;
 }
 
+const STOP_LIST_LIMIT = 20;
+
 export function evaluateStopGate(host, event = {}, rootOverride = null) {
   const root = rootOverride || resolveProjectRoot(event, host);
   if (isFoundryDisabled(root)) return null;
@@ -188,13 +190,18 @@ export function evaluateStopGate(host, event = {}, rootOverride = null) {
     includeConsumed: true,
   });
 
+  // A nudge, not the record: task close and foundry verify list everything, the receipt keeps the reasons.
+  const first = (list) => (list ?? []).slice(0, STOP_LIST_LIMIT);
+  const changed = evaluated.state.changedFiles;
   return {
     code: 'OPEN_TASK_UNCLOSED',
     task_id: id,
     title,
-    changed_files: evaluated.state.changedFiles,
-    ...(liveScope.fires ? { out_of_scope: liveScope.outside } : {}),
-    overrides_used: overridesUsed,
+    changed_files: first(changed),
+    changed_count: changed.length,
+    ...(liveScope.fires ? { out_of_scope: first(liveScope.outside), out_of_scope_count: liveScope.outside.length } : {}),
+    overrides_used: first(overridesUsed).map(({ why: _why, ...rest }) => rest),
+    overrides_count: overridesUsed.length,
     steps,
     msg: `Task ${id} ("${title}") is still in_progress with unclosed changes.`,
     fix: 'Run verify[] commands and `foundry task close` before finishing, or ask the user directly if blocked.',

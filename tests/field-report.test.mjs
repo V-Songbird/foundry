@@ -9,6 +9,7 @@ import { executeCli } from '../bin/foundry.mjs';
 import { allCatalogues, checkDeletedTests, checkHarnessGuard, checkScope, checkSource, readOverrides, specsForCatalogue } from '../lib/code-checks.mjs';
 import { collapseTemplates } from '../lib/compressor.mjs';
 import { checkDepGuard } from '../lib/dep-gates.mjs';
+import { evaluateStopGate } from '../hooks/stop.mjs';
 import { computePackagedTreeDigest } from '../lib/doctor-hooks.mjs';
 
 // Frictions an agent reported after real tasks under Foundry: blocks and noise that cost a turn
@@ -495,6 +496,29 @@ describe('field report: a Foundry CLI older than the hooks is refused', () => {
           assert.equal(guard(command), null, command);
         }
       });
+    });
+  });
+});
+
+// Artifex field report (2026-12-10): the stop gate fired 12 times for 75 KB, one block 14.8 KB, most of it
+// 301 changed paths and 20 override reasons. Close and verify still list everything.
+describe('field report: the stop gate sends counts and short lists', () => {
+  it('keeps the first 20 changed files and overrides, with the totals and no override reasons', () => {
+    withRepo((repo) => {
+      executeCli(['task', 'add', '--title', 'Many files', '--touches', 'src/**', '--verify', 'node -e 0', '--no-red', 'fixture only'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      for (let i = 0; i < 25; i++) {
+        writeFileSync(join(repo, 'src', `f${i}.js`), `export const v${i} = ${i};\n`);
+        executeCli(['allow', 'skipped-test', '--file', `src/f${i}.js`, '--why', `owner approved retiring file ${i}`], repo);
+      }
+      const gate = evaluateStopGate('claude', { cwd: repo, last_assistant_message: 'Done.' }, repo);
+      assert.equal(gate?.code, 'OPEN_TASK_UNCLOSED');
+      assert.equal(gate.changed_files.length, 20);
+      assert.ok(gate.changed_count >= 25, String(gate.changed_count));
+      assert.equal(gate.overrides_used.length, 20);
+      assert.equal(gate.overrides_count, 25);
+      assert.ok(gate.overrides_used.every((o) => o.check === 'skipped-test' && !('why' in o)));
+      assert.ok(JSON.stringify(gate).length < 4000, String(JSON.stringify(gate).length));
     });
   });
 });
