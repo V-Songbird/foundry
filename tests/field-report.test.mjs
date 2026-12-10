@@ -845,6 +845,28 @@ describe('field report: every command answers --help with its own flags', () => 
     }
   });
 
+  it('update-status takes the status as a positional word and names the valid ones', () => {
+    withOpenTask((repo) => {
+      const settable = [...VALID_STATUSES].filter((s) => s !== 'completed').join('|');
+      const status = () => executeCli(['task', 'show', '001'], repo).payload.entry.status;
+      executeCli(['task', 'update-status', '001', 'planned'], repo);
+      assert.equal(status(), 'planned');
+      executeCli(['task', 'update-status', '--id', '001', 'blocked'], repo);
+      assert.equal(status(), 'blocked');
+      executeCli(['task', 'update-status', '001', '--status', 'deferred'], repo);
+      assert.equal(status(), 'deferred');
+      for (const args of [['001', 'bogus'], ['001'], ['001', '--status'], ['--id', '001', '--status', 'bogus']]) {
+        assert.throws(
+          () => executeCli(['task', 'update-status', ...args], repo),
+          (err) => err.message.includes(settable) && (!args.includes('bogus') || err.message.includes('Invalid status: bogus')),
+          args.join(' ')
+        );
+      }
+      assert.throws(() => executeCli(['task', 'update-status', '001', 'completed'], repo), /cannot mark a task completed/);
+      assert.equal(status(), 'deferred');
+    });
+  });
+
   it('names an unknown flag with the valid ones, without running the command', () => {
     withOpenTask((repo) => {
       for (const [args, unknown, valid] of [
