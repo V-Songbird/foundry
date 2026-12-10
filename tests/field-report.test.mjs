@@ -500,6 +500,46 @@ describe('field report: a Foundry CLI older than the hooks is refused', () => {
   });
 });
 
+// Artifex field report (2026-12-10): each close stopped at its first blocker, so every finding cost a
+// slow close run of its own.
+describe('field report: close reports every blocker it has computed', () => {
+  it('names the code-check findings together with files outside scope', () => {
+    withRepo((repo) => {
+      mkdirSync(join(repo, 'tests'));
+      writeFileSync(join(repo, 'tests', 'a.test.js'), "it('a', () => {});\n");
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'tests'], { cwd: repo });
+      executeCli(['task', 'add', '--title', 'Two blockers', '--touches', 'tests/a.test.js', '--verify', 'node -e 0', '--no-red', 'fixture only'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'tests', 'a.test.js'), "it.skip('a', () => {});\n");
+      writeFileSync(join(repo, 'other', 'b.js'), 'export const b = 2;\n');
+      assert.throws(
+        () => executeCli(['task', 'close', '001'], repo),
+        (err) => /outside task 001 scope.*other\/b\.js/.test(err.message) && /skipped-test \(tests\/a\.test\.js/.test(err.message)
+      );
+    });
+  });
+
+  it('reports changed behaviour together with a red proof that does not discriminate', () => {
+    withRepo((repo) => {
+      writeFileSync(join(repo, 'mod.js'), 'export const v = 1;\n');
+      const oldTest = "import assert from 'node:assert/strict';\nimport { it } from 'node:test';\nimport { v } from './mod.js';\nit('v', () => assert.equal(v, 1));\n";
+      writeFileSync(join(repo, 'mod.test.mjs'), oldTest);
+      writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: 'demo', type: 'module' }));
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'mod'], { cwd: repo });
+      executeCli(['task', 'add', '--title', 'Both proofs', '--touches', 'mod.js,mod.test.mjs', '--verify', 'node --test mod.test.mjs'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'mod.js'), 'export const v = 2;\n');
+      writeFileSync(join(repo, 'mod.test.mjs'), oldTest.replace('assert.equal(v, 1)', "assert.equal(typeof v, 'number')"));
+      const closed = executeCli(['task', 'close', '001'], repo).payload;
+      assert.equal(closed.code, 'NOT_DISCRIMINATING');
+      assert.equal(closed.also?.[0]?.code, 'BEHAVIOUR_CHANGED', JSON.stringify(closed));
+      assert.deepEqual(closed.also[0].files, ['mod.test.mjs']);
+    });
+  });
+});
+
 // Artifex field report (2026-12-10): the stop gate fired 12 times for 75 KB, one block 14.8 KB, most of it
 // 301 changed paths and 20 override reasons. Close and verify still list everything.
 describe('field report: the stop gate sends counts and short lists', () => {
