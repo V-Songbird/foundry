@@ -9,6 +9,7 @@ import { executeCli, parseCliArgs } from '../bin/foundry.mjs';
 import { PRIORITY_WEIGHT, VALID_STATUSES } from '../lib/ledger.mjs';
 import { allCatalogues, checkDeletedTests, checkHarnessGuard, checkScope, checkSource, readOverrides, specsForCatalogue } from '../lib/code-checks.mjs';
 import { collapseTemplates } from '../lib/compressor.mjs';
+import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
 import { checkDepGuard, checkImportGuard } from '../lib/dep-gates.mjs';
 import { evaluateStopGate } from '../hooks/stop.mjs';
 import { computePackagedTreeDigest } from '../lib/doctor-hooks.mjs';
@@ -1129,5 +1130,75 @@ describe('field report: the import guard skips a drive-letter path and the packa
       },
     });
     assert.deepEqual(importDenial({ manifest: named, call })?.packages, ['axios']);
+  });
+});
+
+// Artifex field report K6/KF8: running the CLI by its plugin path and writing a file elsewhere was refused,
+// because the rule matched the plugin path anywhere in a command that also had a write verb.
+describe('field report: the plugin guard fires only when the plugin folder is the write target', () => {
+  const R = FOUNDRY_ROOT.replace(/\\/g, '/');
+  const guard = (repo, command, tool = 'PowerShell') => checkHarnessGuard({ tool, cwd: repo, input: { command } }, repo)?.code ?? null;
+
+  it('lets the CLI run by its plugin path with its output written elsewhere', () => {
+    withRepo((repo) => {
+      const out = `${repo.replace(/\\/g, '/')}/out.txt`;
+      const commands = [
+        `node ${R}/bin/foundry.mjs task status | Out-File ${out}`,
+        `node '${R}/bin/foundry.mjs' task close 1 --json | Out-File -FilePath ${out}`,
+        `node --no-warnings "${R}/bin/foundry.mjs" doctor --json; Remove-Item ${out}`,
+        `node "$env:CLAUDE_PLUGIN_ROOT/bin/foundry.mjs" task status | Set-Content ${out}`,
+        `(node ${R}/bin/foundry.mjs task status) | Add-Content ${out}`,
+        `$(node ${R}/bin/foundry.mjs task status) | Out-File ${out}`,
+      ];
+      if (process.platform === 'win32') commands.push(`node "${FOUNDRY_ROOT}\\bin\\foundry.mjs" task status | Set-Content ${out}`);
+      for (const command of commands) assert.equal(guard(repo, command), null, command);
+    });
+  });
+
+  it('still refuses a write whose target is in the plugin folder', () => {
+    withRepo((repo) => {
+      for (const [command, tool] of [
+        [`node ${R}/bin/foundry.mjs task status; Remove-Item ${R}/lib/x`],
+        [`$p = '${R}/lib/x'; Set-Content $p 1`],
+        [`cp x ${R}/lib/`, 'Bash'],
+        [`node ${R}/bin/foundry.mjs task status; cp x ${R}/lib/`, 'Bash'],
+        [`node ${R}/bin/foundry.mjs x > ${R}/lib/y`, 'Bash'],
+        [`node ${R}/bin/foundry.mjs x | Out-File ${R}/lib/y`],
+        [`node ${R}/bin/foundry.mjs status; node -e "require('fs').writeFileSync('${R}/lib/x','')"`, 'Bash'],
+        [`node -e "require('fs').writeFileSync('${R}/bin/foundry.mjs','')"`, 'Bash'],
+        [`node -e "require('fs').writeFileSync(process.argv[1],'')" ${R}/lib/x`, 'Bash'],
+        [`$f = '${R}/bin/foundry.mjs'; Set-Content $f 1`],
+        [`node ${R}/bin/foundry.mjs status; Set-Content "$env:CLAUDE_PLUGIN_ROOT/lib/x" 1`],
+        [`node "$env:CLAUDE_PLUGIN_ROOT/bin/foundry.mjs" status; Set-Content "$env:CLAUDE_PLUGIN_ROOT/lib/x" 1`],
+        [`node ${R}/bin/foundry.mjs status; Set-Content -Path:${R}/lib/x 1`],
+        [`node ${R}/bin/foundry.mjs status; Set-Location ${R}/lib; Remove-Item x`],
+        [`node ${R}/bin/foundry.mjs status --out ${R}/lib/x | Out-File o.txt`],
+        [`node -r ${R}/bin/foundry.mjs -e "require('fs').writeFileSync('${R}/lib/x','')"`, 'Bash'],
+        [`node --require=${R}/lib/x.cjs ${R}/bin/foundry.mjs status | Out-File o.txt`],
+        [`node ${R}/bin/foundry.mjs status; $d = '${R}'; Set-Content "$d/lib/x" 1`],
+        [`node ${R}/bin/foundry.mjs status; Remove-Item ${R}/bin/foundry.mjs`],
+        [`node ${R}/bin/foundry.mjs ${R}/bin/foundry.mjs | Out-File o.txt`],
+        [`node ${R}/bin/foundry.mjs.bak status | Out-File o.txt`],
+        [`node ${R}/bin/foundry.mjs/../../lib/x status | Out-File o.txt`],
+        [`echo node ${R}/bin/foundry.mjs; Set-Content ${R}/lib/x 1`],
+        [`node -e "require('fs').writeFileSync(process.argv[1].trim().split(' ').pop(),'')" "; node ${R}/bin/foundry.mjs "`, 'Bash'],
+        [`node -e "require('fs').writeFileSync(process.argv[1].split(' ')[3],'')" "a\\" ; node ${R}/bin/foundry.mjs ; \\""`, 'Bash'],
+        [`node - <<'E'\nconst p = \`\nnode ${R}/bin/foundry.mjs\n\`.trim().split(' ')[1]; require('fs').writeFileSync(p,'')\nE`, 'Bash'],
+        [`$s = @"\nnode ${R}/bin/foundry.mjs\n"@; Set-Content $s.Split(' ')[1].Trim() 1`],
+        [`$s = "a\`" ; node ${R}/bin/foundry.mjs ; \`""; Set-Content $s.Split(' ')[3] 1`],
+        [`node ${R}/bin/foundry.mjs; truncate -s 0 $_`, 'Bash'],
+        [`node ${R}/bin/foundry.mjs; node -e "require('fs').unlinkSync(process.argv[1])" $_`, 'Bash'],
+        [`node -e "require('fs').writeFileSync(process.argv.at(-1),'')" \\; node ${R}/bin/foundry.mjs`, 'Bash'],
+        [`node -e "require('fs').writeFileSync(process.argv.at(-1),'')" \\\nnode ${R}/bin/foundry.mjs`, 'Bash'],
+        [`node -e "require('fs').writeFileSync(process.argv.at(-1),'')" \`\nnode ${R}/bin/foundry.mjs`],
+        [`node -e "require('fs').writeFileSync(process.argv.at(-1),'')" --% ; node ${R}/bin/foundry.mjs`],
+        [`true # '\nnode -e 'require("fs").writeFileSync(process.argv[1].split(" ")[2],"")' '; node ${R}/bin/foundry.mjs '`, 'Bash'],
+        [`$s = “x ; node ${R}/bin/foundry.mjs ; y”; Set-Content $s.Split(' ')[3] 1`],
+        [`node ${R}/bin/foundry.mjs; Set-Content ([Environment]::CommandLine.Split(' ')[1]) 1`],
+        [`node ${R}/bin/foundry.mjs | Out-File o.txt; Remove-Item $args[0]`],
+      ]) {
+        assert.equal(guard(repo, command, tool), 'HARNESS_PLUGIN_PROTECTED', command);
+      }
+    });
   });
 });
