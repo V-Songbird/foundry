@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { executeCli } from '../bin/foundry.mjs';
+import { executeCli, parseCliArgs } from '../bin/foundry.mjs';
+import { PRIORITY_WEIGHT, VALID_STATUSES } from '../lib/ledger.mjs';
 import { allCatalogues, checkDeletedTests, checkHarnessGuard, checkScope, checkSource, readOverrides, specsForCatalogue } from '../lib/code-checks.mjs';
 import { collapseTemplates } from '../lib/compressor.mjs';
 import { checkDepGuard } from '../lib/dep-gates.mjs';
@@ -822,6 +823,26 @@ describe('field report: every command answers --help with its own flags', () => 
       assert.ok(top.help.allow.flags.why);
       assert.equal(existsSync(join(repo, 'ROADMAP.jsonl')), false);
     });
+  });
+
+  it('help rows state the values and forms the parser accepts', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'foundry-help-'));
+    try {
+      const task = executeCli(['task', '--help'], dir).payload.subcommands;
+      assert.equal(task.add.flags.priority, `${Object.keys(PRIORITY_WEIGHT).join('|')} (default medium)`);
+      const statuses = task['update-status'].flags.status.split('|');
+      assert.deepEqual(statuses, [...VALID_STATUSES].filter((s) => s !== 'completed'));
+      const batch = parseCliArgs(['task', 'pick-batch', '--worktree', 'wt', '--worktree-dir', 'wt']);
+      assert.equal(batch.worktree, true);
+      assert.deepEqual(batch._, ['task', 'pick-batch', 'wt']);
+      assert.equal(batch['worktree-dir'], 'wt');
+      assert.ok(!task['pick-batch'].usage.includes('--worktree [<dir>]'), task['pick-batch'].usage);
+      assert.ok(task['pick-batch'].usage.includes('--worktree-dir <dir>'), task['pick-batch'].usage);
+      const sessions = executeCli(['--help'], dir).payload.help.doctor.flags.sessions;
+      assert.match(sessions, /repeated across Antigravity sessions/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('names an unknown flag with the valid ones, without running the command', () => {

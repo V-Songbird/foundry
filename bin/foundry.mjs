@@ -57,7 +57,7 @@ const COMMAND_HELP = {
       'strict-parity': 'with --hooks: also the installed copies',
       refs: 'references in docs',
       'unused-deps': 'declared dependencies nothing imports',
-      sessions: 'recent sessions',
+      sessions: 'commands repeated across Antigravity sessions',
       release: 'release readiness',
       online: 'with --release: also check the remote',
     },
