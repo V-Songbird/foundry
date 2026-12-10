@@ -920,7 +920,7 @@ describe('field report: reading the overrides into a file is still a read', () =
         'foundry allow --list 2>&1',
         'foundry allow --list > out.txt 2>&1',
         'foundry allow --list 2> err.txt > out.txt',
-        'git status && foundry allow --list > out.txt',
+        `git status && foundry allow --list > "${slashed(repo)}/out.txt"`,
       ]) {
         assert.equal(guard(repo, command), null, command);
       }
@@ -995,15 +995,35 @@ describe('field report: reading the overrides into a file is still a read', () =
         `(cd "${state}"; foundry allow --list > list.json)`,
         `cd "${state}" && bash -c "foundry allow --list > list.json"`,
         'bash -c "foundry allow --list > out.txt"',
+        `\\cd "${state}" && foundry allow --list > list.json`,
+        `"cd" "${state}" && foundry allow --list > list.json`,
+        `eval "cd ${state}"; foundry allow --list > list.json`,
+        `builtin cd "${state}"; foundry allow --list > list.json`,
+        'git status && foundry allow --list > out.txt',
       ]) {
         assert.equal(guard(repo, command)?.code, 'AGENT_OVERRIDE_BLOCKED', command);
       }
       for (const command of [
         `Set-Location "${state}"; foundry allow --list > list.json`,
         `Push-Location "${state}"; foundry allow --list > list.json`,
+        `& 'Set-Location' "${state}"; foundry allow --list > list.json`,
       ]) {
         assert.equal(guard(repo, command, 'PowerShell')?.code, 'AGENT_OVERRIDE_BLOCKED', command);
       }
+    });
+  });
+
+  it('still refuses a write flag behind a quoted redirect sign, which the shell passes on as a word', () => {
+    withRepo((repo) => {
+      for (const command of [
+        'foundry allow --list ">" --revoke=scope',
+        "foundry allow --list '>>' --revoke=scope",
+        'foundry allow --list ">" scope ">" --why=reasons-here',
+        'foundry allow --list "2>" --revoke=scope > out.txt',
+      ]) {
+        assert.equal(guard(repo, command)?.code, 'AGENT_OVERRIDE_BLOCKED', command);
+      }
+      assert.equal(guard(repo, 'foundry allow --list ">" --revoke=scope', 'PowerShell')?.code, 'AGENT_OVERRIDE_BLOCKED');
     });
   });
 
