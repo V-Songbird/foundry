@@ -1,6 +1,6 @@
-# Foundry 2.0
+# Foundry
 
-Foundry 2.0 is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`) and CLI (`bin/foundry.mjs`) serving Claude Code, Codex, and Antigravity from one root repository with zero submodules.
+Foundry is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`) and CLI (`bin/foundry.mjs`) serving Claude Code, Codex, and Antigravity from one root repository with zero submodules.
 
 ## Architecture & Layout
 

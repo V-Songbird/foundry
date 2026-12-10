@@ -6,9 +6,10 @@ import { join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { executeCli } from '../bin/foundry.mjs';
-import { checkScope } from '../lib/code-checks.mjs';
+import { allCatalogues, checkScope, checkSource, specsForCatalogue } from '../lib/code-checks.mjs';
 import { collapseTemplates } from '../lib/compressor.mjs';
 import { checkDepGuard } from '../lib/dep-gates.mjs';
+import { computePackagedTreeDigest } from '../lib/doctor-hooks.mjs';
 
 // Frictions an agent reported after real tasks under Foundry: blocks and noise that cost a turn
 // without protecting anything.
@@ -231,6 +232,63 @@ describe('field report: task widen takes several paths in one call', () => {
       ]);
       assert.throws(() => executeCli(['task', 'widen', '--add', 'other/c.js,.foundry/x', '--why', 'companion files'], repo), /protected harness path/);
       assert.deepEqual(executeCli(['task', 'show', '001'], repo).payload.entry.planned_touches, ['src/a.js', 'other/b.js', 'target/out.txt']);
+    });
+  });
+});
+
+describe('audit of 2.1.0: an installed copy in use still matches its package', () => {
+  it('leaves out the markers a host keeps in the folder while sessions use it', () => {
+    withRepo((_repo, installed) => {
+      writeFileSync(join(installed, 'plugin.json'), '{}');
+      const idle = computePackagedTreeDigest(installed);
+      mkdirSync(join(installed, '.in_use'));
+      writeFileSync(join(installed, '.in_use', '4242'), '');
+      const inUse = computePackagedTreeDigest(installed);
+      assert.equal(inUse.file_count, 1);
+      assert.equal(inUse.tree_sha256, idle.tree_sha256);
+    });
+  });
+});
+
+describe('audit of 2.1.0: the usage text names what the CLI accepts', () => {
+  it('lists every command after an unknown one, and checkpoint among the task subcommands', () => {
+    withRepo((repo) => {
+      const { commands } = executeCli([], repo).payload;
+      assert.throws(
+        () => executeCli(['bogus'], repo),
+        (err) => commands.every((name) => err.message.includes(name))
+      );
+      assert.throws(() => executeCli(['task'], repo), /\|checkpoint\|/);
+    });
+  });
+});
+
+describe('audit of 2.1.0: a JVM test disabled on one line with what follows is refused', () => {
+  const skipped = specsForCatalogue(allCatalogues().find((c) => c.id === 'jvm')).find((spec) => spec.shortId === 'skipped-test');
+  const fires = (repo, file, content) => checkSource({ root: repo, call: { tool: 'Write', cwd: repo, input: { file_path: file, content } } }, skipped).fires;
+
+  it('refuses @Disabled and @Ignore followed by another annotation or the declaration', () => {
+    withRepo((repo) => {
+      for (const [file, content] of [
+        ['src/test/java/YTest.java', 'class YTest {\n  @Disabled @Test void y() {}\n}\n'],
+        ['src/test/java/YTest.java', 'public class YTest {\n  @Ignore @Test public void y() {}\n}\n'],
+        ['src/test/kotlin/YTest.kt', 'class YTest {\n  @Ignore fun y() {}\n}\n'],
+      ]) {
+        assert.equal(fires(repo, file, content), true, content);
+      }
+    });
+  });
+
+  it('still allows the conditional annotations and the same words inside a string', () => {
+    withRepo((repo) => {
+      for (const content of [
+        'class YTest {\n  @DisabledOnOs(OS.WINDOWS) @Test void y() {}\n}\n',
+        'class YTest {\n  @DisabledIfSystemProperty(named = "ci", matches = "true") @Test void y() {}\n}\n',
+        'class YSpec {\n  @IgnoreIf({ os.windows }) def y() {}\n}\n',
+        'class YTest {\n  String s = "@Disabled @Test";\n}\n',
+      ]) {
+        assert.equal(fires(repo, 'src/test/java/YTest.java', content), false, content);
+      }
     });
   });
 });

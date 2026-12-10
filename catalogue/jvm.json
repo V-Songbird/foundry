@@ -46,7 +46,7 @@
         "**/src/test/**/*.kt"
       ],
       "patterns": [
-        "@(?:Disabled|Ignore)\\s*(?:\\(|\\s*$|\\s*\\n)"
+        "@(?:Disabled|Ignore)\\b"
       ],
       "stripComments": true,
       "stripStrings": true,

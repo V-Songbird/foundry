@@ -4,7 +4,7 @@
 
 | Version | Supported |
 | --- | --- |
-| `2.0.x` | Yes |
+| `2.x` (latest release) | Yes |
 | `< 2.0.0` (`archive/marketplace-v1`) | Archived |
 
 ## Reporting a Vulnerability

@@ -143,7 +143,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
     const sub = rest[0];
     if (!sub) {
       throw new UsageError(
-        'foundry task requires a subcommand: add|show|get|list|search|pick|pick-batch|start|widen|close|status|update-status|correct|annotate|update-deps|archive|check'
+        'foundry task requires a subcommand: add|show|get|list|search|pick|pick-batch|start|widen|checkpoint|close|status|update-status|correct|annotate|update-deps|archive|check'
       );
     }
     const taskFlags = { ...flags, _: rest.slice(1) };
@@ -313,7 +313,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
     return { exitCode: payload.ok === false ? 1 : 0, payload };
   }
 
-  throw new UsageError(`Unknown command '${cmd}'. Expected task|allow|doctor|verify|impact.`);
+  throw new UsageError(`Unknown command '${cmd}'. Expected task|allow|require-receipt|doctor|verify|impact.`);
 }
 
 function main() {
