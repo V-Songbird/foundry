@@ -904,3 +904,123 @@ describe('field report: every command answers --help with its own flags', () => 
     });
   });
 });
+
+describe('field report: reading the overrides into a file is still a read', () => {
+  const guard = (repo, command, tool = 'Bash') => checkHarnessGuard({ tool, cwd: repo, input: { command } }, repo);
+  const slashed = (dir) => realpathSync.native(dir).replace(/\\/g, '/');
+
+  it('allows allow --list, --json and --help with their output sent to a plain file', () => {
+    withRepo((repo) => {
+      for (const command of [
+        'foundry allow --list > out.txt',
+        'node bin/foundry.mjs allow --list --json >> out.txt',
+        `foundry allow --list > "${slashed(repo)}/out.txt"`,
+        'foundry allow --help > help.txt',
+        'foundry allow --list > /dev/null',
+        'foundry allow --list 2>&1',
+        'foundry allow --list > out.txt 2>&1',
+        'foundry allow --list 2> err.txt > out.txt',
+        'git status && foundry allow --list > out.txt',
+      ]) {
+        assert.equal(guard(repo, command), null, command);
+      }
+      for (const command of ['foundry allow --list > out.txt', 'foundry allow --list 2>$null', 'foundry allow --list > src\\out.txt']) {
+        assert.equal(guard(repo, command, 'PowerShell'), null, command);
+      }
+    });
+  });
+
+  it('still refuses a redirect, append or tee into the state folder, and any call that writes an override', () => {
+    withRepo((repo, dataDir) => {
+      const state = slashed(dataDir);
+      for (const command of [
+        `foundry allow --list > "${state}/list.json"`,
+        `foundry allow --list > ${state}/list.json`,
+        `foundry allow --list >> "${state}/overrides.jsonl"`,
+        `foundry allow --list 2> "${state}"`,
+        `foundry allow --list > out.txt 2> "${state}/err.txt"`,
+        `foundry allow --list | tee "${state}/list.json"`,
+        `foundry allow --list | tee -a "${state}/overrides.jsonl"`,
+        'foundry allow scope --why reasons-here > out.txt',
+        'foundry allow --list --revoke scope > out.txt',
+        'foundry allow --list > out.txt --revoke scope',
+      ]) {
+        assert.equal(guard(repo, command)?.code, 'AGENT_OVERRIDE_BLOCKED', command);
+      }
+      assert.equal(guard(repo, `foundry allow --list > "${state}\\list.json"`, 'PowerShell')?.code, 'AGENT_OVERRIDE_BLOCKED');
+    });
+  });
+
+  it('still refuses a target the shell expands, splits or escapes, since it cannot be shown to be outside', () => {
+    withRepo((repo) => {
+      for (const command of [
+        'foundry allow --list > $HOME/.foundry/list.json',
+        'foundry allow --list > ${HOME}/.foundry/list.json',
+        'foundry allow --list > "$HOME/.foundry/list.json"',
+        'foundry allow --list > $(echo out.txt)',
+        'foundry allow --list > `echo out.txt`',
+        'foundry allow --list > %USERPROFILE%/.foundry/list.json',
+        'foundry allow --list > ~/.foundry/list.json',
+        'foundry allow --list > ../.foundry/over*',
+        'foundry allow --list > out.{txt,json}',
+        'foundry allow --list > >(tee out.txt)',
+        'foundry allow --list > .fou"ndry"/list.json',
+        'foundry allow --list > .foundr\\y/list.json',
+        'foundry allow --list > out.txt 2> $HOME/.foundry/err.txt',
+        'foundry allow --list >& ~/.foundry/list.json',
+        'foundry allow --list >& out.txt',
+        'foundry allow --list >| out.txt',
+        'foundry allow --list >&-',
+        'foundry allow --list > $null',
+        'null=~/.foundry/list.json; foundry allow --list > $null',
+      ]) {
+        assert.equal(guard(repo, command)?.code, 'AGENT_OVERRIDE_BLOCKED', command);
+      }
+      for (const command of [
+        'foundry allow --list > $env:USERPROFILE\\.foundry\\list.json',
+        'foundry allow --list > "$HOME\\.foundry\\list.json"',
+        'foundry allow --list > .foundr`y\\list.json',
+      ]) {
+        assert.equal(guard(repo, command, 'PowerShell')?.code, 'AGENT_OVERRIDE_BLOCKED', command);
+      }
+    });
+  });
+
+  it('still refuses a relative target once the command changes folder, and any redirect inside a shell wrapper', () => {
+    withRepo((repo, dataDir) => {
+      const state = slashed(dataDir);
+      for (const command of [
+        `cd "${state}" && foundry allow --list > list.json`,
+        `pushd "${state}"; foundry allow --list > list.json`,
+        `(cd "${state}"; foundry allow --list > list.json)`,
+        `cd "${state}" && bash -c "foundry allow --list > list.json"`,
+        'bash -c "foundry allow --list > out.txt"',
+      ]) {
+        assert.equal(guard(repo, command)?.code, 'AGENT_OVERRIDE_BLOCKED', command);
+      }
+      for (const command of [
+        `Set-Location "${state}"; foundry allow --list > list.json`,
+        `Push-Location "${state}"; foundry allow --list > list.json`,
+      ]) {
+        assert.equal(guard(repo, command, 'PowerShell')?.code, 'AGENT_OVERRIDE_BLOCKED', command);
+      }
+    });
+  });
+
+  it('still refuses, on Windows, the path forms only the shell or the file system maps to a folder', { skip: process.platform !== 'win32' }, () => {
+    withRepo((repo, dataDir) => {
+      const state = slashed(dataDir);
+      const msys = state.replace(/^([A-Za-z]):/, (m, d) => `/${d.toLowerCase()}`);
+      for (const command of [
+        `foundry allow --list > ${msys}/list.json`,
+        'foundry allow --list > /tmp/list.json',
+        `foundry allow --list > ${state.slice(0, 2)}list.json`,
+        `foundry allow --list > ${state}./list.json`,
+        `foundry allow --list > ${state}/list.json::$DATA`,
+        `foundry allow --list > ${state}/list.json:stream`,
+      ]) {
+        assert.equal(guard(repo, command)?.code, 'AGENT_OVERRIDE_BLOCKED', command);
+      }
+    });
+  });
+});
