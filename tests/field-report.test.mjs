@@ -500,6 +500,78 @@ describe('field report: a Foundry CLI older than the hooks is refused', () => {
   });
 });
 
+// Artifex field report (2026-12-10): closes 1594, 1601 and 1605 had to widen to files another session
+// had changed before the task started.
+describe('field report: task start records files already changed outside scope', () => {
+  const startWithStray = (repo) => {
+    writeFileSync(join(repo, 'other', 'b.js'), 'export const b = 2;\n');
+    executeCli(['task', 'add', '--title', 'Stray', '--touches', 'src/**', '--verify', 'node -e 0', '--no-red', 'fixture only'], repo);
+    const started = executeCli(['task', 'start', '001'], repo).payload;
+    writeFileSync(join(repo, 'src', 'a.js'), 'export const a = 2;\n');
+    return started;
+  };
+
+  it('names the recorded file and closes and commits without it while it is unchanged', () => {
+    withRepo((repo) => {
+      const started = startWithStray(repo);
+      assert.deepEqual(started.preexisting, ['other/b.js'], JSON.stringify(started));
+      const gate = evaluateStopGate('claude', { cwd: repo, last_assistant_message: 'Done.' }, repo);
+      assert.equal(gate?.out_of_scope, undefined, JSON.stringify(gate));
+      assert.deepEqual(gate.changed_files, ['src/a.js']);
+      const closed = executeCli(['task', 'close', '001', '--commit', 'change a'], repo).payload;
+      assert.equal(closed.ok, true, JSON.stringify(closed));
+      assert.deepEqual(closed.proof.changed_files, ['src/a.js']);
+      assert.deepEqual(closed.proof.preexisting_left_out, ['other/b.js']);
+      const committed = execFileSync('git', ['show', '--name-only', '--format=', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+      assert.equal(committed, 'src/a.js');
+      assert.match(execFileSync('git', ['status', '--short'], { cwd: repo, encoding: 'utf8' }), /other\/b\.js/);
+    });
+  });
+
+  it('counts a recorded file again once the task edits it', () => {
+    withRepo((repo) => {
+      startWithStray(repo);
+      writeFileSync(join(repo, 'other', 'b.js'), 'export const b = 3;\n');
+      assert.throws(() => executeCli(['task', 'close', '001'], repo), /outside task 001 scope.*other\/b\.js/);
+    });
+  });
+
+  const startClean = (repo) => {
+    executeCli(['task', 'add', '--title', 'Clean', '--touches', 'src/**', '--verify', 'node -e 0', '--no-red', 'fixture only'], repo);
+    executeCli(['task', 'start', '001'], repo);
+    writeFileSync(join(repo, 'src', 'a.js'), 'export const a = 2;\n');
+  };
+
+  it('records nothing when an open task is started again', () => {
+    withRepo((repo) => {
+      startClean(repo);
+      writeFileSync(join(repo, 'other', 'b.js'), 'export const b = 2;\n');
+      assert.equal(executeCli(['task', 'start', '001'], repo).payload.preexisting, undefined);
+      assert.throws(() => executeCli(['task', 'close', '001'], repo), /outside task 001 scope.*other\/b\.js/);
+    });
+  });
+
+  it('records nothing when a paused task is started again', () => {
+    withRepo((repo) => {
+      startClean(repo);
+      executeCli(['task', 'update-status', '--id', '001', '--status', 'planned'], repo);
+      writeFileSync(join(repo, 'other', 'b.js'), 'export const b = 2;\n');
+      assert.equal(executeCli(['task', 'start', '001'], repo).payload.preexisting, undefined);
+      assert.throws(() => executeCli(['task', 'close', '001'], repo), /outside task 001 scope.*other\/b\.js/);
+    });
+  });
+
+  it('never records a file hidden from Git', () => {
+    withRepo((repo) => {
+      writeFileSync(join(repo, 'other', 'b.js'), 'export const b = 2;\n');
+      execFileSync('git', ['update-index', '--assume-unchanged', 'other/b.js'], { cwd: repo });
+      executeCli(['task', 'add', '--title', 'Clean', '--touches', 'src/**', '--verify', 'node -e 0', '--no-red', 'fixture only'], repo);
+      assert.equal(executeCli(['task', 'start', '001'], repo).payload.preexisting, undefined);
+      assert.throws(() => executeCli(['task', 'close', '001'], repo), /other\/b\.js/);
+    });
+  });
+});
+
 // Artifex field report (2026-12-10): each close stopped at its first blocker, so every finding cost a
 // slow close run of its own.
 describe('field report: close reports every blocker it has computed', () => {
