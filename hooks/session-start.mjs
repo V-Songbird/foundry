@@ -12,10 +12,11 @@ import {
   transcriptHasRuleset,
   writeSessionOutput,
 } from '../lib/host-adapter.mjs';
+import { formatScopeOutlineBlock } from '../lib/impact.mjs';
 import { openTask } from '../lib/roadmap-reader.mjs';
 import { withoutHidden } from '../lib/unicode-guard.mjs';
 
-function formatActiveTaskBlock(task) {
+function formatActiveTaskBlock(task, root) {
   const clean = withoutHidden();
   const id = clean('id', String(task.id));
   const title = clean('title', String(task.title || ''));
@@ -27,6 +28,14 @@ function formatActiveTaskBlock(task) {
     `Acceptance verify: ${verify.length ? verify.join(' && ') : '(none)'}`,
     `Commands: widen scope with \`foundry task widen --add <path> --why "<reason>"\`; close after green verify with \`foundry task close\`.`,
   ];
+  if (!settingOff('SCOPE_OUTLINES') && root) {
+    try {
+      const outlineBlock = formatScopeOutlineBlock(root, task.planned_touches);
+      if (outlineBlock) lines.push(outlineBlock);
+    } catch {
+      /* best-effort scope outline */
+    }
+  }
   const hiddenNote = clean.report();
   if (hiddenNote) lines.push(hiddenNote);
   return lines.join('\n');
@@ -69,7 +78,7 @@ function main() {
       blocks.push(RULESET);
     }
     const task = openTask(root);
-    if (task) blocks.push(formatActiveTaskBlock(task));
+    if (task) blocks.push(formatActiveTaskBlock(task, root));
 
     writeSessionOutput(host, 'SessionStart', blocks.join('\n\n'));
   } catch {
