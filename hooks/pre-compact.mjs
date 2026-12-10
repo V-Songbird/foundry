@@ -6,7 +6,9 @@ import {
   readStdinJson,
   resolveProjectRoot,
   sessionIdOf,
+  settingOff,
 } from '../lib/host-adapter.mjs';
+import { formatScopeOutlineBlock } from '../lib/impact.mjs';
 import { evaluateTaskVerification, openTask } from '../lib/ledger.mjs';
 import { withoutHidden } from '../lib/unicode-guard.mjs';
 
@@ -29,12 +31,21 @@ function main() {
       const title = clean('title', String(task.title || ''));
       const touches = (task.planned_touches || []).map((p, i) => clean(`planned_touches[${i}]`, String(p)));
       const steps = evaluated.steps.map((s, i) => `${clean(`verify[${i}]`, s.command)} (${s.status})`);
-      activeTaskSummary = [
+      const summaryLines = [
         `Active Foundry task [${id}]: ${title}`,
         `base_head: ${evaluated.state.base_head || 'HEAD'} | tree_digest: ${evaluated.state.digest || 'none'}`,
         `writable planned_touches: ${touches.join(', ') || '(none)'}`,
         `verify steps: ${steps.join('; ') || '(none)'}`,
-      ].join('\n');
+      ];
+      if (!settingOff('SCOPE_OUTLINES')) {
+        try {
+          const outlineBlock = formatScopeOutlineBlock(root, task.planned_touches);
+          if (outlineBlock) summaryLines.push(outlineBlock);
+        } catch {
+          /* best-effort scope outline */
+        }
+      }
+      activeTaskSummary = summaryLines.join('\n');
     }
 
     const summary = buildPrecompactSummary(sessionIdOf(event), activeTaskSummary);
