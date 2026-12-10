@@ -18,7 +18,7 @@ Run `node "<foundry-root>/bin/foundry.mjs"` (or `foundry`). Prints one JSON line
 - `foundry task checkpoint --commit "<msg>"` — unverified mid-task commit; raw `git commit` is denied in an open task.
 - `foundry task start <id>` — set `in_progress`, seal `base_head`. Needs `verify[]`, else `NO_ACCEPTANCE`.
 - `foundry task widen --add <a,b> --why "<reason>" [--id <id>]` — widen `planned_touches`.
-- `foundry task close [<id>] [--timeout-ms <ms>] [--commit "<msg>"]` — check scope, 6-lang rules, run `verify[]` (red proof on `base_head` unless `--no-red`; old tests must pass unless `--changed-behaviour "<why>"`); seal `proof`.
+- `foundry task close [<id>] [--timeout-ms <ms>] [--commit "<msg>"]` — scope, 6-lang rules, run `verify[]` (red proof on `base_head`, none if added `--no-red`; old tests must pass unless `--changed-behaviour "<why>"`); seal `proof`.
 
 ## Overrides & Diagnostics
 

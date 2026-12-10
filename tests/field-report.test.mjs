@@ -714,3 +714,39 @@ describe('field report: a refusal names the running Foundry and a runnable allow
     });
   });
 });
+
+// Ghostlight field report (2026-12-10, entries 016/021): close ignored --no-red without a word, and the
+// NOT_DISCRIMINATING fix never said the old entry stays in_progress until the owner cancels it.
+describe('field report: close and --no-red', () => {
+  const CLI = fileURLToPath(new URL('../bin/foundry.mjs', import.meta.url)).replace(/\\/g, '/');
+
+  it('refuses --no-red at close and names the route, without closing', () => {
+    withRepo((repo) => {
+      executeCli(['task', 'add', '--title', 'T', '--touches', 'src/a.js', '--verify', 'node -e 0'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'src', 'a.js'), 'export const a = 2;\n');
+      assert.throws(
+        () => executeCli(['task', 'close', '001', '--no-red', 'docs only'], repo),
+        (err) => /--no-red is fixed at task add/.test(err.message) && /task add --no-red/.test(err.message) && /--status cancelled/.test(err.message)
+      );
+      assert.equal(executeCli(['task', 'show', '001'], repo).payload.entry.status, 'in_progress');
+    });
+  });
+
+  it('NOT_DISCRIMINATING names the owner line that cancels the entry', () => {
+    withRepo((repo) => {
+      executeCli(['task', 'add', '--title', 'T', '--touches', 'src/a.js', '--verify', 'node -e 0'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'src', 'a.js'), 'export const a = 2;\n');
+      const closed = executeCli(['task', 'close', '001'], repo).payload;
+      assert.equal(closed.code, 'NOT_DISCRIMINATING');
+      assert.ok(closed.fix.includes(`node "${CLI}" task update-status --id 001 --status cancelled`), closed.fix);
+    });
+  });
+
+  it('the skill does not offer --no-red on close', () => {
+    const skill = readFileSync(new URL('../skills/foundry/SKILL.md', import.meta.url), 'utf8');
+    const closeLine = skill.split('\n').find((l) => l.includes('foundry task close'));
+    assert.ok(closeLine && !/unless `--no-red`/.test(closeLine), closeLine);
+  });
+});
