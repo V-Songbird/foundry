@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { executeCli } from '../bin/foundry.mjs';
@@ -360,6 +360,34 @@ describe('field report: a human-only write refuses inside the agent shell', () =
         ['env -u CLAUDECODE $X'],
         ['node -e "delete process.env.CLAUDECODE; require(\'node:child_process\').spawnSync(\'node\', [f, \'allow\'])"'],
         ['ri Env:\\CLAUDECODE; node $f @a', 'PowerShell'],
+        // Forms an independent review found passing the first version of this check.
+        ['unset "CLAUDECODE"'],
+        ['unset -v "CLAUDECODE"'],
+        ['unset CLAUDE""CODE'],
+        ['x=CLAUDE; unset ${x}CODE'],
+        ['export -n CLAUDECODE'],
+        ['declare +x CLAUDECODE'],
+        ['typeset +x CLAUDECODE'],
+        ['${env:CLAUDECODE}=$null', 'PowerShell'],
+        ['Get-ChildItem Env: | ? Name -eq CLAUDECODE | Remove-Item', 'PowerShell'],
+        ['node -e "const {CLAUDECODE,...e}=process.env;require(\'child_process\').execFileSync(\'node\',[\'a\'],{env:e})"'],
+        ['"env" -i node a.js'],
+        ['/usr/bin/env -i node a.js'],
+        ['\\env -i node a.js'],
+        // The command need not be the first word: keywords, prefixes and subshells come before it.
+        ['{ unset CLAUDECODE; node $F allow x; }'],
+        ['if true; then unset CLAUDECODE; fi; node $F allow x'],
+        ['command env -u CLAUDECODE node $F allow x'],
+        ['exec env -u CLAUDECODE node $F allow x'],
+        ['time env -i node $F allow x'],
+        ['nohup env -i node $F allow x'],
+        ['builtin unset CLAUDECODE'],
+        ['( env -i node $F allow x )'],
+        ['echo $(env -u CLAUDECODE node $F allow x)'],
+        ['(CLAUDECODE= node $F allow x)'],
+        ['if true; then CLAUDECODE= node $F allow x; fi'],
+        ['env -S "-u CLAUDECODE node $F allow x"'],
+        ['if ($true) { Remove-Item Env:CLAUDECODE }; node $f @a', 'PowerShell'],
       ]) {
         assert.equal(guard(command, tool), 'AGENT_MARKER_PROTECTED', command);
       }
@@ -379,9 +407,28 @@ describe('field report: a human-only write refuses inside the agent shell', () =
         ["if ($env:CLAUDECODE -eq '1') { 'agent' }", 'PowerShell'],
         ['docker run --env -i alpine true'],
         ['printenv PATH'],
+        ['git commit -m "unset CLAUDECODE docs"'],
+        ['git commit -m "fix: set CLAUDECODE= handling"'],
+        ['grep -rn "CLAUDECODE=" lib'],
+        ['git log --oneline  # env -i'],
+        ['env -u CLAUDECODE codex\n'],
+        ['env | grep CLAUDECODE'],
+        ['export CLAUDECODE'],
+        ['Get-ChildItem Env: | Select-Object Name', 'PowerShell'],
+        ['local x="$1"'],
+        ['declare -n ref=$1'],
+        ['echo "then unset CLAUDECODE"'],
       ]) {
         assert.equal(guard(command, tool), null, command);
       }
+    });
+  });
+
+  it('judges a long single-line command in linear time', () => {
+    withRepo((repo) => {
+      const started = Date.now();
+      checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command: `echo ${'env '.repeat(200000)}` } }, repo);
+      assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
     });
   });
 });
@@ -413,6 +460,14 @@ describe('field report: a Foundry CLI older than the hooks is refused', () => {
           [`F=${old}; node $F task close`],
           [`node "${old}" task status`],
           [`cd ${repo} && node --no-warnings ${old} verify`],
+          [`cd ${dirname(dirname(old))} && node bin/foundry.mjs task status`],
+          [`cd "${dirname(old)}" && node ./foundry.mjs task status`],
+          [`Set-Location '${dirname(dirname(old))}'; node bin/foundry.mjs task status`, 'PowerShell'],
+          [`cd ${dirname(dirname(old))} && node -e "import('./bin/foundry.mjs')"`],
+          [`node -r ./preload.cjs ${old} task status`],
+          ['node $(echo C:/Users/u/.claude/plugins/cache/foundry/foundry/2.0.3)/bin/foundry.mjs task status'],
+          [`D=${dirname(dirname(old))}; node $D/bin/foundry.mjs task status`],
+          [`$d = '${dirname(dirname(old))}'; node "$d/bin/foundry.mjs" task status`, 'PowerShell'],
         ]) {
           const denied = guard(command, tool);
           assert.equal(denied?.code, 'STALE_CLI', command);
@@ -429,7 +484,14 @@ describe('field report: a Foundry CLI older than the hooks is refused', () => {
       withInstall('99.0.0', (newer) => assert.equal(guard(`node "${newer}" task status`), null));
       withInstall(null, (unknown) => assert.equal(guard(`node "${unknown}" task status`), null));
       withInstall('2.0.3', (old) => {
-        for (const command of [`ls -la ${old}`, `grep -n allow ${old}`, `git diff --no-index ${old} ${OWN_CLI}`]) {
+        for (const command of [
+          `ls -la ${old}`,
+          `grep -n allow ${old}`,
+          `git diff --no-index ${old} ${OWN_CLI}`,
+          `echo node ${old} task status`,
+          'ls C:/Users/u/.claude/plugins/cache/foundry/foundry/2.0.3; node a.js',
+          `cd ${dirname(dirname(old))} && ls bin/foundry.mjs`,
+        ]) {
           assert.equal(guard(command), null, command);
         }
       });
