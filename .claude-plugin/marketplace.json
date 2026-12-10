@@ -1,7 +1,7 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "foundry",
-  "description": "Compiled 3-host local engineering guardrails and single-ledger task engine for Claude Code, Codex and Antigravity.",
+  "description": "Local guardrails for AI coding agents on Claude Code, Codex and Antigravity.",
   "owner": {
     "name": "Victor Villegas",
     "email": "victor.villegas@tuta.com"
@@ -9,9 +9,9 @@
   "plugins": [
     {
       "name": "foundry",
-      "version": "2.1.1",
+      "version": "2.1.2",
       "source": "./",
-      "description": "Compiled 3-host local engineering guardrails and single-ledger task engine for Claude Code, Codex and Antigravity: YAGNI & dependency gates, 6-language anti-shortcut checks, invisible-Unicode guard, output compression, and DAG/wave roadmap CLI.",
+      "description": "Local guardrails for AI coding agents on Claude Code, Codex and Antigravity. Foundry runs the tests itself before a task is closed, blocks test-skipping shortcuts in 6 languages, checkpoints new dependencies, guards instruction files against invisible characters, and compresses noisy tool output on Claude Code.",
       "license": "MIT",
       "author": {
         "name": "Victor Villegas",
