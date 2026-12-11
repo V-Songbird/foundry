@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
-import { executeCli } from '../bin/foundry.mjs';
+import { executeCli } from '../cli/foundry.mjs';
 import { evaluateStopGate } from '../hooks/stop.mjs';
 import {
   claimSessionNote,
@@ -520,7 +520,7 @@ describe('Fix #15 & #16 — Stop hook question passthrough and 3-host compact JS
     }
   });
 
-  it('validates Foundry 2.0 package health, refs, and impact via bin/foundry.mjs', () => {
+  it('validates Foundry 2.0 package health, refs, and impact via cli/foundry.mjs', () => {
     const doc = executeCli(['doctor', '--hooks', '--refs', '--json'], FOUNDRY_ROOT);
     assert.equal(doc.exitCode, 0);
     assert.equal(doc.payload.ok, true);
@@ -1783,7 +1783,7 @@ describe('Task 105 — Primary-to-worktree isolation, fail-closed WORKTREE_MISSI
         'hooks/subagent-start.mjs',
         'hooks/pre-compact.mjs',
         'hooks/stop.mjs',
-        'bin/foundry.mjs',
+        'cli/foundry.mjs',
         'skills/foundry/SKILL.md',
       ]) {
         mkdirSync(join(pkgDir, rel, '..'), { recursive: true });
@@ -2082,7 +2082,7 @@ describe('Task 106 — Deterministic pre-release readiness gate (foundry doctor 
         'hooks/subagent-start.mjs',
         'hooks/pre-compact.mjs',
         'hooks/stop.mjs',
-        'bin/foundry.mjs',
+        'cli/foundry.mjs',
         'skills/foundry/SKILL.md',
         '.gitattributes',
         'LICENSE',
@@ -2096,9 +2096,9 @@ describe('Task 106 — Deterministic pre-release readiness gate (foundry doctor 
         writeFileSync(join(pkgDir, 'assets', a), 'PNG');
       }
       writeFileSync(join(pkgDir, 'README.md'), '# Foundry\n\nSee [Security](SECURITY.md) and [License](LICENSE).\n');
-      chmodSync(join(pkgDir, 'bin', 'foundry.mjs'), 0o755);
+      chmodSync(join(pkgDir, 'cli', 'foundry.mjs'), 0o755);
       execFileSync('git', ['add', '.'], { cwd: pkgDir });
-      execFileSync('git', ['update-index', '--chmod=+x', 'bin/foundry.mjs'], { cwd: pkgDir });
+      execFileSync('git', ['update-index', '--chmod=+x', 'cli/foundry.mjs'], { cwd: pkgDir });
       execFileSync('git', ['commit', '-q', '-m', 'foundry self pkg'], { cwd: pkgDir });
 
       // Populate 3 host caches + other plugins from the foundry marketplace alongside foundry@2.0.0!
@@ -2161,23 +2161,23 @@ describe('Task 106 — Deterministic pre-release readiness gate (foundry doctor 
       assert.ok(noOriginOnline.findings.some((f) => f.code === 'REMOTE_TAGS_UNREADABLE'));
 
       // safeCommitTask preserves git update-index --chmod=+x (100755) on Windows alongside content edits and leaves a clean index!
-      writeFileSync(join(pkgDir, 'bin', 'extra.mjs'), '#!/usr/bin/env node\nconsole.log("ok");\n');
-      execFileSync('git', ['add', 'bin/extra.mjs'], { cwd: pkgDir });
+      writeFileSync(join(pkgDir, 'cli', 'extra.mjs'), '#!/usr/bin/env node\nconsole.log("ok");\n');
+      execFileSync('git', ['add', 'cli/extra.mjs'], { cwd: pkgDir });
       execFileSync('git', ['commit', '-q', '-m', 'add 100644 extra.mjs'], { cwd: pkgDir });
       writeFileSync(join(pkgDir, '.gitignore'), '/ROADMAP.jsonl\n');
       execFileSync('git', ['add', '.gitignore'], { cwd: pkgDir });
       execFileSync('git', ['commit', '-q', '-m', 'ignore roadmap'], { cwd: pkgDir });
       executeCli(
-        ['task', 'add', '--id', '201', '--title', 'Chmod safeCommit test', '--touches', 'bin/extra.mjs,README.md', '--verify', 'node -e "process.exit(0)"', '--no-red', 'fixture'],
+        ['task', 'add', '--id', '201', '--title', 'Chmod safeCommit test', '--touches', 'cli/extra.mjs,README.md', '--verify', 'node -e "process.exit(0)"', '--no-red', 'fixture'],
         pkgDir
       );
       executeCli(['task', 'start', '201'], pkgDir);
-      execFileSync('git', ['update-index', '--chmod=+x', 'bin/extra.mjs'], { cwd: pkgDir });
+      execFileSync('git', ['update-index', '--chmod=+x', 'cli/extra.mjs'], { cwd: pkgDir });
       writeFileSync(join(pkgDir, 'README.md'), '# Foundry\n\nUpdated with +x preservation. See [Security](SECURITY.md) and [License](LICENSE).\n');
       const closedChmod = executeCli(['task', 'close', '201', '--commit', 'chore: preserve +x in safeCommitTask'], pkgDir);
       assert.equal(closedChmod.exitCode, 0);
       assert.equal(closedChmod.payload.commit.committed, true);
-      const lsExtra = execFileSync('git', ['ls-tree', 'HEAD', 'bin/extra.mjs'], { cwd: pkgDir, encoding: 'utf8' }).trim();
+      const lsExtra = execFileSync('git', ['ls-tree', 'HEAD', 'cli/extra.mjs'], { cwd: pkgDir, encoding: 'utf8' }).trim();
       assert.match(lsExtra, /^100755\s+blob\s+/, `safeCommitTask must commit 100755 mode, got: ${lsExtra}`);
       const statusPostClose = execFileSync('git', ['status', '--porcelain'], { cwd: pkgDir, encoding: 'utf8' }).trim();
       assert.equal(statusPostClose, '', `safeCommitTask must leave clean git index, got: ${statusPostClose}`);
@@ -2451,7 +2451,7 @@ describe('Test/build runner 1-line PASS summary, failure stack frames, foundry r
     assert.equal(isVerboseRunnerCommand('node -e "console.log(1)"'), false);
 
     // unwrapCommand recovers original command from `foundry run --`
-    assert.equal(unwrapCommand('node "/path/to/bin/foundry.mjs" run -- node --test tests/a.test.mjs'), 'node --test tests/a.test.mjs');
+    assert.equal(unwrapCommand('node "/path/to/cli/foundry.mjs" run -- node --test tests/a.test.mjs'), 'node --test tests/a.test.mjs');
     assert.equal(unwrapCommand('foundry run -- npm test'), 'npm test');
   });
 
@@ -2555,7 +2555,7 @@ describe('Test/build runner 1-line PASS summary, failure stack frames, foundry r
       const parsed = JSON.parse(hookOut);
       assert.equal(parsed.hookSpecificOutput?.permissionDecision, 'allow');
       assert.equal(parsed.hookSpecificOutput?.updatedInput?.description, 'Run pass suite');
-      assert.match(parsed.hookSpecificOutput?.updatedInput?.command, /bin\/foundry\.mjs" run -- node --test pass\.test\.mjs$/);
+      assert.match(parsed.hookSpecificOutput?.updatedInput?.command, /cli\/foundry\.mjs" run -- node --test pass\.test\.mjs$/);
 
       // 4. Non-runner command (`git status`) is NOT rewritten even when opt-in is enabled
       const gitHookOut = execFileSync(process.execPath, [join(process.cwd(), 'hooks', 'pre-tool.mjs'), 'claude'], {

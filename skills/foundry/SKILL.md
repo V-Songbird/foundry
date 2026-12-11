@@ -5,7 +5,7 @@ description: Drives the Foundry CLI (`foundry`): ROADMAP.jsonl task ledger, scop
 
 # Foundry CLI
 
-Run `node "<foundry-root>/bin/foundry.mjs"` (or `foundry`). Prints one JSON line; `<command> [<sub>] --help` lists its flags.
+Run `node "<foundry-root>/cli/foundry.mjs"`. Prints one JSON line; `<command> [<sub>] --help` lists its flags.
 
 ## Task Ledger (`ROADMAP.jsonl`)
 
