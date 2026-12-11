@@ -24,7 +24,7 @@ function initGitRepo(dir) {
 }
 
 function runCli(args, cwd, env = {}) {
-  const out = execFileSync(process.execPath, [join(WORKTREE_ROOT, 'bin', 'foundry.mjs'), ...args], {
+  const out = execFileSync(process.execPath, [join(WORKTREE_ROOT, 'cli', 'foundry.mjs'), ...args], {
     cwd,
     env: { ...process.env, ...env },
     encoding: 'utf8',

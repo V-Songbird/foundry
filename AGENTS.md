@@ -1,6 +1,6 @@
 # Foundry
 
-Foundry is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`) and CLI (`bin/foundry.mjs`) serving Claude Code, Codex, and Antigravity from one root repository with zero submodules.
+Foundry is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`) and CLI (`cli/foundry.mjs`) serving Claude Code, Codex, and Antigravity from one root repository with zero submodules.
 
 ## Architecture & Layout
 
@@ -19,7 +19,7 @@ Foundry is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`) and C
 | `lib/roadmap-reader.mjs` | Lightweight read-only `ROADMAP.jsonl` reader (`openTask`, `checkRoadmapGuard`, worktree bindings) for hot-path hooks |
 | `lib/ledger.mjs`, `lib/proof-runner.mjs`, `lib/verify-runner.mjs` | Single-ledger `ROADMAP.jsonl` engine: bakery lock, `base_head` sealing, `treeState`, `verify[]` run by `task close` with red and frozen proofs against `base_head` (on Windows each command's process tree is killed at the timeout), receipt trailers and `verifyCommit`, factual `loop-meter`, DAG/wave `pick-batch --worktree`, `safeCommitTask` |
 | `lib/doctor.mjs`, `lib/doctor-*.mjs`, `lib/impact.mjs` | Modular `foundry doctor` facade (`doctor-hooks`, `doctor-refs`, `doctor-sessions`, `doctor-release`) and `foundry impact [--map]` blob-SHA index |
-| `bin/foundry.mjs` | Unified CLI entrypoint (`task`, `allow`, `require-receipt`, `doctor`, `verify`, `impact`) emitting single-line compact JSON |
+| `cli/foundry.mjs` | Unified CLI entrypoint (`task`, `allow`, `require-receipt`, `doctor`, `verify`, `impact`) emitting single-line compact JSON |
 | `skills/foundry/SKILL.md` | Compact `<2 KB` CLI skill shared by Claude Code, Codex, and Antigravity |
 | `ROADMAP.jsonl` | Active single-ledger roadmap (local, gitignored) |
 | `tests/*.test.mjs` | Deterministic unit and multi-host subprocess integration tests |
@@ -27,7 +27,7 @@ Foundry is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`) and C
 ## Core Invariants
 
 1. **Zero dynamic code execution from target repositories:** Never call `import()` or execute files from an inspected repository. All check rules live in static `catalogue/*.json` data.
-2. **One ledger (`ROADMAP.jsonl`):** An `in_progress` entry defines `planned_touches` (writable scope), `verify[]` (acceptance commands), and `base_head` (sealed to `HEAD` on `task start`). Direct file edits to `ROADMAP.jsonl` are blocked by `pre-tool.mjs`; mutate via `bin/foundry.mjs task`.
+2. **One ledger (`ROADMAP.jsonl`):** An `in_progress` entry defines `planned_touches` (writable scope), `verify[]` (acceptance commands), and `base_head` (sealed to `HEAD` on `task start`). Direct file edits to `ROADMAP.jsonl` are blocked by `pre-tool.mjs`; mutate via `cli/foundry.mjs task`.
 3. **One process per hook event:** Keep `hooks/pre-tool.mjs` free of heavy subprocesses on clean paths (`~30 ms` in-process; `~67 ms` p50 subprocess on Windows including Node startup) and fail-open on unexpected internal errors (except protected harness/Git baseline targets, which fail-closed).
 4. **Version parity:** `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `.codex-plugin/plugin.json`, and `plugin.json` must carry identical `"version"` strings (`foundry doctor --hooks` enforces parity).
 
@@ -35,9 +35,9 @@ Foundry is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`) and C
 
 ```shell
 node --test
-node bin/foundry.mjs doctor --hooks --json
-node bin/foundry.mjs doctor --refs --json
-node bin/foundry.mjs doctor --release --json
+node cli/foundry.mjs doctor --hooks --json
+node cli/foundry.mjs doctor --refs --json
+node cli/foundry.mjs doctor --release --json
 claude plugin validate --profile directory .
 agy plugin validate .
 ```

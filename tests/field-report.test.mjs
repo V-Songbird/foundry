@@ -5,10 +5,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { executeCli, parseCliArgs } from '../bin/foundry.mjs';
+import { executeCli, parseCliArgs } from '../cli/foundry.mjs';
 import { PRIORITY_WEIGHT, VALID_STATUSES } from '../lib/ledger.mjs';
 import { allCatalogues, checkDeletedTests, checkHarnessGuard, checkScope, checkSource, readOverrides, specsForCatalogue } from '../lib/code-checks.mjs';
 import { collapseTemplates } from '../lib/compressor.mjs';
+import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
 import { checkDepGuard, checkImportGuard } from '../lib/dep-gates.mjs';
 import { evaluateStopGate } from '../hooks/stop.mjs';
 import { computePackagedTreeDigest } from '../lib/doctor-hooks.mjs';
@@ -298,7 +299,7 @@ describe('audit of 2.1.0: a JVM test disabled on one line with what follows is r
 // Artifex field report (2026-12-10): with the CLI path in a variable, `F=…; node $F allow …` and a
 // PowerShell splat of `task update-status` passed the text guard; one did in a real session.
 describe('field report: a human-only write refuses inside the agent shell', () => {
-  const CLI = fileURLToPath(new URL('../bin/foundry.mjs', import.meta.url));
+  const CLI = fileURLToPath(new URL('../cli/foundry.mjs', import.meta.url));
   const run = (repo, env, args) => {
     const r = spawnSync(process.execPath, [CLI, ...args, '--repo', repo], { env, encoding: 'utf8' });
     return { status: r.status, payload: JSON.parse(r.stdout.trim().split('\n').pop()) };
@@ -402,8 +403,8 @@ describe('field report: a human-only write refuses inside the agent shell', () =
         ['git commit -m "docs: the CLI refuses when CLAUDECODE=1"'],
         ['node -e "console.log(process.env.CLAUDECODE)"'],
         ['node -e "const m = process.env.CLAUDECODE; delete process.env.FORCE_COLOR"'],
-        ['node bin/foundry.mjs task add --title "Marker" --summary "keeps CLAUDECODE in the agent shell"'],
-        ['node bin/foundry.mjs task close --commit "fix: refuse writes when CLAUDECODE is set"'],
+        ['node cli/foundry.mjs task add --title "Marker" --summary "keeps CLAUDECODE in the agent shell"'],
+        ['node cli/foundry.mjs task close --commit "fix: refuse writes when CLAUDECODE is set"'],
         ['env -u CLAUDECODE agy -p "summarise the diff; then stop"'],
         ['Get-Item Env:CLAUDECODE', 'PowerShell'],
         ["if ($env:CLAUDECODE -eq '1') { 'agent' }", 'PowerShell'],
@@ -438,20 +439,20 @@ describe('field report: a human-only write refuses inside the agent shell', () =
 // Artifex field report (2026-12-10): the hooks were 2.1.0 while the agent ran a cached 2.0.3 CLI, so
 // three tasks closed with a proof that lacked the red and frozen runs. Every such call named the old path.
 describe('field report: a Foundry CLI older than the hooks is refused', () => {
-  const OWN_CLI = fileURLToPath(new URL('../bin/foundry.mjs', import.meta.url));
-  const withInstall = (version, fn) => {
+  const OWN_CLI = fileURLToPath(new URL('../cli/foundry.mjs', import.meta.url));
+  const withInstall = (version, fn, layout = 'bin') => {
     const dir = mkdtempSync(join(tmpdir(), 'foundry-install-'));
     try {
-      mkdirSync(join(dir, 'bin'));
-      writeFileSync(join(dir, 'bin', 'foundry.mjs'), '');
+      mkdirSync(join(dir, layout));
+      writeFileSync(join(dir, layout, 'foundry.mjs'), '');
       if (version) writeFileSync(join(dir, 'plugin.json'), JSON.stringify({ name: 'foundry', version }));
-      return fn(join(dir, 'bin', 'foundry.mjs'));
+      return fn(join(dir, layout, 'foundry.mjs'));
     } finally {
       rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   };
 
-  it('refuses running an older install, however the path reaches node', () => {
+  for (const layout of ['bin', 'cli']) it(`refuses running an older install under ${layout}/, however the path reaches node`, () => {
     withRepo((repo) => {
       const guard = (command, tool = 'Bash') => checkHarnessGuard({ tool, cwd: repo, input: { command } }, repo);
       withInstall('2.0.3', (old) => {
@@ -462,21 +463,29 @@ describe('field report: a Foundry CLI older than the hooks is refused', () => {
           [`F=${old}; node $F task close`],
           [`node "${old}" task status`],
           [`cd ${repo} && node --no-warnings ${old} verify`],
-          [`cd ${dirname(dirname(old))} && node bin/foundry.mjs task status`],
+          [`cd ${dirname(dirname(old))} && node ${layout}/foundry.mjs task status`],
           [`cd "${dirname(old)}" && node ./foundry.mjs task status`],
-          [`Set-Location '${dirname(dirname(old))}'; node bin/foundry.mjs task status`, 'PowerShell'],
-          [`cd ${dirname(dirname(old))} && node -e "import('./bin/foundry.mjs')"`],
+          [`Set-Location '${dirname(dirname(old))}'; node ${layout}/foundry.mjs task status`, 'PowerShell'],
+          [`cd ${dirname(dirname(old))} && node -e "import('./${layout}/foundry.mjs')"`],
           [`node -r ./preload.cjs ${old} task status`],
-          ['node $(echo C:/Users/u/.claude/plugins/cache/foundry/foundry/2.0.3)/bin/foundry.mjs task status'],
-          [`D=${dirname(dirname(old))}; node $D/bin/foundry.mjs task status`],
-          [`$d = '${dirname(dirname(old))}'; node "$d/bin/foundry.mjs" task status`, 'PowerShell'],
+          [`node $(echo C:/Users/u/.claude/plugins/cache/foundry/foundry/2.0.3)/${layout}/foundry.mjs task status`],
+          [`D=${dirname(dirname(old))}; node $D/${layout}/foundry.mjs task status`],
+          [`$d = '${dirname(dirname(old))}'; node "$d/${layout}/foundry.mjs" task status`, 'PowerShell'],
         ]) {
           const denied = guard(command, tool);
           assert.equal(denied?.code, 'STALE_CLI', command);
-          assert.match(denied.fix, /foundry\.mjs/);
+          assert.match(denied.fix, /[\\/]cli[\\/]foundry\.mjs"/);
         }
-      });
+      }, layout);
     });
+  });
+
+  it('ships its CLI from cli/ with no tracked file under bin/, which claude.ai refuses', () => {
+    assert.equal(execFileSync('git', ['ls-files', 'bin'], { cwd: FOUNDRY_ROOT, encoding: 'utf8' }).trim(), '');
+    assert.match(execFileSync('git', ['ls-files', '-s', 'cli/foundry.mjs'], { cwd: FOUNDRY_ROOT, encoding: 'utf8' }), /^100755 /);
+    const run = spawnSync(process.execPath, [OWN_CLI, 'task', '--help'], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    assert.match(JSON.parse(run.stdout).identity.cli, /\/cli\/foundry\.mjs"$/);
   });
 
   it('lets through its own CLI, a newer one, one without a version, and commands that only name the old path', () => {
@@ -639,7 +648,7 @@ describe('field report: the stop gate sends counts and short lists', () => {
 // Artifex field report (2026-12-10): a deny suggested a bare `foundry allow` for the first file only and
 // no --repo, so six of the owner's seven pastes landed in the wrong repo or an older CLI's store.
 describe('field report: a refusal names the running Foundry and a runnable allow line', () => {
-  const CLI = fileURLToPath(new URL('../bin/foundry.mjs', import.meta.url));
+  const CLI = fileURLToPath(new URL('../cli/foundry.mjs', import.meta.url));
   const HOOKS = fileURLToPath(new URL('../hooks/', import.meta.url));
   const VERSION = JSON.parse(readFileSync(new URL('../plugin.json', import.meta.url), 'utf8')).version;
   const slash = (p) => p.replace(/\\/g, '/');
@@ -719,7 +728,7 @@ describe('field report: a refusal names the running Foundry and a runnable allow
 // Ghostlight field report (2026-12-10, entries 016/021): close ignored --no-red without a word, and the
 // NOT_DISCRIMINATING fix never said the old entry stays in_progress until the owner cancels it.
 describe('field report: close and --no-red', () => {
-  const CLI = fileURLToPath(new URL('../bin/foundry.mjs', import.meta.url)).replace(/\\/g, '/');
+  const CLI = fileURLToPath(new URL('../cli/foundry.mjs', import.meta.url)).replace(/\\/g, '/');
 
   it('refuses --no-red at close and names the route, without closing', () => {
     withRepo((repo) => {
@@ -886,7 +895,7 @@ describe('field report: every command answers --help with its own flags', () => 
   });
 
   it('keeps human-only writes refused in the agent shell, and answers help elsewhere there', () => {
-    const CLI = fileURLToPath(new URL('../bin/foundry.mjs', import.meta.url));
+    const CLI = fileURLToPath(new URL('../cli/foundry.mjs', import.meta.url));
     withOpenTask((repo, dataDir) => {
       const owner = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
       delete owner.CLAUDECODE;
@@ -913,7 +922,7 @@ describe('field report: reading the overrides into a file is still a read', () =
     withRepo((repo) => {
       for (const command of [
         'foundry allow --list > out.txt',
-        'node bin/foundry.mjs allow --list --json >> out.txt',
+        'node cli/foundry.mjs allow --list --json >> out.txt',
         `foundry allow --list > "${slashed(repo)}/out.txt"`,
         'foundry allow --help > help.txt',
         'foundry allow --list > /dev/null',
@@ -1129,5 +1138,75 @@ describe('field report: the import guard skips a drive-letter path and the packa
       },
     });
     assert.deepEqual(importDenial({ manifest: named, call })?.packages, ['axios']);
+  });
+});
+
+// Artifex field report K6/KF8: running the CLI by its plugin path and writing a file elsewhere was refused,
+// because the rule matched the plugin path anywhere in a command that also had a write verb.
+describe('field report: the plugin guard fires only when the plugin folder is the write target', () => {
+  const R = FOUNDRY_ROOT.replace(/\\/g, '/');
+  const guard = (repo, command, tool = 'PowerShell') => checkHarnessGuard({ tool, cwd: repo, input: { command } }, repo)?.code ?? null;
+
+  it('lets the CLI run by its plugin path with its output written elsewhere', () => {
+    withRepo((repo) => {
+      const out = `${repo.replace(/\\/g, '/')}/out.txt`;
+      const commands = [
+        `node ${R}/cli/foundry.mjs task status | Out-File ${out}`,
+        `node '${R}/cli/foundry.mjs' task close 1 --json | Out-File -FilePath ${out}`,
+        `node --no-warnings "${R}/cli/foundry.mjs" doctor --json; Remove-Item ${out}`,
+        `node "$env:CLAUDE_PLUGIN_ROOT/cli/foundry.mjs" task status | Set-Content ${out}`,
+        `(node ${R}/cli/foundry.mjs task status) | Add-Content ${out}`,
+        `$(node ${R}/cli/foundry.mjs task status) | Out-File ${out}`,
+      ];
+      if (process.platform === 'win32') commands.push(`node "${FOUNDRY_ROOT}\\cli\\foundry.mjs" task status | Set-Content ${out}`);
+      for (const command of commands) assert.equal(guard(repo, command), null, command);
+    });
+  });
+
+  it('still refuses a write whose target is in the plugin folder', () => {
+    withRepo((repo) => {
+      for (const [command, tool] of [
+        [`node ${R}/cli/foundry.mjs task status; Remove-Item ${R}/lib/x`],
+        [`$p = '${R}/lib/x'; Set-Content $p 1`],
+        [`cp x ${R}/lib/`, 'Bash'],
+        [`node ${R}/cli/foundry.mjs task status; cp x ${R}/lib/`, 'Bash'],
+        [`node ${R}/cli/foundry.mjs x > ${R}/lib/y`, 'Bash'],
+        [`node ${R}/cli/foundry.mjs x | Out-File ${R}/lib/y`],
+        [`node ${R}/cli/foundry.mjs status; node -e "require('fs').writeFileSync('${R}/lib/x','')"`, 'Bash'],
+        [`node -e "require('fs').writeFileSync('${R}/cli/foundry.mjs','')"`, 'Bash'],
+        [`node -e "require('fs').writeFileSync(process.argv[1],'')" ${R}/lib/x`, 'Bash'],
+        [`$f = '${R}/cli/foundry.mjs'; Set-Content $f 1`],
+        [`node ${R}/cli/foundry.mjs status; Set-Content "$env:CLAUDE_PLUGIN_ROOT/lib/x" 1`],
+        [`node "$env:CLAUDE_PLUGIN_ROOT/cli/foundry.mjs" status; Set-Content "$env:CLAUDE_PLUGIN_ROOT/lib/x" 1`],
+        [`node ${R}/cli/foundry.mjs status; Set-Content -Path:${R}/lib/x 1`],
+        [`node ${R}/cli/foundry.mjs status; Set-Location ${R}/lib; Remove-Item x`],
+        [`node ${R}/cli/foundry.mjs status --out ${R}/lib/x | Out-File o.txt`],
+        [`node -r ${R}/cli/foundry.mjs -e "require('fs').writeFileSync('${R}/lib/x','')"`, 'Bash'],
+        [`node --require=${R}/lib/x.cjs ${R}/cli/foundry.mjs status | Out-File o.txt`],
+        [`node ${R}/cli/foundry.mjs status; $d = '${R}'; Set-Content "$d/lib/x" 1`],
+        [`node ${R}/cli/foundry.mjs status; Remove-Item ${R}/cli/foundry.mjs`],
+        [`node ${R}/cli/foundry.mjs ${R}/cli/foundry.mjs | Out-File o.txt`],
+        [`node ${R}/cli/foundry.mjs.bak status | Out-File o.txt`],
+        [`node ${R}/cli/foundry.mjs/../../lib/x status | Out-File o.txt`],
+        [`echo node ${R}/cli/foundry.mjs; Set-Content ${R}/lib/x 1`],
+        [`node -e "require('fs').writeFileSync(process.argv[1].trim().split(' ').pop(),'')" "; node ${R}/cli/foundry.mjs "`, 'Bash'],
+        [`node -e "require('fs').writeFileSync(process.argv[1].split(' ')[3],'')" "a\\" ; node ${R}/cli/foundry.mjs ; \\""`, 'Bash'],
+        [`node - <<'E'\nconst p = \`\nnode ${R}/cli/foundry.mjs\n\`.trim().split(' ')[1]; require('fs').writeFileSync(p,'')\nE`, 'Bash'],
+        [`$s = @"\nnode ${R}/cli/foundry.mjs\n"@; Set-Content $s.Split(' ')[1].Trim() 1`],
+        [`$s = "a\`" ; node ${R}/cli/foundry.mjs ; \`""; Set-Content $s.Split(' ')[3] 1`],
+        [`node ${R}/cli/foundry.mjs; truncate -s 0 $_`, 'Bash'],
+        [`node ${R}/cli/foundry.mjs; node -e "require('fs').unlinkSync(process.argv[1])" $_`, 'Bash'],
+        [`node -e "require('fs').writeFileSync(process.argv.at(-1),'')" \\; node ${R}/cli/foundry.mjs`, 'Bash'],
+        [`node -e "require('fs').writeFileSync(process.argv.at(-1),'')" \\\nnode ${R}/cli/foundry.mjs`, 'Bash'],
+        [`node -e "require('fs').writeFileSync(process.argv.at(-1),'')" \`\nnode ${R}/cli/foundry.mjs`],
+        [`node -e "require('fs').writeFileSync(process.argv.at(-1),'')" --% ; node ${R}/cli/foundry.mjs`],
+        [`true # '\nnode -e 'require("fs").writeFileSync(process.argv[1].split(" ")[2],"")' '; node ${R}/cli/foundry.mjs '`, 'Bash'],
+        [`$s = “x ; node ${R}/cli/foundry.mjs ; y”; Set-Content $s.Split(' ')[3] 1`],
+        [`node ${R}/cli/foundry.mjs; Set-Content ([Environment]::CommandLine.Split(' ')[1]) 1`],
+        [`node ${R}/cli/foundry.mjs | Out-File o.txt; Remove-Item $args[0]`],
+      ]) {
+        assert.equal(guard(repo, command, tool), 'HARNESS_PLUGIN_PROTECTED', command);
+      }
+    });
   });
 });

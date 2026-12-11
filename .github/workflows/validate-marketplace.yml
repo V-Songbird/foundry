@@ -26,7 +26,7 @@ jobs:
 
       - name: Verify package manifests, hooks and Markdown references
         run: |
-          node bin/foundry.mjs doctor --hooks --refs --json
+          node cli/foundry.mjs doctor --hooks --refs --json
 
       - name: Validate Claude Code directory plugin and catalog
         run: |

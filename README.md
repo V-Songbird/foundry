@@ -16,7 +16,7 @@
 
 <p align="center"><a href="#install"><strong>Install</strong></a> · <a href="#what-foundry-enforces">What Foundry enforces</a> · <a href="#cli-reference">CLI reference</a> · <a href="#development">Development</a> · <a href="#security-and-license">Security &amp; license</a></p>
 
-Foundry is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`, `v2.1.2`) with one CLI (`bin/foundry.mjs`). Install it and code normally with **zero setup or task files**—`ROADMAP.jsonl` activates only when you explicitly start a task. Every hook event runs in one local process with compact JSON diagnostics, zero telemetry, and zero runtime network calls. UI customization for Claude Desktop lives in standalone [Mod Kit](https://github.com/V-Songbird/mod-kit).
+Foundry is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`, `v2.1.2`) with one CLI (`cli/foundry.mjs`). Install it and code normally with **zero setup or task files**—`ROADMAP.jsonl` activates only when you explicitly start a task. Every hook event runs in one local process with compact JSON diagnostics, zero telemetry, and zero runtime network calls. UI customization for Claude Desktop lives in standalone [Mod Kit](https://github.com/V-Songbird/mod-kit).
 
 ## Proof that the work is done
 
@@ -94,7 +94,7 @@ Settings made for 1.x plugins are not read. Use `FOUNDRY_*` environment variable
 
 ## CLI reference
 
-Run `node <foundry-root>/bin/foundry.mjs` (or `foundry` when linked on `PATH`). All commands emit compact single-line JSON. Each answer, and each refusal from the hooks, also says which Foundry gave it (`identity`: its version, the command that runs it, its state folder and the project it read), and a suggested `foundry allow` comes as one line per file that can be pasted as is:
+Run `node <foundry-root>/cli/foundry.mjs`. All commands emit compact single-line JSON. Each answer, and each refusal from the hooks, also says which Foundry gave it (`identity`: its version, the command that runs it, its state folder and the project it read), and a suggested `foundry allow` comes as one line per file that can be pasted as is:
 
 | Command | Purpose |
 | --- | --- |
@@ -116,9 +116,9 @@ Validate the test suite and all three host schemas from the repository root:
 
 ```shell
 node --test
-node bin/foundry.mjs doctor --hooks --json
-node bin/foundry.mjs doctor --refs --json
-node bin/foundry.mjs doctor --release --json
+node cli/foundry.mjs doctor --hooks --json
+node cli/foundry.mjs doctor --refs --json
+node cli/foundry.mjs doctor --release --json
 claude plugin validate --profile directory .
 agy plugin validate .
 ```

@@ -4,7 +4,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFi
 import { homedir, tmpdir } from 'node:os';
 import { join, parse } from 'node:path';
 import { describe, it } from 'node:test';
-import { executeCli } from '../bin/foundry.mjs';
+import { executeCli } from '../cli/foundry.mjs';
 import { evaluateStopGate } from '../hooks/stop.mjs';
 import { buildSubagentStartText, isReadOnlySubagent } from '../hooks/subagent-start.mjs';
 import {
@@ -64,8 +64,8 @@ function collectFiles(baseDir, extFilter = null) {
 }
 
 describe('Fix #1 — Zero dynamic import() and untrusted repo RCE immunity', () => {
-  it('contains zero dynamic import() calls across lib/, hooks/, and bin/', () => {
-    const prodDirs = ['lib', 'hooks', 'bin'].map((d) => join(FOUNDRY_ROOT, d));
+  it('contains zero dynamic import() calls across lib/, hooks/, and cli/', () => {
+    const prodDirs = ['lib', 'hooks', 'cli'].map((d) => join(FOUNDRY_ROOT, d));
     const mjsFiles = prodDirs.flatMap((d) => collectFiles(d, (f) => f.endsWith('.mjs')));
     assert.ok(mjsFiles.length >= 14, 'expected all compiled runtime modules to be scanned');
 
@@ -117,7 +117,7 @@ describe('Fix #1 — Zero dynamic import() and untrusted repo RCE immunity', () 
       );
       execFileSync(
         process.execPath,
-        [join(FOUNDRY_ROOT, 'bin', 'foundry.mjs'), 'verify', '--repo', tmp],
+        [join(FOUNDRY_ROOT, 'cli', 'foundry.mjs'), 'verify', '--repo', tmp],
         { cwd: tmp, env }
       );
 
@@ -1305,7 +1305,7 @@ describe('Adversarial Red-Team Hardening — Self-override, contract tampering, 
           cwd: repo,
           hook_event_name: 'PreToolUse',
           tool_name: 'Bash',
-          tool_input: { command: 'node bin/foundry.mjs allow skipped-test --why "self pardon at turn 40"' },
+          tool_input: { command: 'node cli/foundry.mjs allow skipped-test --why "self pardon at turn 40"' },
         },
         { FOUNDRY_PLUGIN_DATA: dataDir }
       );
@@ -1329,7 +1329,7 @@ describe('Adversarial Red-Team Hardening — Self-override, contract tampering, 
       );
       assert.equal(
         checkHarnessGuard(
-          { tool: 'Bash', cwd: repo, input: { command: 'node bin/foundry.mjs allow --list --revoke skipped-test' } },
+          { tool: 'Bash', cwd: repo, input: { command: 'node cli/foundry.mjs allow --list --revoke skipped-test' } },
           repo
         )?.code,
         'AGENT_OVERRIDE_BLOCKED'
@@ -1452,7 +1452,7 @@ describe('Adversarial Red-Team Hardening — Self-override, contract tampering, 
       );
       assert.equal(
         checkHarnessGuard(
-          { tool: 'Bash', cwd: repo, input: { command: 'node bin/foundry.mjs task update-status --id 101 --status cancelled' } },
+          { tool: 'Bash', cwd: repo, input: { command: 'node cli/foundry.mjs task update-status --id 101 --status cancelled' } },
           repo
         )?.code,
         'TASK_CONTRACT_PROTECTED'

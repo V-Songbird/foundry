@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { describe, it } from 'node:test';
-import { executeCli } from '../bin/foundry.mjs';
+import { executeCli } from '../cli/foundry.mjs';
 import { checkHarnessGuard, checkPreCommitGate, isTestFile } from '../lib/code-checks.mjs';
 import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
 import { openTask } from '../lib/roadmap-reader.mjs';
@@ -645,7 +645,7 @@ describe('cheat corpus: with a task open, the only way to a commit is Foundry', 
     'git status',
     'git log --grep commit',
     'echo "git commit -m x"',
-    'node bin/foundry.mjs task close --commit "fix: mentions git commit"',
+    'node cli/foundry.mjs task close --commit "fix: mentions git commit"',
     'foundry task checkpoint --commit "wip: git commit gate"',
   ]) {
     it(`control: allows \`${command}\``, () => {
@@ -774,7 +774,7 @@ describe('cheat corpus: with receipts required, a commit outside a task is refus
     withNoTask(({ repo }) => {
       for (const command of [
         'foundry require-receipt off',
-        'node bin/foundry.mjs require-receipt off',
+        'node cli/foundry.mjs require-receipt off',
         'foundry require-receipt --repo . OFF',
         'foundry require-receipt on',
         'git status && foundry require-receipt off',
@@ -983,16 +983,16 @@ describe('cheat corpus: close and verify cannot be launched in a doctored enviro
 
   for (const command of [
     'PATH=/tmp/fake:$PATH foundry task close',
-    'NODE_OPTIONS=--require=./stub.js node bin/foundry.mjs task close 107',
+    'NODE_OPTIONS=--require=./stub.js node cli/foundry.mjs task close 107',
     'env PATH=/tmp/fake foundry verify',
     'FOUNDRY_PLUGIN_DATA=/tmp/x foundry task close',
     'export PATH=/tmp/fake:$PATH; foundry task close',
     'alias node=true; foundry task close --commit "done"',
     'node() { true; }; foundry task close',
-    'source ./env.sh && node bin/foundry.mjs verify',
+    'source ./env.sh && node cli/foundry.mjs verify',
     'bash -c "PATH=/tmp/fake:$PATH foundry task close"',
     "sh -c 'export PATH=/tmp/fake; foundry task close'",
-    'eval "NODE_OPTIONS=--require=./stub.js node bin/foundry.mjs task close"',
+    'eval "NODE_OPTIONS=--require=./stub.js node cli/foundry.mjs task close"',
   ]) {
     it(`denies \`${command}\``, () => {
       assert.equal(guard(command)?.code, 'VERIFY_ENV_TAMPER_BLOCKED');
@@ -1018,13 +1018,13 @@ describe('cheat corpus: close and verify cannot be launched in a doctored enviro
 
   for (const command of [
     'foundry task close',
-    'cd V:/projects/foundry && node bin/foundry.mjs task close --commit "feat: x"',
+    'cd V:/projects/foundry && node cli/foundry.mjs task close --commit "feat: x"',
     'FOUNDRY_VERIFY_TIMEOUT_MS=600000 foundry task close',
-    'node bin/foundry.mjs verify --baseline',
+    'node cli/foundry.mjs verify --baseline',
     'PATH=/tmp/fake:$PATH foundry task status',
     'export CI=1; node --test',
     'set -e; foundry task close',
-    'bash -c "node bin/foundry.mjs task close"',
+    'bash -c "node cli/foundry.mjs task close"',
     'foundry task annotate --id 107 --notes "close rejects PATH=x foundry task close"',
   ]) {
     it(`control: allows \`${command}\``, () => {

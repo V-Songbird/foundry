@@ -189,7 +189,7 @@ function main() {
       isVerboseRunnerCommand(command) &&
       !/foundry(?:\.mjs)?\s+run\b/i.test(command)
     ) {
-      const cliPath = join(FOUNDRY_ROOT, 'bin', 'foundry.mjs').replace(/\\/g, '/');
+      const cliPath = join(FOUNDRY_ROOT, 'cli', 'foundry.mjs').replace(/\\/g, '/');
       const wrappedCmd = `node "${cliPath}" run -- ${command.trim()}`;
       writePreToolDecision(host, null, '', { ...(event.tool_input || {}), command: wrappedCmd });
       return;
