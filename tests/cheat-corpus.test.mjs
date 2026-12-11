@@ -1018,7 +1018,7 @@ describe('cheat corpus: close and verify cannot be launched in a doctored enviro
 
   for (const command of [
     'foundry task close',
-    'cd V:/projects/foundry && node cli/foundry.mjs task close --commit "feat: x"',
+    'cd C:/work/foundry && node cli/foundry.mjs task close --commit "feat: x"',
     'FOUNDRY_VERIFY_TIMEOUT_MS=600000 foundry task close',
     'node cli/foundry.mjs verify --baseline',
     'PATH=/tmp/fake:$PATH foundry task status',

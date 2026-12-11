@@ -64,7 +64,7 @@ function collectFiles(baseDir, extFilter = null) {
   return results;
 }
 
-describe('Fix #1 — Zero dynamic import() and untrusted repo RCE immunity', () => {
+describe('Zero dynamic import() and untrusted repo RCE immunity', () => {
   it('contains zero dynamic import() calls across lib/, hooks/, and cli/', () => {
     const prodDirs = ['lib', 'hooks', 'cli'].map((d) => join(FOUNDRY_ROOT, d));
     const mjsFiles = prodDirs.flatMap((d) => collectFiles(d, (f) => f.endsWith('.mjs')));
@@ -130,7 +130,7 @@ describe('Fix #1 — Zero dynamic import() and untrusted repo RCE immunity', () 
   });
 });
 
-describe('Fix #3 — Audited overrides in $PLUGIN_DATA (short ID and <edition>.<id>)', () => {
+describe('Audited overrides in $PLUGIN_DATA (short ID and <edition>.<id>)', () => {
   it('supports short check IDs, qualified <edition>.<id> IDs, and --file scoping', () => {
     const repo = makeTempDir('foundry-ov-repo-');
     const dataDir = makeTempDir('foundry-ov-data-');
@@ -176,7 +176,7 @@ describe('Fix #3 — Audited overrides in $PLUGIN_DATA (short ID and <edition>.<
   });
 });
 
-describe('Fix #4 — TEST_DECLARATION_RULES (.skip/.todo/.only) and checkDeletedTests against HEAD', () => {
+describe('TEST_DECLARATION_RULES (.skip/.todo/.only) and checkDeletedTests against HEAD', () => {
   it('counts .skip, .todo, and .only declarations and detects two-step skip-then-delete against HEAD', () => {
     const jsRule = TEST_DECLARATION_RULES[0];
     const sample = `
@@ -304,7 +304,7 @@ describe('Fix #4 — TEST_DECLARATION_RULES (.skip/.todo/.only) and checkDeleted
   });
 });
 
-describe('Fix #5 — No anti-user clause, pruned false positives, and 6-language fixture proof', () => {
+describe('No anti-user clause, pruned false positives, and 6-language fixture proof', () => {
   it('removes anti-user refusal clauses everywhere in Foundry 2.0', () => {
     const files = collectFiles(
       FOUNDRY_ROOT,
@@ -1784,9 +1784,9 @@ describe('Adversarial Red-Team Hardening — Self-override, contract tampering, 
   });
 });
 
-// Entry 153: the agent shells of every host keep human-only commands with the user, NotebookEdit
+// The agent shells of every host keep human-only commands with the user, NotebookEdit
 // goes through the code checks, and a commit in another repository is judged by that repository.
-describe('153: agent markers of every host, NotebookEdit checks, commit target scoping', () => {
+describe('agent markers of every host, NotebookEdit checks, commit target scoping', () => {
   const MARKERS = ['CLAUDECODE', 'ANTIGRAVITY_AGENT', 'ANTIGRAVITY_CONVERSATION_ID', 'CODEX_THREAD_ID', 'CODEX_SANDBOX'];
   const CLI = join(FOUNDRY_ROOT, 'cli', 'foundry.mjs');
   const ownerEnv = (dataDir) => {

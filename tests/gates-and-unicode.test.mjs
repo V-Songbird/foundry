@@ -20,14 +20,13 @@ function makeTempDir(prefix = 'foundry-gates-') {
 }
 
 function makeNonTempDir(prefix = 'foundry-non-tmp-') {
-  // Place under FOUNDRY_ROOT/.private-test-tmp? No — use a temp folder outside tmpdir?
-  // Wait: tmpdir() IS exempt from file-meter! So to test file-meter counting non-exempt files,
+  // tmpdir() is exempt from file-meter, so to test file-meter counting non-exempt files
   // we simulate a path inside a synthetic project dir that is NOT under tmpdir() (without writing to disk,
-  // since checkFileMeter inspects normalized call paths before the file exists!).
-  return join('V:\\projects\\__foundry_virtual_fixture__', `${prefix}${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  // since checkFileMeter inspects normalized call paths before the file exists).
+  return join('C:\\work\\__foundry_virtual_fixture__', `${prefix}${Date.now()}-${Math.random().toString(36).slice(2)}`);
 }
 
-describe('Fix #7 — Antigravity edit_file.Edits and write_file.Append normalization & enforcement', () => {
+describe('Antigravity edit_file.Edits and write_file.Append normalization & enforcement', () => {
   it('enforces import-guard, manifest-guard, unicode-guard, and code-checks on edit_file.Edits and write_file.Append', () => {
     const repo = makeTempDir('foundry-ag-');
     const dataDir = makeTempDir('foundry-ag-data-');
@@ -137,7 +136,7 @@ describe('Fix #7 — Antigravity edit_file.Edits and write_file.Append normaliza
   });
 });
 
-describe('Fix #8 — Monorepo-unioned installedDeps up to repository root', () => {
+describe('Monorepo-unioned installedDeps up to repository root', () => {
   it('unions ancestor and subpackage package.json manifests up to the monorepo root', () => {
     const mono = makeTempDir('foundry-mono-');
     try {
@@ -197,7 +196,7 @@ describe('Fix #8 — Monorepo-unioned installedDeps up to repository root', () =
   });
 });
 
-describe('Fix #9 — import-guard blankRegions and ^py normalization restricted to Python', () => {
+describe('import-guard blankRegions and ^py normalization restricted to Python', () => {
   it('ignores fake imports inside JS comments/strings/templates and Python docstrings', () => {
     const repo = makeTempDir('foundry-imp-');
     try {
@@ -283,10 +282,10 @@ describe('Fix #9 — import-guard blankRegions and ^py normalization restricted 
   });
 });
 
-describe('Fix #10 — file-meter scratch exemptions vs ~/.gemini/antigravity/scratch/<app>/', () => {
+describe('file-meter scratch exemptions vs ~/.gemini/antigravity/scratch/<app>/', () => {
   it('exempts /brain/<id>/scratch/ and %LOCALAPPDATA%\\Temp while counting ~/.gemini/antigravity/scratch/<app>/', () => {
-    const brainScratch = 'C:\\Users\\Songbird\\.gemini\\antigravity\\brain\\54ad51f7-7560-4756-b6f9-606b7b870c83\\scratch\\helper.mjs';
-    const localTemp = join(process.env.LOCALAPPDATA || 'C:\\Users\\Songbird\\AppData\\Local', 'Temp', 'probe.mjs');
+    const brainScratch = 'C:\\Users\\u\\.gemini\\antigravity\\brain\\54ad51f7-7560-4756-b6f9-606b7b870c83\\scratch\\helper.mjs';
+    const localTemp = join(process.env.LOCALAPPDATA || 'C:\\Users\\u\\AppData\\Local', 'Temp', 'probe.mjs');
     const agAppScratch = join(homedir(), '.gemini', 'antigravity', 'scratch', 'todo-app', 'file');
 
     assert.equal(isExemptFileMeterPath(brainScratch), true);
@@ -303,7 +302,7 @@ describe('Fix #10 — file-meter scratch exemptions vs ~/.gemini/antigravity/scr
         tool: 'Write',
         cwd: virtualRoot,
         input: {
-          file_path: `C:\\Users\\Songbird\\.gemini\\antigravity\\brain\\54ad51f7-7560\\scratch\\s${i}.mjs`,
+          file_path: `C:\\Users\\u\\.gemini\\antigravity\\brain\\54ad51f7-7560\\scratch\\s${i}.mjs`,
           content: 'export const x = 1;\n',
         },
       };
@@ -335,7 +334,7 @@ describe('Fix #10 — file-meter scratch exemptions vs ~/.gemini/antigravity/scr
   });
 });
 
-describe('Fix #11 — unicode-guard full instruction file coverage', () => {
+describe('unicode-guard full instruction file coverage', () => {
   it('guards AGENTS.md, CLAUDE.md, GEMINI.md, *.local.md, *.override.md, and .github/copilot-instructions.md', () => {
     const repo = makeTempDir('foundry-uni-');
     try {
@@ -381,9 +380,9 @@ describe('Fix #11 — unicode-guard full instruction file coverage', () => {
   });
 });
 
-describe('Task 106 — Antigravity full /brain/<id>/ file-meter exemption and turnKeyOf boundary precision', () => {
+describe('Antigravity full /brain/<id>/ file-meter exemption and turnKeyOf boundary precision', () => {
   it('exempts all /brain/<conv-id>/ artifact paths while keeping ~/.gemini/antigravity/scratch/<app>/ metered', () => {
-    const convBase = 'C:\\Users\\Songbird\\.gemini\\antigravity\\brain\\e1f1a586-8c4b-42d9-903a-05f84c998eaf';
+    const convBase = 'C:\\Users\\u\\.gemini\\antigravity\\brain\\e1f1a586-8c4b-42d9-903a-05f84c998eaf';
     for (const sub of ['helper.mjs', 'plan.ts', 'media\\render.js', '.system_generated\\steps\\2\\probe.mjs', 'scratch\\s.mjs']) {
       assert.equal(isExemptFileMeterPath(join(convBase, sub)), true, `Expected ${sub} in /brain/<id>/ to be exempt`);
     }

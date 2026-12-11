@@ -84,7 +84,7 @@ function main() {
     const task = openTask(root);
     const taskId = task?.id ?? null;
 
-    // 1. Invisible-Unicode instruction-file guard (Fix #11)
+    // 1. Invisible-Unicode instruction-file guard
     if (!isCheckAllowed('unicode-guard', { root, settings, overrides, taskId, ignoreOnce: true })) {
       const uniDeny = checkUnicodeGuard(call, root, (rel, opts) =>
         isCheckAllowed('unicode-guard', { root, relFile: rel, settings, overrides, taskId, consume: opts?.consume ?? true })
@@ -102,7 +102,7 @@ function main() {
       return;
     }
 
-    // 3. Active ROADMAP.jsonl task scope enforcement (Fix #2 & #5)
+    // 3. Active ROADMAP.jsonl task scope enforcement
     if (task) {
       const scopeRes = checkScope({ root, task, call, overrides, consume: true });
       if (scopeRes.fires) {
@@ -112,7 +112,7 @@ function main() {
       }
     }
 
-    // 4. Dependency, manifest, import, and new-file-budget checkpoints (Fix #7, #8, #9, #10)
+    // 4. Dependency, manifest, import, and new-file-budget checkpoints
     const stateId = gateStateId(event);
     const state = readSessionState(stateId);
     const beforeState = JSON.stringify(state);
@@ -139,7 +139,7 @@ function main() {
       return;
     }
 
-    // 5. 6-language anti-shortcut checks & test-deletion guard against HEAD (Fix #1, #3, #4, #5)
+    // 5. 6-language anti-shortcut checks & test-deletion guard against HEAD
     if (CODE_CHECK_TOOLS.has(call.tool)) {
       const touched = extractFileMutations(call)
         .flatMap((m) => [

@@ -72,7 +72,7 @@ function runHook(hookFile, host, payload, env, cwd = FOUNDRY_ROOT) {
   });
 }
 
-describe('Fix #2, #6 & #14 — Single ROADMAP.jsonl ledger, base_head sealing, exit unwrapping, and get->show', () => {
+describe('Single ROADMAP.jsonl ledger, base_head sealing, exit unwrapping, and get->show', () => {
   it('enforces base_head scope across intermediate git commits, unwraps [[foundry:exit=N]] / exit_code, and maps get->show', () => {
     const repo = makeTempDir('foundry-ledger-');
     const dataDir = makeTempDir('foundry-ledger-data-');
@@ -89,7 +89,7 @@ describe('Fix #2, #6 & #14 — Single ROADMAP.jsonl ledger, base_head sealing, e
       execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd: repo });
       const initialHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
 
-      // Add task + Fix #14: `foundry task get 001` maps to `show`
+      // Add task; `foundry task get 001` maps to `show`
       const added = executeCli(
         ['task', 'add', '--title', 'Update allowed module', '--touches', 'src/allowed.js', '--verify', 'node -e "process.exit(0)"', '--no-red', 'fixture'],
         repo
@@ -157,7 +157,7 @@ describe('Fix #2, #6 & #14 — Single ROADMAP.jsonl ledger, base_head sealing, e
       );
       assert.equal(widened.exitCode, 0);
 
-      // Fix #6: PostToolUse unwraps [[foundry:exit=1]] and top-level event.exit_code=1 as FAILED (not verified!)
+      // PostToolUse unwraps [[foundry:exit=1]] and top-level event.exit_code=1 as FAILED (not verified!)
       const wrappedFail = extractExecutionOutcome('claude', {
         tool_name: 'Bash',
         tool_input: { command: 'node -e "process.exit(0)"\n__foundry_exit=$?; echo "[[foundry:exit=$__foundry_exit]]"' },
@@ -264,7 +264,7 @@ describe('Fix #2, #6 & #14 — Single ROADMAP.jsonl ledger, base_head sealing, e
   });
 });
 
-describe('Fix #12 — Antigravity session evidence prefers transcript_full.jsonl and detects Showing lines truncation', () => {
+describe('Antigravity session evidence prefers transcript_full.jsonl and detects Showing lines truncation', () => {
   it('prefers transcript_full.jsonl and distinguishes truncated Showing lines 1-800 of 2398 from complete 1-81 of 81', () => {
     assert.equal(detectAntigravityReadTruncation('Showing lines 1-81 of 81\n1: ok'), null);
     assert.equal(
@@ -280,7 +280,7 @@ describe('Fix #12 — Antigravity session evidence prefers transcript_full.jsonl
     try {
       const logsDir = join(agHome, 'brain', 'conv-full-12', '.system_generated', 'logs');
       mkdirSync(logsDir, { recursive: true });
-      const repoPath = 'V:/projects/demo-repo';
+      const repoPath = 'C:/work/demo-repo';
 
       // Compact transcript truncates tool output; transcript_full.jsonl has full content
       writeFileSync(
@@ -323,7 +323,7 @@ describe('Fix #12 — Antigravity session evidence prefers transcript_full.jsonl
   });
 });
 
-describe('Fix #13 — Compressor chained ls -la, 128-bit sha256 sidecars, expanded SECRET_RES, and --resume sentinel', () => {
+describe('Compressor chained ls -la, 128-bit sha256 sidecars, expanded SECRET_RES, and --resume sentinel', () => {
   it('preserves chained ls -la rows, uses 32-hex sha256 sidecars, blocks secrets, and keeps sentinel across --resume', () => {
     const dataDir = makeTempDir('foundry-comp-data-');
     const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
@@ -404,7 +404,7 @@ describe('Fix #13 — Compressor chained ls -la, 128-bit sha256 sidecars, expand
   });
 });
 
-describe('Fix #15 & #16 — Stop hook question passthrough and 3-host compact JSON contract', () => {
+describe('Stop hook question passthrough and 3-host compact JSON contract', () => {
   it('allows stopping when asking the user a question, blocks once on silent unclosed work, and emits compact JSON on all 3 hosts', () => {
     const repo = makeTempDir('foundry-stop-');
     const dataDir = makeTempDir('foundry-stop-data-');
@@ -548,7 +548,7 @@ describe('Fix #15 & #16 — Stop hook question passthrough and 3-host compact JS
   });
 });
 
-describe('Task 101 — Lazy baseline verify cache (detached worktree when dirty, zero git stash), model-controlled timeout, and bounded close failure JSON', () => {
+describe('Lazy baseline verify cache (detached worktree when dirty, zero git stash), model-controlled timeout, and bounded close failure JSON', () => {
   it('evaluates dirty baseline in a temporary detached worktree without git stash, caches by (base_head_tree_sha, cmd), honors --timeout-ms / FOUNDRY_VERIFY_TIMEOUT_MS, and emits bounded stdout/stderr + exit_code on task close failure', () => {
     const repo = makeTempDir('foundry-101-');
     const dataDir = makeTempDir('foundry-101-data-');
@@ -656,7 +656,7 @@ describe('Task 101 — Lazy baseline verify cache (detached worktree when dirty,
   });
 });
 
-describe('Task 130 — a verify[] timeout ends the run on Windows', () => {
+describe('a verify[] timeout ends the run on Windows', () => {
   // Stock Windows has no pwsh; only Node and System32 are on PATH here.
   it('ends a timed-out verify command at the deadline and kills its process tree', { skip: process.platform !== 'win32' }, () => {
     const dir = makeTempDir('foundry-130-');
@@ -687,7 +687,7 @@ describe('Task 130 — a verify[] timeout ends the run on Windows', () => {
   });
 });
 
-describe('Task 102 — updatedToolOutput spread, PostToolUseFailure + Codex exit parsing, compressor hardening, A1-pruned RULESET, and factual loop-meter', () => {
+describe('updatedToolOutput spread, PostToolUseFailure + Codex exit parsing, compressor hardening, pruned RULESET, and factual loop-meter', () => {
   it('preserves updatedToolOutput alongside loop-meter, handles PostToolUseFailure & Codex envelopes, escapes raw markers, digests ranged log Reads >=15k, cites 4k-12k sidecars, prunes A1 rules + deduplicates resume, and fires factual loop-meter', () => {
     const repo = makeTempDir('foundry-102-');
     const dataDir = makeTempDir('foundry-102-data-');
@@ -991,7 +991,7 @@ describe('Task 102 — updatedToolOutput spread, PostToolUseFailure + Codex exit
   });
 });
 
-describe('Task 103 — foundry task pick-batch --worktree disjoint validation, --git-common-dir ROADMAP resolution, and per-worktree task_id binding', () => {
+describe('foundry task pick-batch --worktree disjoint validation, --git-common-dir ROADMAP resolution, and per-worktree task_id binding', () => {
   it('rejects overlapping planned_touches before worktree creation, resolves primary ROADMAP.jsonl via git-common-dir, and binds each worktree to its own task_id without falling back to .at(-1)', () => {
     const repo = makeTempDir('foundry-103-');
     const dataDir = makeTempDir('foundry-103-data-');
@@ -1124,7 +1124,7 @@ describe('Task 103 — foundry task pick-batch --worktree disjoint validation, -
   });
 });
 
-describe('Task 104 — Pull-only blob-SHA-cached foundry impact, 3-host SHA-256 cache parity (hasGit: false), and case-exact + related_files checkMarkdownRefs()', () => {
+describe('Pull-only blob-SHA-cached foundry impact, 3-host SHA-256 cache parity (hasGit: false), and case-exact + related_files checkMarkdownRefs()', () => {
   it('caches impact by git ls-files -s blob SHA with 0 hook auto-injection, verifies SHA-256 tree parity across 3 installed caches (hasGit: false), and catches case mismatches + broken YAML related_files', () => {
     const repo = makeTempDir('foundry-104-');
     const fakeHome = makeTempDir('foundry-104-home-');
@@ -1263,7 +1263,7 @@ describe('Task 104 — Pull-only blob-SHA-cached foundry impact, 3-host SHA-256 
   });
 });
 
-describe('Task 105 — Primary-to-worktree isolation, fail-closed WORKTREE_MISSING, ledger-root propagation, loop-meter/CommonMark/impact precision, and Codex trust/strict-parity', () => {
+describe('Primary-to-worktree isolation, fail-closed WORKTREE_MISSING, ledger-root propagation, loop-meter/CommonMark/impact precision, and Codex trust/strict-parity', () => {
   it('isolates openTask(primaryRoot), resolves entry.worktree across close/status/verify with binding cleanup & WORKTREE_MISSING, and propagates resolveLedgerRoot across overrides/settings/off/baseline/roadmap-guard', () => {
     const repo = makeTempDir('foundry-105-wt-');
     const dataDir = makeTempDir('foundry-105-wt-data-');
@@ -1811,7 +1811,7 @@ describe('Task 105 — Primary-to-worktree isolation, fail-closed WORKTREE_MISSI
       const codexDir = join(fakeHome, '.codex');
       const codexCache = join(codexDir, 'plugins', 'cache', 'foundry', 'foundry', '2.0.0');
       mkdirSync(codexCache, { recursive: true });
-      writeFileSync(join(codexDir, 'config.toml'), '[projects.\'V:\\\\projects\\\\other\']\ntrust_level = "trusted"\n');
+      writeFileSync(join(codexDir, 'config.toml'), '[projects.\'C:\\\\work\\\\other\']\ntrust_level = "trusted"\n');
       writeFileSync(join(codexCache, 'plugin.json'), 'drifted');
 
       // Untrusted project + drifted cache: default ok is true, project_trusted is false, advisories warn; strictParity makes ok false
@@ -1840,7 +1840,7 @@ describe('Task 105 — Primary-to-worktree isolation, fail-closed WORKTREE_MISSI
   });
 });
 
-describe('Task 106 — Deterministic pre-release readiness gate (foundry doctor --release [--online])', () => {
+describe('Deterministic pre-release readiness gate (foundry doctor --release [--online])', () => {
   it('catches git hygiene/privacy leaks, missing .gitattributes/+x/CRLF, SemVer & local/remote tag collisions, unreferenced assets, missing SECURITY contact/PVR/About drift, and v1 coexistence/cache drift before passing clean', () => {
     const repo = makeTempDir('foundry-106-rel-');
     const bareOrigin = makeTempDir('foundry-106-origin-');
@@ -2206,7 +2206,7 @@ describe('Task 106 — Deterministic pre-release readiness gate (foundry doctor 
   });
 });
 
-describe('Entry 152 — task close --commit stages renames and deletions', () => {
+describe('task close --commit stages renames and deletions', () => {
   it('commits every file of a task that ran git mv and reports the files from the commit', () => {
     const repo = makeTempDir('foundry-rename-');
     const dataDir = makeTempDir('foundry-rename-data-');
@@ -2655,7 +2655,7 @@ describe('Test/build runner 1-line PASS summary, failure stack frames, foundry r
   });
 });
 
-describe('Entry 154 — receipt worktrees, atomic close --commit, one active task per checkout, pick-batch dry-run', () => {
+describe('receipt worktrees, atomic close --commit, one active task per checkout, pick-batch dry-run', () => {
   const withFixture = (prefix, body) => {
     const repo = makeTempDir(prefix);
     const dataDir = makeTempDir(`${prefix}data-`);

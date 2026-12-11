@@ -111,7 +111,7 @@ function inspectTranscriptForQuestion(host, transcriptPath) {
 }
 
 /**
- * Fix #15: Detect whether the assistant is stopping to ask the user a question
+ * Detect whether the assistant is stopping to ask the user a question
  * (either via structured question tool or trailing direct question in prose).
  */
 export function isAskingUserQuestion(host, event = {}) {
@@ -153,7 +153,7 @@ export function evaluateStopGate(host, event = {}, rootOverride = null) {
   const task = openTask(root);
   if (!task) return null;
 
-  // Fix #15: Never block turns where the assistant pauses to ask the user a question.
+  // Never block turns where the assistant pauses to ask the user a question.
   if (!isTaskCompleted && isAskingUserQuestion(host, event)) {
     return null;
   }

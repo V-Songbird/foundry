@@ -48,7 +48,7 @@ function withActiveTask(fn) {
   }
 }
 
-describe('Task 156 — hook ergonomics', () => {
+describe('hook ergonomics', () => {
   it('SessionStart names the runnable CLI for active-task commands, never a bare `foundry task`', () => {
     withActiveTask(({ repo, env }) => {
       const out = runHook('session-start.mjs', 'claude', { cwd: repo, session_id: 's-ergo', source: 'startup' }, env, repo);

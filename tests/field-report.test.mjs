@@ -296,8 +296,8 @@ describe('audit of 2.1.0: a JVM test disabled on one line with what follows is r
   });
 });
 
-// Artifex field report (2026-12-10): with the CLI path in a variable, `F=…; node $F allow …` and a
-// PowerShell splat of `task update-status` passed the text guard; one did in a real session.
+// With the CLI path in a variable, `F=…; node $F allow …` and a PowerShell splat of
+// `task update-status` used to pass the text guard.
 describe('field report: a human-only write refuses inside the agent shell', () => {
   const CLI = fileURLToPath(new URL('../cli/foundry.mjs', import.meta.url));
   const run = (repo, env, args) => {
@@ -436,8 +436,8 @@ describe('field report: a human-only write refuses inside the agent shell', () =
   });
 });
 
-// Artifex field report (2026-12-10): the hooks were 2.1.0 while the agent ran a cached 2.0.3 CLI, so
-// three tasks closed with a proof that lacked the red and frozen runs. Every such call named the old path.
+// With newer hooks and an older cached CLI, a close could seal a proof that lacked the red and frozen
+// runs. Every such call names the old path.
 describe('field report: a Foundry CLI older than the hooks is refused', () => {
   const OWN_CLI = fileURLToPath(new URL('../cli/foundry.mjs', import.meta.url));
   const withInstall = (version, fn, layout = 'bin') => {
@@ -510,8 +510,7 @@ describe('field report: a Foundry CLI older than the hooks is refused', () => {
   });
 });
 
-// Artifex field report (2026-12-10): closes 1594, 1601 and 1605 had to widen to files another session
-// had changed before the task started.
+// A close had to widen to files another session had changed before the task started.
 describe('field report: task start records files already changed outside scope', () => {
   const startWithStray = (repo) => {
     writeFileSync(join(repo, 'other', 'b.js'), 'export const b = 2;\n');
@@ -582,8 +581,7 @@ describe('field report: task start records files already changed outside scope',
   });
 });
 
-// Artifex field report (2026-12-10): each close stopped at its first blocker, so every finding cost a
-// slow close run of its own.
+// A close that stops at its first blocker makes every finding cost a slow close run of its own.
 describe('field report: close reports every blocker it has computed', () => {
   it('names the code-check findings together with files outside scope', () => {
     withRepo((repo) => {
@@ -622,8 +620,8 @@ describe('field report: close reports every blocker it has computed', () => {
   });
 });
 
-// Artifex field report (2026-12-10): the stop gate fired 12 times for 75 KB, one block 14.8 KB, most of it
-// 301 changed paths and 20 override reasons. Close and verify still list everything.
+// Repeated stop-gate blocks listing hundreds of changed paths and every override reason cost a lot of
+// context. Close and verify still list everything.
 describe('field report: the stop gate sends counts and short lists', () => {
   it('keeps the first 20 changed files and overrides, with the totals and no override reasons', () => {
     withRepo((repo) => {
@@ -645,8 +643,8 @@ describe('field report: the stop gate sends counts and short lists', () => {
   });
 });
 
-// Artifex field report (2026-12-10): a deny suggested a bare `foundry allow` for the first file only and
-// no --repo, so six of the owner's seven pastes landed in the wrong repo or an older CLI's store.
+// A deny that suggests a bare `foundry allow` for the first file only and no --repo sends the user's
+// paste to the wrong repo or an older CLI's store.
 describe('field report: a refusal names the running Foundry and a runnable allow line', () => {
   const CLI = fileURLToPath(new URL('../cli/foundry.mjs', import.meta.url));
   const HOOKS = fileURLToPath(new URL('../hooks/', import.meta.url));
@@ -725,8 +723,8 @@ describe('field report: a refusal names the running Foundry and a runnable allow
   });
 });
 
-// Ghostlight field report (2026-12-10, entries 016/021): close ignored --no-red without a word, and the
-// NOT_DISCRIMINATING fix never said the old entry stays in_progress until the owner cancels it.
+// Close must not ignore --no-red without a word, and the NOT_DISCRIMINATING fix must say the old entry
+// stays in_progress until the owner cancels it.
 describe('field report: close and --no-red', () => {
   const CLI = fileURLToPath(new URL('../cli/foundry.mjs', import.meta.url)).replace(/\\/g, '/');
 
@@ -1138,7 +1136,7 @@ describe('field report: the import guard skips a drive-letter path and the packa
   const named = { name: 'demo', exports: { '.': './index.js', './*': './*.js' }, dependencies: {} };
 
   it('lets a path that starts with a drive letter through', () => {
-    for (const source of ["require('V:/projects/x/y.js');\n", "import y from 'C:\\\\x\\\\y.mjs';\n", "export * from 'c:/x/y.js';\n"]) {
+    for (const source of ["require('D:/work/x/y.js');\n", "import y from 'C:\\\\x\\\\y.mjs';\n", "export * from 'c:/x/y.js';\n"]) {
       assert.equal(importDenial({ manifest: named, source }), null, source);
     }
   });
@@ -1208,7 +1206,7 @@ describe('field report: the import guard skips a drive-letter path and the packa
   });
 });
 
-// Artifex field report K6/KF8: running the CLI by its plugin path and writing a file elsewhere was refused,
+// Running the CLI by its plugin path and writing a file elsewhere was refused,
 // because the rule matched the plugin path anywhere in a command that also had a write verb.
 describe('field report: the plugin guard fires only when the plugin folder is the write target', () => {
   const R = FOUNDRY_ROOT.replace(/\\/g, '/');
@@ -1393,7 +1391,7 @@ describe('field report: doctor --hooks reports Foundry, not every installed plug
   });
 });
 
-// Agent-native review (2026-12-11): flags that swallowed or dropped values, prose-only errors an agent
+// Flags that swallowed or dropped values, prose-only errors an agent
 // had to parse, and a run command with no timeout or JSON form.
 describe('field report: the CLI parses what it is given and answers with machine-actionable codes', () => {
   const CLI = fileURLToPath(new URL('../cli/foundry.mjs', import.meta.url));
