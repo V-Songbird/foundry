@@ -3,4 +3,6 @@ interface:
   short_description: "Manage ROADMAP.jsonl tasks, overrides, and diagnostics with the foundry CLI"
   icon_small: "./assets/icon.svg"
   icon_large: "./assets/icon.png"
-  default_prompt: "Run foundry doctor --hooks --json and report repository and task status."
+  default_prompt: "Use $foundry to report the active task and the next ready task."
+policy:
+  allow_implicit_invocation: true

@@ -1625,4 +1625,21 @@ describe('field report: the CLI parses what it is given and answers with machine
     const runLine = skill.split('\n').find((l) => l.includes('foundry run'));
     assert.ok(runLine.includes('--timeout-ms') && runLine.includes('--json'), runLine);
   });
+
+  it('SKILL.md carries the [SKILL:FOUNDRY] kernel and openai.yaml allows implicit invocation', () => {
+    const skill = readFileSync(new URL('../skills/foundry/SKILL.md', import.meta.url), 'utf8');
+    const kernel = skill.slice(skill.indexOf('[SKILL:FOUNDRY]'), skill.indexOf('```', skill.indexOf('[SKILL:FOUNDRY]')));
+    assert.ok(kernel.startsWith('[SKILL:FOUNDRY]'), 'kernel block missing');
+    for (const rule of ['task widen', 'task checkpoint', 'never pre-run', '--changed-behaviour', '--no-red is fixed at task add', 'HUMAN_ONLY']) {
+      assert.ok(kernel.includes(rule), `kernel misses ${rule}`);
+    }
+    for (const sub of ['list', 'search']) {
+      const line = skill.split('\n').find((l) => l.includes(`foundry task ${sub}`) && l.includes(`task ${sub} `));
+      const seg = line.slice(line.indexOf(`foundry task ${sub}`));
+      assert.ok(/^[^`]*--limit[^`]*--compact/.test(seg), `task ${sub} misses --limit/--compact: ${line}`);
+    }
+    const agent = readFileSync(new URL('../skills/foundry/agents/openai.yaml', import.meta.url), 'utf8');
+    assert.match(agent, /^policy:\s*\n\s+allow_implicit_invocation: true\s*$/m);
+    assert.match(agent, /^\s+default_prompt: "[^"]*\$foundry\b[^"]*"\s*$/m);
+  });
 });
