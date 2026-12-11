@@ -31,7 +31,7 @@ You do not have to read the code or the tests to know whether the work was prove
 
 ### What the proof does not cover
 
-Foundry proves what running the tests can prove. It cannot tell a good test from a weak one. The routes below are known, and each one is kept as a test case in [tests/cheat-corpus.test.mjs](tests/cheat-corpus.test.mjs) (search for `known open`):
+Foundry proves what running the tests can prove. It cannot tell a good test from a weak one. Nor can it tell whether a test checks what you asked for: if the agent misunderstands the request, a new test written from that misunderstanding fails on the old code, passes on the new code, and counts as proof. The routes below are known, and each one is kept as a test case in [tests/cheat-corpus.test.mjs](tests/cheat-corpus.test.mjs) (search for `known open`):
 
 - **A weak new test still counts.** A test that only checks that something exists fails on the old code and passes on the new code, so it is accepted as proof.
 - **A test can tell where it runs.** Foundry runs the old code in a temporary copy of the project. A test written to behave differently inside that copy produces a false proof.
