@@ -10,7 +10,7 @@ import {
 } from '../lib/host-adapter.mjs';
 import { formatScopeOutlineBlock } from '../lib/impact.mjs';
 import { evaluateTaskVerification, openTask } from '../lib/ledger.mjs';
-import { withoutHidden } from '../lib/unicode-guard.mjs';
+import { formatActiveTaskContext } from '../lib/roadmap-reader.mjs';
 
 function main() {
   const event = readStdinJson();
@@ -25,27 +25,21 @@ function main() {
     let activeTaskSummary = '';
     const task = openTask(root);
     if (task) {
-      const clean = withoutHidden();
       const evaluated = evaluateTaskVerification(root, task);
-      const id = clean('id', String(task.id));
-      const title = clean('title', String(task.title || ''));
-      const touches = (task.planned_touches || []).map((p, i) => clean(`planned_touches[${i}]`, String(p)));
-      const steps = evaluated.steps.map((s, i) => `${clean(`verify[${i}]`, s.command)} (${s.status})`);
-      const summaryLines = [
-        `Active Foundry task [${id}]: ${title}`,
-        `base_head: ${evaluated.state.base_head || 'HEAD'} | tree_digest: ${evaluated.state.digest || 'none'}`,
-        `writable planned_touches: ${touches.join(', ') || '(none)'}`,
-        `verify steps: ${steps.join('; ') || '(none)'}`,
-      ];
+      const extra = [];
       if (!settingOff('SCOPE_OUTLINES')) {
         try {
-          const outlineBlock = formatScopeOutlineBlock(root, task.planned_touches);
-          if (outlineBlock) summaryLines.push(outlineBlock);
+          extra.push(formatScopeOutlineBlock(root, task.planned_touches));
         } catch {
           /* best-effort scope outline */
         }
       }
-      activeTaskSummary = summaryLines.join('\n');
+      activeTaskSummary = formatActiveTaskContext(task, {
+        variant: 'compact',
+        steps: evaluated.steps,
+        state: { base_head: evaluated.state.base_head || 'HEAD', digest: evaluated.state.digest },
+        extra,
+      });
     }
 
     const summary = buildPrecompactSummary(sessionIdOf(event), activeTaskSummary);

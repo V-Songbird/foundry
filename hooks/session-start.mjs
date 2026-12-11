@@ -13,35 +13,21 @@ import {
   transcriptHasRuleset,
   writeSessionOutput,
 } from '../lib/host-adapter.mjs';
-import { openTask } from '../lib/roadmap-reader.mjs';
-import { withoutHidden } from '../lib/unicode-guard.mjs';
+import { formatActiveTaskContext, openTask } from '../lib/roadmap-reader.mjs';
 import { isReadOnlySubagent } from './subagent-start.mjs';
 
 async function formatActiveTaskBlock(task, root) {
-  const clean = withoutHidden();
-  const id = clean('id', String(task.id));
-  const title = clean('title', String(task.title || ''));
-  const touches = (task.planned_touches || []).map((p, idx) => clean(`planned_touches[${idx}]`, String(p)));
-  const verify = (task.verify || []).map((v, idx) => clean(`verify[${idx}]`, String(v)));
-  const lines = [
-    `FOUNDRY TASK ACTIVE [${id}]: ${title}`,
-    `Writable scope: ${touches.length ? touches.join(', ') : '(none — widen before editing)'}`,
-    `Acceptance verify: ${verify.length ? verify.join(' && ') : '(none)'}`,
-    `Commands: widen scope with \`${FOUNDRY_CLI} task widen --add <path> --why "<reason>"\`; close with \`${FOUNDRY_CLI} task close\` (it runs verify[] itself).`,
-  ];
+  const extra = [];
   if (!settingOff('SCOPE_OUTLINES') && root) {
     try {
       // impact.mjs pulls code-checks.mjs and doctor-refs.mjs: load it only for an open task.
       const { formatScopeOutlineBlock } = await import('../lib/impact.mjs');
-      const outlineBlock = formatScopeOutlineBlock(root, task.planned_touches);
-      if (outlineBlock) lines.push(outlineBlock);
+      extra.push(formatScopeOutlineBlock(root, task.planned_touches));
     } catch {
       /* best-effort scope outline */
     }
   }
-  const hiddenNote = clean.report();
-  if (hiddenNote) lines.push(hiddenNote);
-  return lines.join('\n');
+  return formatActiveTaskContext(task, { variant: 'session', cli: FOUNDRY_CLI, extra });
 }
 
 async function main() {

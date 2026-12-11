@@ -10,8 +10,7 @@ import {
   SUBAGENT_RULESET,
   writeSessionOutput,
 } from '../lib/host-adapter.mjs';
-import { openTask } from '../lib/roadmap-reader.mjs';
-import { withoutHidden } from '../lib/unicode-guard.mjs';
+import { formatActiveTaskContext, openTask } from '../lib/roadmap-reader.mjs';
 
 export const READ_ONLY_SUBAGENT_TYPES = new Set(['explore', 'plan', 'research']);
 
@@ -29,15 +28,7 @@ export function buildSubagentStartText(host, event = {}, rootOverride = null) {
 
   const blocks = settingOff('RULESET') ? [SUBAGENT_BRIEF] : [SUBAGENT_RULESET, SUBAGENT_BRIEF];
   const task = openTask(root);
-  if (task) {
-    const clean = withoutHidden();
-    const id = clean('id', String(task.id));
-    const title = clean('title', String(task.title || ''));
-    const touches = (task.planned_touches || []).map((p, i) => clean(`planned_touches[${i}]`, String(p)));
-    const line = `ACTIVE TASK [${id}]: ${title} | writable: ${touches.join(', ') || '(none)'}`;
-    const report = clean.report();
-    blocks.push(report ? `${line}\n${report}` : line);
-  }
+  if (task) blocks.push(formatActiveTaskContext(task, { variant: 'subagent' }));
   return blocks.join('\n\n');
 }
 

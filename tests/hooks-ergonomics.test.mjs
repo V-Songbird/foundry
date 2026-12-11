@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { executeCli } from '../cli/foundry.mjs';
 import { FOUNDRY_CLI, FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
+import { formatActiveTaskContext } from '../lib/roadmap-reader.mjs';
 
 function makeTempDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -20,7 +21,7 @@ function runHook(hookFile, host, payload, env, cwd) {
   });
 }
 
-function withActiveTask(fn) {
+function withActiveTask(fn, { noRed = 'fixture' } = {}) {
   const repo = makeTempDir('foundry-ergo-');
   const dataDir = makeTempDir('foundry-ergo-data-');
   const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
@@ -34,7 +35,7 @@ function withActiveTask(fn) {
     execFileSync('git', ['add', 'app.js'], { cwd: repo });
     execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
     const added = executeCli(
-      ['task', 'add', '--title', 'Touch app', '--touches', 'app.js', '--verify', 'node -e "process.exit(0)"', '--no-red', 'fixture'],
+      ['task', 'add', '--title', 'Touch app', '--touches', 'app.js', '--verify', 'node -e "process.exit(0)"', ...(noRed ? ['--no-red', noRed] : [])],
       repo
     );
     assert.equal(added.exitCode, 0);
@@ -122,5 +123,46 @@ describe('hook ergonomics', () => {
   it('PostToolUse reads the open task through roadmap-reader', () => {
     const src = readFileSync(join(FOUNDRY_ROOT, 'hooks', 'post-tool.mjs'), 'utf8');
     assert.match(src, /import \{[^}]*\bopenTask\b[^}]*\} from '\.\.\/lib\/roadmap-reader\.mjs'/);
+  });
+});
+
+describe('active-task context', () => {
+  const contexts = (repo, env) => {
+    const ctx = (raw) => JSON.parse(raw).hookSpecificOutput.additionalContext;
+    return {
+      session: ctx(runHook('session-start.mjs', 'claude', { cwd: repo, session_id: 's-ctx', source: 'startup' }, env, repo)),
+      compact: runHook('pre-compact.mjs', 'claude', { cwd: repo, session_id: 's-ctx' }, env, repo),
+      subagent: ctx(runHook('subagent-start.mjs', 'claude', { cwd: repo, agent_type: 'general-purpose' }, env, repo)),
+    };
+  };
+
+  it('every hook and task status state the no-red reason a task declared', () => {
+    withActiveTask(({ repo, env }) => {
+      const { session, compact, subagent } = contexts(repo, env);
+      assert.ok(session.includes('\nProof: no-red (docs only) at close; checkpoint commits stay unverified\n'));
+      assert.ok(compact.includes('\nProof: no-red (docs only) at close'));
+      assert.ok(subagent.includes('ACTIVE TASK [001]: Touch app | writable: app.js | proof: no-red (docs only)'));
+      assert.equal(executeCli(['task', 'status'], repo).payload.active_task.no_red, 'docs only');
+    }, { noRed: 'docs only' });
+  });
+
+  it('every hook states red+frozen proof for a task without no-red', () => {
+    withActiveTask(({ repo, env }) => {
+      const { session, compact, subagent } = contexts(repo, env);
+      assert.ok(session.includes('\nProof: red+frozen at close; checkpoint commits stay unverified\n'));
+      assert.ok(compact.includes('\nverify steps: node -e "process.exit(0)" (pending)\nProof: red+frozen at close'));
+      assert.ok(subagent.endsWith('ACTIVE TASK [001]: Touch app | writable: app.js | proof: red+frozen'));
+      assert.equal('no_red' in executeCli(['task', 'status'], repo).payload.active_task, false);
+    }, { noRed: null });
+  });
+
+  it('strips and reports hidden characters in no_red in all three variants', () => {
+    const task = { id: '9', title: 'T', planned_touches: ['a.js'], verify: ['node -v'], no_red: 'docs​only' };
+    for (const variant of ['session', 'compact', 'subagent']) {
+      const text = formatActiveTaskContext(task, { variant, cli: 'node "x/foundry.mjs"' });
+      assert.ok(text.includes('no-red (docsonly)'), variant);
+      assert.doesNotMatch(text, /​/, variant);
+      assert.match(text, /no_red \(/, `${variant} must name the field it cleaned`);
+    }
   });
 });
