@@ -1054,6 +1054,73 @@ describe('field report: reading the overrides into a file is still a read', () =
   });
 });
 
+describe('field report: a write into the state folder is judged after the shell resolves its path', () => {
+  const guard = (repo, command, tool = 'Bash') => checkHarnessGuard({ tool, cwd: repo, input: { command } }, repo)?.code ?? null;
+
+  // The state folder sits at ~/.foundry, as it does for every installer.
+  function withHome(fn) {
+    withRepo((repo) => {
+      const home = realpathSync.native(mkdtempSync(join(tmpdir(), 'foundry-home-')));
+      const state = join(home, '.foundry');
+      mkdirSync(state);
+      const prev = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE };
+      Object.assign(process.env, { HOME: home, USERPROFILE: home, FOUNDRY_PLUGIN_DATA: state });
+      try {
+        return fn(repo, state.replace(/\\/g, '/'));
+      } finally {
+        for (const [key, value] of Object.entries(prev)) {
+          if (value === undefined) delete process.env[key];
+          else process.env[key] = value;
+        }
+        rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      }
+    });
+  }
+
+  it('refuses ~, $HOME, &>, a tee and a folder change that land in the state folder', () => {
+    withHome((repo) => {
+      for (const command of [
+        'echo hi > ~/.foundry/x',
+        'foundry allow --list &> ~/.foundry/x',
+        'foundry allow --list | tee $HOME/.foundry/x',
+        'cd ~/.foundry && echo hi > x',
+        'env -C /tmp foundry allow scope --why reasons-here',
+        '(foundry allow scope --why reasons-here)',
+      ]) {
+        assert.equal(guard(repo, command), 'AGENT_OVERRIDE_BLOCKED', command);
+      }
+    });
+  });
+
+  it('refuses, on Windows, the MSYS drive form of the state folder', { skip: process.platform !== 'win32' }, () => {
+    withHome((repo, state) => {
+      const msys = state.replace(/^([A-Za-z]):/, (m, d) => `/${d.toLowerCase()}`);
+      assert.equal(guard(repo, `echo hi > ${msys}/x`), 'AGENT_OVERRIDE_BLOCKED');
+    });
+  });
+
+  it('still allows ordinary writes and reads of the state folder', () => {
+    withHome((repo) => {
+      for (const command of [
+        'echo hi > out.txt',
+        'echo hi &> out.txt',
+        'echo hi > ~/notes.txt',
+        'cd src && echo hi > x.txt',
+        'cd ~ && echo hi > notes.txt',
+        'cd ~/.foundry && ls',
+        'ls ~/.foundry',
+        'foundry allow --list > out.txt',
+        'foundry allow --list &> out.txt',
+        '(foundry allow --list)',
+        'env -C src foundry allow --list',
+        'echo hi | tee $HOME/notes.txt',
+      ]) {
+        assert.equal(guard(repo, command), null, command);
+      }
+    });
+  });
+});
+
 describe('field report: the import guard skips a drive-letter path and the package naming itself', () => {
   function importDenial({ manifest, nested, source, call }) {
     const repo = mkdtempSync(join(tmpdir(), 'foundry-import-'));
