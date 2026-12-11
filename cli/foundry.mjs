@@ -8,6 +8,7 @@ import { compressText } from '../lib/compressor.mjs';
 import { computeImpact, computeImpactMap, runDoctor } from '../lib/doctor.mjs';
 import { FOUNDRY_CLI, FOUNDRY_ROOT, foundryIdentity, resolveProjectRoot } from '../lib/host-adapter.mjs';
 import {
+  codedError,
   evaluateBaselineVerification,
   evaluateTaskVerification,
   formatOpenTaskEntry,
@@ -17,6 +18,7 @@ import {
   resolveTaskTargetRoot,
   resolveVerifyTimeoutMs,
   runTaskCommand,
+  spawnShellBounded,
   splitVerifySteps,
   TASK_ALIASES,
   TASK_HELP,
@@ -81,7 +83,14 @@ const COMMAND_HELP = {
     about: 'What depends on the given files.',
     flags: { files: 'files, comma-separated', file: 'same as --files', map: 'blob-SHA map instead', limit: 'with --map: most files' },
   },
-  run: { usage: 'run -- <command>', about: 'Run a command and print compressed output; keeps its exit code.', flags: {} },
+  run: {
+    usage: 'run [--timeout-ms <ms>] [--json] -- <command>',
+    about: 'Run a command and print compressed output; keeps its exit code (124 on timeout).',
+    flags: {
+      'timeout-ms': 'kill the command and its process tree after this long',
+      json: 'one JSON line: ok, exit_code, timed_out, duration_ms, command, output',
+    },
+  },
 };
 
 function helpRow(command, row, extra = {}) {
@@ -92,7 +101,8 @@ function rejectUnknownFlags(flags, command, row) {
   const unknown = Object.keys(flags).filter((k) => k !== '_' && !ACCEPTED_ANYWHERE.has(k) && !Object.hasOwn(row.flags, k));
   if (!unknown.length) return;
   const known = Object.keys(row.flags).map((k) => `--${k}`).join(', ') || 'none';
-  throw new UsageError(`Unknown flag ${unknown.map((k) => `--${k}`).join(', ')} for foundry ${command}. Its flags: ${known}; foundry ${command} --help explains them.`);
+  const name = command ? `foundry ${command}` : 'foundry';
+  throw new UsageError(`Unknown flag ${unknown.map((k) => `--${k}`).join(', ')} for ${name}. Its flags: ${known}; ${name} --help explains them.`);
 }
 
 const BOOLEAN_FLAGS = new Set([
@@ -118,8 +128,29 @@ const BOOLEAN_FLAGS = new Set([
   'h',
 ]);
 
+// Text flags: the next token is the value even when it starts with -- (a note may read "--help").
+const VALUE_FLAGS = new Set(['title', 'summary', 'notes', 'note', 'why', 'verify', 'cmd']);
+// Repeating these adds to the list; the value stays a string so every consumer reads it as before.
+const LIST_JOIN = { touches: ',', add: ',', depends: ',', files: ',', verify: ' && ', cmd: ' && ' };
+const isHelpToken = (arg) => arg === '--help' || arg === '-h' || arg === '--h';
+// A text flag followed by another flag the CLI knows (--summary --notes) is left bare; --help there is text.
+let flagNames;
+function isFlagName(token) {
+  flagNames ??= new Set([
+    ...Object.keys(GLOBAL_FLAGS),
+    ...BOOLEAN_FLAGS,
+    ...[...Object.values(COMMAND_HELP), ...Object.values(TASK_HELP)].flatMap((row) => Object.keys(row.flags)),
+  ]);
+  const name = token.slice(2).split('=')[0];
+  return name !== 'help' && name !== 'h' && flagNames.has(name);
+}
+
 export function parseCliArgs(argv) {
   const flags = { _: [] };
+  const set = (key, value) => {
+    const join = LIST_JOIN[key];
+    flags[key] = join && typeof flags[key] === 'string' && typeof value === 'string' ? `${flags[key]}${join}${value}` : value;
+  };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--') {
@@ -129,15 +160,20 @@ export function parseCliArgs(argv) {
     if (arg.startsWith('--')) {
       const eq = arg.indexOf('=');
       if (eq !== -1) {
-        const key = arg.slice(2, eq);
-        flags[key] = arg.slice(eq + 1);
+        set(arg.slice(2, eq), arg.slice(eq + 1));
         continue;
       }
       const key = arg.slice(2);
+      const next = argv[i + 1];
       if (BOOLEAN_FLAGS.has(key)) {
         flags[key] = true;
-      } else if (i + 1 < argv.length && (!argv[i + 1].startsWith('--') || key === 'commit')) {
-        flags[key] = argv[++i];
+      } else if (
+        next !== undefined &&
+        next !== '--' &&
+        !(isHelpToken(next) && !VALUE_FLAGS.has(key)) &&
+        (!next.startsWith('--') || key === 'commit' || (VALUE_FLAGS.has(key) && !isFlagName(next)))
+      ) {
+        set(key, argv[++i]);
       } else {
         flags[key] = true;
       }
@@ -152,7 +188,11 @@ export function parseCliArgs(argv) {
 
   const rawJson = flags.input ?? flags.payload;
   if (typeof rawJson === 'string') {
-    flags.payload = JSON.parse(rawJson);
+    try {
+      flags.payload = JSON.parse(rawJson);
+    } catch (err) {
+      throw new UsageError(`--input is not valid JSON: ${err.message}`);
+    }
   }
   return flags;
 }
@@ -192,7 +232,8 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
   const flags = parseCliArgs(argv);
   const [cmd, ...rest] = flags._;
 
-  if (!cmd || cmd === 'help' || (flags.help && !cmd)) {
+  if (!cmd || cmd === 'help') {
+    rejectUnknownFlags(flags, cmd ?? '', { flags: GLOBAL_FLAGS });
     let pkgVersion = '2.0.0';
     try {
       pkgVersion = JSON.parse(readFileSync(join(FOUNDRY_ROOT, 'plugin.json'), 'utf8'))?.version || pkgVersion;
@@ -212,9 +253,8 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
     };
   }
 
-  // Read from argv itself: --commit takes the next token even when it is --help.
-  const beforeDashes = argv.includes('--') ? argv.slice(0, argv.indexOf('--')) : argv;
-  const wantsHelp = beforeDashes.some((a) => a === '--help' || a === '-h' || a === '--h');
+  // A --help taken as the value of a text flag (--notes --help) is that value, not a help request.
+  const wantsHelp = flags.help === true || flags.h === true;
   const sub = cmd === 'task' ? rest[0] : undefined;
   const taskRow = sub ? TASK_HELP[TASK_ALIASES[sub] ?? sub] : undefined;
   if (wantsHelp && cmd === 'task') {
@@ -224,7 +264,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
   }
   if (wantsHelp && COMMAND_HELP[cmd] && !(cmd === 'run' && rest.length)) return helpRow(cmd, COMMAND_HELP[cmd]);
   if (taskRow) rejectUnknownFlags(flags, `task ${sub}`, taskRow);
-  else if (cmd !== 'task' && cmd !== 'run' && COMMAND_HELP[cmd]) rejectUnknownFlags(flags, cmd, COMMAND_HELP[cmd]);
+  else if (cmd !== 'task' && COMMAND_HELP[cmd]) rejectUnknownFlags(flags, cmd, COMMAND_HELP[cmd]);
 
   const effectiveCwd = flags.cwd ? resolve(defaultCwd, String(flags.cwd)) : resolve(defaultCwd);
   const root = flags.repo
@@ -298,7 +338,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
 
   if (cmd === 'verify' && flags.commit !== undefined) {
     if (typeof flags.commit !== 'string' || flags.commit.startsWith('-')) {
-      throw new Error('foundry verify --commit requires a commit: --commit <sha> [--verify "<cmd>"]');
+      throw new UsageError('foundry verify --commit requires a commit: --commit <sha> [--verify "<cmd>"]');
     }
     const payload = verifyCommit(root, {
       commit: flags.commit,
@@ -314,7 +354,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
     let task;
     if (requestedId) {
       const rawEntry = readEntries(ledgerRoot).find((e) => String(e.id) === requestedId);
-      if (!rawEntry) throw new Error(`Entry ${requestedId} not found in ROADMAP.jsonl`);
+      if (!rawEntry) throw codedError('ENTRY_NOT_FOUND', `Entry ${requestedId} not found in ROADMAP.jsonl`, { id: requestedId });
       task = formatOpenTaskEntry(rawEntry);
     } else {
       task = openTask(root);
@@ -406,25 +446,39 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
       rest.length === 1
         ? rest[0]
         : rest.map((arg) => (/\s/.test(arg) && !/^["'].*["']$/.test(arg) ? JSON.stringify(arg) : arg)).join(' ');
+    const timeoutMs = flags['timeout-ms'] === undefined ? null : resolveVerifyTimeoutMs(flags['timeout-ms']);
     const { NODE_TEST_CONTEXT: _nested, ...env } = process.env;
-    const res = spawnSync(cmdString, {
-      cwd: effectiveCwd,
-      env,
-      shell: true,
-      encoding: 'utf8',
-      windowsHide: true,
-      maxBuffer: 16 * 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    const exitCode = typeof res.status === 'number' ? res.status : 1;
+    const started = Date.now();
+    const res =
+      timeoutMs === null
+        ? spawnSync(cmdString, {
+            cwd: effectiveCwd,
+            env,
+            shell: true,
+            encoding: 'utf8',
+            windowsHide: true,
+            maxBuffer: 16 * 1024 * 1024,
+            stdio: ['ignore', 'pipe', 'pipe'],
+          })
+        : spawnShellBounded(cmdString, effectiveCwd, timeoutMs, env);
+    const durationMs = Date.now() - started;
+    const timedOut = res.error?.code === 'ETIMEDOUT';
+    const exitCode = typeof res.status === 'number' ? res.status : timedOut ? 124 : 1;
     const parts = [];
     if (res.stdout) parts.push(res.stdout.replace(/\r?\n$/, ''));
     if (res.stderr) parts.push(res.stderr.replace(/\r?\n$/, ''));
-    if (!parts.length && res.error) parts.push(res.error.message);
+    if (timedOut) parts.push(`foundry run: timed out after ${timeoutMs} ms; the command and its process tree were killed`);
+    else if (!parts.length && res.error) parts.push(res.error.message);
     const combined = parts.join('\n');
     const sessionId =
       process.env.FOUNDRY_SESSION_ID || process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || 'cli-run';
     const rawOutput = compressText(combined, { command: cmdString, exitCode, sessionId });
+    if (flags.json) {
+      return {
+        exitCode,
+        payload: { ok: exitCode === 0, exit_code: exitCode, timed_out: timedOut, duration_ms: durationMs, command: cmdString, output: rawOutput },
+      };
+    }
     return { exitCode, rawOutput, payload: null };
   }
 
@@ -482,6 +536,7 @@ function main() {
       ok: false,
       code: isUsage ? 'USAGE_ERROR' : err?.code || 'FOUNDRY_ERROR',
       error: err?.message || String(err),
+      ...(err?.details && typeof err.details === 'object' ? err.details : {}),
       ...(err?.command !== undefined ? { command: err.command } : {}),
       ...(err?.exit_code !== undefined ? { exit_code: err.exit_code } : {}),
       ...(err?.timed_out !== undefined ? { timed_out: err.timed_out } : {}),

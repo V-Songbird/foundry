@@ -1392,3 +1392,205 @@ describe('field report: doctor --hooks reports Foundry, not every installed plug
     });
   });
 });
+
+// Agent-native review (2026-12-11): flags that swallowed or dropped values, prose-only errors an agent
+// had to parse, and a run command with no timeout or JSON form.
+describe('field report: the CLI parses what it is given and answers with machine-actionable codes', () => {
+  const CLI = fileURLToPath(new URL('../cli/foundry.mjs', import.meta.url));
+  const cli = (repo, dataDir, args) => {
+    const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+    const res = spawnSync(process.execPath, [CLI, ...args], { cwd: repo, env, encoding: 'utf8', windowsHide: true });
+    const lines = res.stdout.trim().split('\n');
+    return { status: res.status, lines, json: JSON.parse(lines.at(-1)) };
+  };
+  const withOpen = (fn) =>
+    withRepo((repo, dataDir) => {
+      executeCli(['task', 'add', '--title', 'T', '--touches', 'src/a.js', '--verify', 'node -e 0'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      fn(repo, dataDir);
+    });
+
+  it('value flags take a next token that starts with --, including --help', () => {
+    const flags = parseCliArgs(['task', 'annotate', '--id', '001', '--notes', '--help is a flag', '--why', '--force', '--title', '--help']);
+    assert.equal(flags.notes, '--help is a flag');
+    assert.equal(flags.why, '--force');
+    assert.equal(flags.title, '--help');
+    assert.equal(flags.help, undefined);
+    for (const key of ['summary', 'verify', 'cmd']) assert.equal(parseCliArgs([`--${key}`, '--x'])[key], '--x', key);
+    const bare = parseCliArgs(['task', 'add', '--summary', '--notes', '--why', '--status=x']);
+    assert.equal(bare.summary, true, 'a known flag after a text flag stays a flag');
+    assert.equal(bare.notes, true);
+    assert.equal(bare.status, 'x');
+    withOpen((repo) => {
+      const r = executeCli(['task', 'annotate', '--id', '001', '--notes', '--help'], repo);
+      assert.equal(r.payload.ok, true, JSON.stringify(r.payload));
+      assert.match(executeCli(['task', 'show', '001'], repo).payload.entry.notes, /--help/);
+    });
+  });
+
+  it('--commit no longer swallows --help, so help still wins there', () => {
+    for (const help of ['--help', '-h']) {
+      const flags = parseCliArgs(['task', 'close', '001', '--commit', help]);
+      assert.equal(flags.help, true, help);
+      assert.equal(flags.commit, true, help);
+    }
+    withOpen((repo) => {
+      for (const args of [
+        ['task', 'close', '001', '--changed-behaviour', '-h'],
+        ['task', 'widen', '--add', '-h'],
+        ['task', 'update-status', '--id', '001', '--status', '-h'],
+        ['verify', '--timeout-ms', '-h'],
+      ]) {
+        const r = executeCli(args, repo);
+        assert.equal(r.exitCode, 0, args.join(' '));
+        assert.equal(typeof r.payload.usage, 'string', `${args.join(' ')} -> ${JSON.stringify(r.payload)}`);
+      }
+      assert.equal(executeCli(['task', 'show', '001'], repo).payload.entry.status, 'in_progress');
+    });
+  });
+
+  it('repeated list flags accumulate instead of keeping only the last', () => {
+    const f = parseCliArgs(['--touches', 'a.js', '--touches=b.js', '--add', 'c', '--add', 'd', '--depends', '1', '--depends', '2', '--files', 'x', '--files', 'y']);
+    assert.equal(f.touches, 'a.js,b.js');
+    assert.equal(f.add, 'c,d');
+    assert.equal(f.depends, '1,2');
+    assert.equal(f.files, 'x,y');
+    withRepo((repo) => {
+      executeCli(['task', 'add', '--title', 'T', '--touches', 'src/a.js', '--touches', 'other/b.js', '--verify', 'node -e 0', '--verify', 'node -e 1'], repo);
+      const entry = executeCli(['task', 'show', '001'], repo).payload.entry;
+      assert.deepEqual(entry.planned_touches, ['src/a.js', 'other/b.js']);
+      assert.deepEqual(entry.verify, ['node -e 0', 'node -e 1']);
+    });
+  });
+
+  it('rejects unknown root flags and malformed --input with exit 2 USAGE_ERROR', () => {
+    withRepo((repo, dataDir) => {
+      assert.throws(() => executeCli(['--bogus'], repo), (err) => err.code === 'USAGE_ERROR' && err.message.includes('--bogus'));
+      assert.equal(executeCli(['--help'], repo).payload.ok, true);
+      const root = cli(repo, dataDir, ['--bogus']);
+      assert.equal(root.status, 2);
+      assert.equal(root.json.code, 'USAGE_ERROR');
+      const bad = cli(repo, dataDir, ['task', 'add', '--input', '{not json']);
+      assert.equal(bad.status, 2);
+      assert.equal(bad.json.code, 'USAGE_ERROR');
+      assert.match(bad.json.error, /--input/);
+    });
+  });
+
+  it('names ENTRY_NOT_FOUND, DUPLICATE_ID and USAGE_ERROR across task and verify', () => {
+    withRepo((repo, dataDir) => {
+      executeCli(['task', 'add', '--title', 'T', '--touches', 'src/a.js', '--verify', 'node -e 0'], repo);
+      for (const [args, code, status] of [
+        [['task', 'show', '999'], 'ENTRY_NOT_FOUND', 1],
+        [['task', 'start', '999'], 'ENTRY_NOT_FOUND', 1],
+        [['task', 'annotate', '--id', '999', '--notes', 'x'], 'ENTRY_NOT_FOUND', 1],
+        [['verify', '999'], 'ENTRY_NOT_FOUND', 1],
+        [['task', 'add', '--id', '001', '--title', 'Again'], 'DUPLICATE_ID', 1],
+        [['task', 'show'], 'USAGE_ERROR', 2],
+        [['task', 'add'], 'USAGE_ERROR', 2],
+        [['task', 'annotate', '--id', '001'], 'USAGE_ERROR', 2],
+        [['verify', '--commit'], 'USAGE_ERROR', 2],
+      ]) {
+        const r = cli(repo, dataDir, args);
+        assert.equal(r.json.code, code, `${args.join(' ')} -> ${JSON.stringify(r.json)}`);
+        assert.equal(r.status, status, args.join(' '));
+      }
+    });
+  });
+
+  it('close and checkpoint scope and code-check refusals carry code, id, outside, findings, fix and also', () => {
+    withRepo((repo, dataDir) => {
+      mkdirSync(join(repo, 'tests'));
+      writeFileSync(join(repo, 'tests', 'a.test.js'), "it('a', () => {});\n");
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'tests'], { cwd: repo });
+      executeCli(['task', 'add', '--title', 'Two', '--touches', 'tests/a.test.js', '--verify', 'node -e 0', '--no-red', 'fixture only'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'other', 'b.js'), 'export const b = 2;\n');
+      for (const args of [['task', 'close', '001'], ['task', 'checkpoint', '--commit', 'wip']]) {
+        const r = cli(repo, dataDir, args);
+        assert.equal(r.status, 1, args.join(' '));
+        assert.equal(r.lines.length, 1);
+        assert.equal(r.json.ok, false);
+        assert.equal(r.json.code, 'OUT_OF_SCOPE', JSON.stringify(r.json));
+        assert.equal(r.json.id, '001');
+        assert.deepEqual(r.json.outside, ['other/b.js']);
+        assert.deepEqual(r.json.findings, []);
+        assert.match(r.json.fix, /task widen --add other\/b\.js/);
+        assert.deepEqual(r.json.also, []);
+        assert.match(r.json.error, /outside task 001 scope/);
+      }
+      writeFileSync(join(repo, 'tests', 'a.test.js'), "it.skip('a', () => {});\n");
+      const both = cli(repo, dataDir, ['task', 'close', '001']).json;
+      assert.equal(both.code, 'OUT_OF_SCOPE');
+      assert.deepEqual(both.also, ['CODE_CHECKS_FAILED']);
+      assert.ok(both.findings.some((f) => f.id.endsWith('skipped-test') && f.file === 'tests/a.test.js'), JSON.stringify(both.findings));
+      rmSync(join(repo, 'other', 'b.js'));
+      execFileSync('git', ['checkout', '--', 'other/b.js'], { cwd: repo });
+      const code = cli(repo, dataDir, ['task', 'checkpoint', '--commit', 'wip']).json;
+      assert.equal(code.code, 'CODE_CHECKS_FAILED', JSON.stringify(code));
+      assert.deepEqual(code.outside, []);
+      assert.ok(code.findings.length >= 1);
+      assert.equal(typeof code.fix, 'string');
+      assert.throws(() => executeCli(['task', 'close', '001'], repo), (err) => err.code === 'CODE_CHECKS_FAILED' && /Live code checks failed/.test(err.message));
+    });
+  });
+
+  it('run takes --timeout-ms and --json, and refuses unknown flags', () => {
+    withRepo((repo) => {
+      const help = executeCli(['run', '--help'], repo).payload;
+      assert.ok(help.flags['timeout-ms'] && help.flags.json, JSON.stringify(help.flags));
+      const fail = executeCli(['run', '--json', '--', 'node -e "process.exit(3)"'], repo);
+      assert.equal(fail.exitCode, 3);
+      assert.equal(fail.rawOutput, undefined);
+      assert.equal(fail.payload.ok, false);
+      assert.equal(fail.payload.exit_code, 3);
+      assert.equal(fail.payload.timed_out, false);
+      assert.equal(typeof fail.payload.duration_ms, 'number');
+      assert.equal(fail.payload.command, 'node -e "process.exit(3)"');
+      assert.equal(typeof fail.payload.output, 'string');
+      const pass = executeCli(['run', '--json', '--', 'node -e "console.log(42)"'], repo);
+      assert.equal(pass.exitCode, 0);
+      assert.equal(pass.payload.ok, true);
+      assert.match(pass.payload.output, /42/);
+      const t0 = Date.now();
+      const slow = executeCli(['run', '--timeout-ms', '1000', '--json', '--', 'node -e "setTimeout(function(){}, 30000)"'], repo);
+      assert.ok(Date.now() - t0 < 20000, `took ${Date.now() - t0} ms`);
+      assert.equal(slow.payload.timed_out, true);
+      assert.equal(slow.payload.ok, false);
+      assert.equal(slow.exitCode, 124);
+      const plain = executeCli(['run', '--timeout-ms', '1000', '--', 'node -e "setTimeout(function(){}, 30000)"'], repo);
+      assert.equal(plain.exitCode, 124);
+      assert.equal(typeof plain.rawOutput, 'string');
+      assert.throws(() => executeCli(['run', '--bogus', '--', 'node -e 0'], repo), (err) => err.code === 'USAGE_ERROR' && err.message.includes('--timeout-ms'));
+      assert.throws(() => executeCli(['run', '--timeout-ms', '--', 'node -e 0'], repo), (err) => err.code === 'USAGE_ERROR');
+    });
+  });
+
+  it('SKILL.md names every subcommand and only flags the CLI accepts, under 2 KB', () => {
+    const skill = readFileSync(new URL('../skills/foundry/SKILL.md', import.meta.url), 'utf8');
+    assert.ok(Buffer.byteLength(skill) < 2048, `${Buffer.byteLength(skill)} bytes`);
+    const top = executeCli(['--help'], tmpdir()).payload;
+    const task = executeCli(['task', '--help'], tmpdir()).payload.subcommands;
+    const global = new Set(Object.keys(top.global_flags));
+    const bad = [];
+    for (const line of skill.split('\n').filter((l) => l.includes('`foundry '))) {
+      for (const m of line.matchAll(/`foundry ([a-z-]+)(?: ([a-z][a-z-]*))?[^`]*`/g)) {
+        const [text, cmd, sub] = m;
+        const row = cmd === 'task' ? task[sub] : top.help[cmd];
+        if (!row) {
+          bad.push(`unknown: foundry ${cmd} ${sub ?? ''}`);
+          continue;
+        }
+        for (const [, flag] of text.matchAll(/--([a-z][a-z-]*)/g)) {
+          if (!Object.hasOwn(row.flags, flag) && !global.has(flag)) bad.push(`foundry ${cmd}${cmd === 'task' ? ` ${sub}` : ''} --${flag}`);
+        }
+      }
+    }
+    assert.deepEqual(bad, []);
+    for (const sub of Object.keys(task)) assert.ok(skill.includes(`task ${sub}`), `SKILL.md misses task ${sub}`);
+    for (const cmd of top.commands) assert.ok(skill.includes(`foundry ${cmd}`), `SKILL.md misses foundry ${cmd}`);
+    const runLine = skill.split('\n').find((l) => l.includes('foundry run'));
+    assert.ok(runLine.includes('--timeout-ms') && runLine.includes('--json'), runLine);
+  });
+});
