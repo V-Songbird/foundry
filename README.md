@@ -16,7 +16,7 @@
 
 <p align="center"><a href="#install"><strong>Install</strong></a> · <a href="#what-foundry-enforces">What Foundry enforces</a> · <a href="#cli-reference">CLI reference</a> · <a href="#development">Development</a> · <a href="#security-and-license">Security &amp; license</a></p>
 
-Foundry is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`, `v2.1.2`) with one CLI (`cli/foundry.mjs`). Install it and code normally with **zero setup or task files**—`ROADMAP.jsonl` activates only when you explicitly start a task. Every hook event runs in one local process with compact JSON diagnostics, zero telemetry, and zero runtime network calls. UI customization for Claude Desktop lives in standalone [Mod Kit](https://github.com/V-Songbird/mod-kit).
+Foundry is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`, `v2.2.0`) with one CLI (`cli/foundry.mjs`). Install it and code normally with **zero setup or task files**—`ROADMAP.jsonl` activates only when you explicitly start a task. Every hook event runs in one local process with compact JSON diagnostics, zero telemetry, and zero runtime network calls. UI customization for Claude Desktop lives in standalone [Mod Kit](https://github.com/V-Songbird/mod-kit).
 
 ## Proof that the work is done
 

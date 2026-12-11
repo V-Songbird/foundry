@@ -1,7 +1,7 @@
 {
   "name": "foundry",
   "displayName": "Foundry",
-  "version": "2.1.2",
+  "version": "2.2.0",
   "description": "Local guardrails for AI coding agents on Claude Code, Codex and Antigravity. Foundry runs the tests itself before a task is closed, blocks test-skipping shortcuts in 6 languages, checkpoints new dependencies, and guards instruction files against invisible characters.",
   "author": {
     "name": "Victor Villegas",
