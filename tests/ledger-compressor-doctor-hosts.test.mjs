@@ -2654,3 +2654,131 @@ describe('Test/build runner 1-line PASS summary, failure stack frames, foundry r
     }
   });
 });
+
+describe('Entry 154 — receipt worktrees, atomic close --commit, one active task per checkout, pick-batch dry-run', () => {
+  const withFixture = (prefix, body) => {
+    const repo = makeTempDir(prefix);
+    const dataDir = makeTempDir(`${prefix}data-`);
+    const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    try {
+      initGitRepo(repo);
+      writeFileSync(join(repo, '.gitignore'), '/ROADMAP.jsonl\n/node_modules/\n');
+      writeFileSync(join(repo, 'README.md'), '# Fixture\n');
+      body(repo);
+    } finally {
+      if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+      execFileSync('git', ['worktree', 'prune'], { cwd: repo });
+      rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  };
+  const commitAll = (repo, msg) => {
+    execFileSync('git', ['add', '.'], { cwd: repo });
+    execFileSync('git', ['commit', '-q', '-m', msg], { cwd: repo });
+  };
+  const ok = 'node -e "process.exit(0)"';
+
+  it('verify --commit runs verify[] in a worktree that has the checkout node_modules', () => {
+    withFixture('foundry-154a-', (repo) => {
+      mkdirSync(join(repo, 'node_modules', 'dep'), { recursive: true });
+      writeFileSync(join(repo, 'node_modules', 'dep', 'index.js'), 'module.exports = 1;\n');
+      writeFileSync(join(repo, 'check.mjs'), "import { existsSync } from 'node:fs';\nprocess.exit(existsSync('node_modules/dep/index.js') ? 0 : 1);\n");
+      commitAll(repo, 'initial');
+      executeCli(['task', 'add', '--id', '001', '--title', 'Add src', '--touches', 'src.txt', '--verify', 'node check.mjs', '--no-red', 'fixture'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'src.txt'), 'one\n');
+      const closed = executeCli(['task', 'close', '001', '--commit', 'Add src'], repo);
+      assert.equal(closed.exitCode, 0, JSON.stringify(closed.payload));
+      const verified = executeCli(['verify', '--commit', 'HEAD'], repo);
+      assert.equal(verified.payload.match, true, JSON.stringify(verified.payload));
+      assert.ok(existsSync(join(repo, 'node_modules', 'dep', 'index.js')), 'closing the worktree keeps the linked node_modules');
+    });
+  });
+
+  it('task close --commit leaves the entry in_progress when the commit fails', () => {
+    withFixture('foundry-154b-', (repo) => {
+      commitAll(repo, 'initial');
+      executeCli(['task', 'add', '--id', '001', '--title', 'Add a', '--touches', 'a.txt', '--verify', ok, '--no-red', 'fixture'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'a.txt'), 'a\n');
+      const hooksDir = join(repo, '.git', 'hooks-154');
+      mkdirSync(hooksDir, { recursive: true });
+      execFileSync('git', ['config', 'core.hooksPath', hooksDir], { cwd: repo });
+      const hook = join(hooksDir, 'pre-commit');
+      writeFileSync(hook, '#!/bin/sh\nexit 1\n');
+      chmodSync(hook, 0o755);
+      const failed = executeCli(['task', 'close', '001', '--commit', 'Add a', '--notes', 'n1'], repo);
+      assert.equal(failed.exitCode, 1, JSON.stringify(failed.payload));
+      assert.equal(failed.payload.code, 'COMMIT_FAILED');
+      const after = readEntries(repo).find((e) => e.id === '001');
+      assert.equal(after.status, 'in_progress');
+      assert.equal(after.proof, undefined);
+      assert.equal(after.notes, undefined);
+      rmSync(hook);
+      const closed = executeCli(['task', 'close', '001', '--commit', 'Add a', '--notes', 'n1'], repo);
+      assert.equal(closed.exitCode, 0, JSON.stringify(closed.payload));
+      const done = readEntries(repo).find((e) => e.id === '001');
+      assert.equal(done.status, 'completed');
+      assert.equal(done.notes, 'n1');
+      assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' }).trim(), '');
+    });
+  });
+
+  it('task start refuses a second active task in the same checkout and task check reports two', () => {
+    withFixture('foundry-154c-', (repo) => {
+      commitAll(repo, 'initial');
+      const entry = (id, touches, extra = {}) => ({ id, title: `Task ${id}`, status: 'planned', priority: 'medium', wave: 1, depends_on: [], planned_touches: touches, verify: [ok], ...extra });
+      writeEntries(repo, [
+        entry('001', ['a.txt']),
+        entry('002', ['b.txt']),
+        entry('003', ['c.txt'], { status: 'in_progress', worktree: join(repo, '..', 'elsewhere-154') }),
+      ]);
+      assert.equal(executeCli(['task', 'start', '001'], repo).exitCode, 0);
+      const second = executeCli(['task', 'start', '002'], repo);
+      assert.equal(second.exitCode, 1, JSON.stringify(second.payload));
+      assert.equal(second.payload.code, 'TASK_ALREADY_ACTIVE');
+      assert.equal(second.payload.active, '001');
+      assert.equal(readEntries(repo).find((e) => e.id === '002').status, 'planned');
+      assert.equal(executeCli(['task', 'start', '001'], repo).exitCode, 0);
+      assert.equal(executeCli(['task', 'check'], repo).payload.ok, true);
+      writeEntries(repo, readEntries(repo).map((e) => (e.id === '002' ? { ...e, status: 'in_progress' } : e)));
+      const check = executeCli(['task', 'check'], repo);
+      const found = check.payload.findings.filter((f) => f.code === 'MULTIPLE_ACTIVE_TASKS');
+      assert.equal(found.length, 1, JSON.stringify(check.payload));
+      assert.deepEqual([...found[0].ids].sort(), ['001', '002']);
+    });
+  });
+
+  it('read-only pick-batch skips entries without verify[] or touching an active task, and --ids previews without changes', () => {
+    withFixture('foundry-154d-', (repo) => {
+      commitAll(repo, 'initial');
+      const entry = (id, touches, extra = {}) => ({ id, title: `Task ${id}`, status: 'planned', priority: 'medium', wave: 1, depends_on: [], planned_touches: touches, verify: [ok], ...extra });
+      writeEntries(repo, [
+        entry('001', ['a.txt'], { status: 'in_progress' }),
+        entry('002', ['a.txt']),
+        entry('003', ['b.txt'], { verify: [] }),
+        entry('004', ['c.txt']),
+      ]);
+      const batch = executeCli(['task', 'pick-batch'], repo).payload;
+      assert.deepEqual(batch.selected.map((e) => e.id), ['004'], JSON.stringify(batch));
+      const skipped = Object.fromEntries(batch.skipped_conflicts.map((s) => [s.id, s]));
+      assert.equal(skipped['002'].reason, 'conflicts_with_in_progress');
+      assert.equal(skipped['002'].conflicts_with, '001');
+      assert.equal(skipped['003'].reason, 'no_acceptance');
+
+      const ledgerBefore = readFileSync(join(repo, 'ROADMAP.jsonl'), 'utf8');
+      const worktreesBefore = execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repo, encoding: 'utf8' });
+      const preview = executeCli(['task', 'pick-batch', '--ids', '004'], repo).payload;
+      assert.equal(preview.ok, true, JSON.stringify(preview));
+      assert.equal(preview.dry_run, true);
+      assert.deepEqual(preview.selected.map((e) => e.id), ['004']);
+      const refused = executeCli(['task', 'pick-batch', '--ids', '002'], repo).payload;
+      assert.equal(refused.code, 'OVERLAPPING_PLANNED_TOUCHES', JSON.stringify(refused));
+      assert.equal(refused.dry_run, true);
+      assert.equal(readFileSync(join(repo, 'ROADMAP.jsonl'), 'utf8'), ledgerBefore);
+      assert.equal(execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repo, encoding: 'utf8' }), worktreesBefore);
+    });
+  });
+});
