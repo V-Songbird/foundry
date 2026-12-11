@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 import { extractExecutionOutcome, runPostToolCompression } from '../lib/compressor.mjs';
 import { detectHost, isFoundryDisabled, readStdinJson, resolveProjectRoot, sessionIdOf } from '../lib/host-adapter.mjs';
-import { evaluateLoopMeter, openTask, recordVerificationRun } from '../lib/ledger.mjs';
+import { evaluateLoopMeter, recordVerificationRun } from '../lib/ledger.mjs';
+import { openTask } from '../lib/roadmap-reader.mjs';
 
 function main() {
   const event = readStdinJson();

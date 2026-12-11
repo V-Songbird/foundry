@@ -204,7 +204,7 @@ export function evaluateStopGate(host, event = {}, rootOverride = null) {
     overrides_count: overridesUsed.length,
     steps,
     msg: `Task ${id} ("${title}") is still in_progress with unclosed changes.`,
-    fix: 'Run verify[] commands and `foundry task close` before finishing, or ask the user directly if blocked.',
+    fix: 'Run `foundry task close` before finishing (it runs verify[] itself; do not run them first), or ask the user directly if blocked.',
   };
 }
 

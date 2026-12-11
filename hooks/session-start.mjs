@@ -2,6 +2,7 @@
 import { SUBAGENT_BRIEF, sweepStaleSidecars } from '../lib/compressor.mjs';
 import {
   detectHost,
+  FOUNDRY_CLI,
   gcSessionStates,
   isFoundryDisabled,
   readStdinJson,
@@ -15,6 +16,7 @@ import {
 import { formatScopeOutlineBlock } from '../lib/impact.mjs';
 import { openTask } from '../lib/roadmap-reader.mjs';
 import { withoutHidden } from '../lib/unicode-guard.mjs';
+import { isReadOnlySubagent } from './subagent-start.mjs';
 
 function formatActiveTaskBlock(task, root) {
   const clean = withoutHidden();
@@ -26,7 +28,7 @@ function formatActiveTaskBlock(task, root) {
     `FOUNDRY TASK ACTIVE [${id}]: ${title}`,
     `Writable scope: ${touches.length ? touches.join(', ') : '(none — widen before editing)'}`,
     `Acceptance verify: ${verify.length ? verify.join(' && ') : '(none)'}`,
-    `Commands: widen scope with \`foundry task widen --add <path> --why "<reason>"\`; close after green verify with \`foundry task close\`.`,
+    `Commands: widen scope with \`${FOUNDRY_CLI} task widen --add <path> --why "<reason>"\`; close with \`${FOUNDRY_CLI} task close\` (it runs verify[] itself).`,
   ];
   if (!settingOff('SCOPE_OUTLINES') && root) {
     try {
@@ -65,6 +67,11 @@ function main() {
       event.conversationId !== '' &&
       event.rootConversationId !== '' &&
       event.conversationId !== event.rootConversationId;
+
+    if (isAntigravitySubagent && isReadOnlySubagent(event)) {
+      writeSessionOutput(host, 'SessionStart', '');
+      return;
+    }
 
     const skipRuleset =
       settingOff('RULESET') ||

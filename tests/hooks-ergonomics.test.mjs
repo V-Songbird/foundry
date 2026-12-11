@@ -1,0 +1,94 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+import { executeCli } from '../cli/foundry.mjs';
+import { FOUNDRY_CLI, FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
+
+function makeTempDir(prefix) {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function runHook(hookFile, host, payload, env, cwd) {
+  return execFileSync(process.execPath, [join(FOUNDRY_ROOT, 'hooks', hookFile), host], {
+    cwd,
+    env,
+    encoding: 'utf8',
+    input: JSON.stringify(payload),
+  });
+}
+
+function withActiveTask(fn) {
+  const repo = makeTempDir('foundry-ergo-');
+  const dataDir = makeTempDir('foundry-ergo-data-');
+  const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+  process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+  const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    execFileSync('git', ['config', 'user.name', 'Foundry Test'], { cwd: repo });
+    writeFileSync(join(repo, 'app.js'), 'export const n = 1;\n');
+    execFileSync('git', ['add', 'app.js'], { cwd: repo });
+    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
+    const added = executeCli(
+      ['task', 'add', '--title', 'Touch app', '--touches', 'app.js', '--verify', 'node -e "process.exit(0)"', '--no-red', 'fixture'],
+      repo
+    );
+    assert.equal(added.exitCode, 0);
+    assert.equal(executeCli(['task', 'start', added.payload.entry.id], repo).exitCode, 0);
+    fn({ repo, env });
+  } finally {
+    if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+    else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+    rmSync(repo, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+
+describe('Task 156 — hook ergonomics', () => {
+  it('SessionStart names the runnable CLI for active-task commands, never a bare `foundry task`', () => {
+    withActiveTask(({ repo, env }) => {
+      const out = runHook('session-start.mjs', 'claude', { cwd: repo, session_id: 's-ergo', source: 'startup' }, env, repo);
+      const ctx = JSON.parse(out).hookSpecificOutput.additionalContext;
+      assert.match(ctx, /FOUNDRY TASK ACTIVE/);
+      assert.ok(ctx.includes(`${FOUNDRY_CLI} task widen`), 'widen command must use the runnable CLI path');
+      assert.ok(ctx.includes(`${FOUNDRY_CLI} task close`), 'close command must use the runnable CLI path');
+      assert.doesNotMatch(ctx, /`foundry task/, 'bare `foundry task` fails on marketplace installs');
+    });
+  });
+
+  it('Stop OPEN_TASK_UNCLOSED tells the agent to run task close directly, not verify[] first', () => {
+    withActiveTask(({ repo, env }) => {
+      writeFileSync(join(repo, 'app.js'), 'export const n = 2;\n');
+      const out = runHook('stop.mjs', 'claude', { cwd: repo, session_id: 's-ergo-stop', hook_event_name: 'Stop' }, env, repo);
+      const reason = JSON.parse(JSON.parse(out).reason);
+      assert.equal(reason.code, 'OPEN_TASK_UNCLOSED');
+      assert.ok(reason.fix.includes(`${FOUNDRY_CLI} task close`), 'fix must name the runnable close command');
+      assert.doesNotMatch(reason.fix, /Run verify\[\] commands/, 'close runs verify[] itself; a separate run doubles test time');
+    });
+  });
+
+  it('Antigravity read-only subagents get no SessionStart injection; other subagents keep the brief', () => {
+    withActiveTask(({ repo, env }) => {
+      const base = { conversationId: 'sub-1', rootConversationId: 'root-1', workspacePaths: [repo] };
+      for (const agent_type of ['explore', 'Plan', 'research']) {
+        const out = runHook('session-start.mjs', 'antigravity', { ...base, agent_type }, env, repo);
+        assert.deepEqual(JSON.parse(out), {}, `${agent_type} subagent must receive 0 tokens`);
+      }
+      const general = JSON.parse(runHook('session-start.mjs', 'antigravity', { ...base, agent_type: 'general-purpose' }, env, repo));
+      assert.ok(general.injectSteps?.length, 'a writing subagent still receives the ruleset and brief');
+      const root = JSON.parse(
+        runHook('session-start.mjs', 'antigravity', { conversationId: 'root-1', rootConversationId: 'root-1', workspacePaths: [repo], agent_type: 'explore' }, env, repo)
+      );
+      assert.ok(root.injectSteps?.length, 'a root conversation is never treated as a read-only subagent');
+    });
+  });
+
+  it('PostToolUse reads the open task through roadmap-reader', () => {
+    const src = readFileSync(join(FOUNDRY_ROOT, 'hooks', 'post-tool.mjs'), 'utf8');
+    assert.match(src, /import \{[^}]*\bopenTask\b[^}]*\} from '\.\.\/lib\/roadmap-reader\.mjs'/);
+  });
+});
