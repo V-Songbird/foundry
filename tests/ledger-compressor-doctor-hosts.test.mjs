@@ -7,6 +7,7 @@ import { describe, it } from 'node:test';
 import { executeCli } from '../cli/foundry.mjs';
 import { evaluateStopGate } from '../hooks/stop.mjs';
 import {
+  buildPrecompactSummary,
   claimSessionNote,
   classifyVerboseRunner,
   compressText,
@@ -14,11 +15,13 @@ import {
   isBoundedPrint,
   isVerboseRunnerCommand,
   NOTE_TEXT,
+  PRECOMPACT_STATIC_BLOCK,
   removeSessionSidecars,
   runPostToolCompression,
   SECTION_HEADER_RE,
   sessionSidecarDir,
   sidecarHash,
+  SUBAGENT_BRIEF,
   unwrapCommand,
 } from '../lib/compressor.mjs';
 import { boundVerifyOutput, proofJobLimit } from '../lib/ledger.mjs';
@@ -71,6 +74,33 @@ function runHook(hookFile, host, payload, env, cwd = FOUNDRY_ROOT) {
     input: JSON.stringify(payload),
   });
 }
+
+describe('Hook prose blocks are A/B-gated KERNEL contracts', () => {
+  // Each block passed a paired A/B against its prose predecessor (task 169); its fields and caps are the contract.
+  const contracts = [
+    ['SUBAGENT_BRIEF', SUBAGENT_BRIEF, 'SUBAGENT_REPORT', ['AUDIENCE', 'HOLD', 'DROP'], 300],
+    ['NOTE_TEXT', NOTE_TEXT, 'COMPRESSOR_CONTRACT', ['SCOPE', 'HOLD', 'TRUST'], 420],
+    ['PRECOMPACT_STATIC_BLOCK', PRECOMPACT_STATIC_BLOCK, 'COMPACT', ['FORMAT', 'HOLD verbatim', 'DROP'], 300],
+  ];
+  for (const [name, text, header, fields, cap] of contracts) {
+    it(`${name} is [KERNEL:${header}] with ${fields.join('/')} under ${cap} chars`, () => {
+      const lines = text.split('\n');
+      assert.equal(lines[0], `[KERNEL:${header}]`);
+      assert.deepEqual(lines.slice(1).map((l) => l.slice(0, l.indexOf(':'))), fields);
+      assert.ok(text.length <= cap, `${name} is ${text.length} chars`);
+    });
+  }
+
+  it('keeps the facts each consumer acts on', () => {
+    assert.match(NOTE_TEXT, /\[foundry hook:/);
+    assert.match(NOTE_TEXT, /<15k chars stay verbatim/);
+    assert.match(NOTE_TEXT, /re-run or open logs only for a specific stdout line/);
+    assert.match(SUBAGENT_BRIEF, /mark unconfirmed \+ where looked/);
+    assert.match(SUBAGENT_BRIEF, /text between tool calls/);
+    assert.match(PRECOMPACT_STATIC_BLOCK, /HOLD verbatim: paths, identifiers, commands, versions, errors, decisions, open threads\./);
+    assert.ok(buildPrecompactSummary('', '').startsWith('[KERNEL:COMPACT]\n'));
+  });
+});
 
 describe('Single ROADMAP.jsonl ledger, base_head sealing, exit unwrapping, and get->show', () => {
   it('enforces base_head scope across intermediate git commits, unwraps [[foundry:exit=N]] / exit_code, and maps get->show', () => {
@@ -497,7 +527,7 @@ describe('Stop hook question passthrough and 3-host compact JSON contract', () =
           repo
         )
       );
-      assert.match(agSub.injectSteps[0].systemMessage.systemMessage, /consumed by the calling agent as a tool result/);
+      assert.match(agSub.injectSteps[0].systemMessage.systemMessage, /^\[KERNEL:SUBAGENT_REPORT\]$/m);
       // Codex PreCompact hook emits single-line PreCompactCommandOutputWire JSON (additionalProperties: false)
       const codexPreCompact = runHook('pre-compact.mjs', 'codex', { cwd: repo, session_id: 's-1' }, env, repo);
       assert.equal(codexPreCompact.includes('\n'), false, 'Codex PreCompact output must be single-line JSON');
