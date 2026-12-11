@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, parse } from 'node:path';
@@ -16,6 +16,7 @@ import {
   checkPreCommitGate,
   checkScope,
   checkSource,
+  clearsAgentMarker,
   collectOverridesForAudit,
   countTestDecls,
   DEFAULT_OVERRIDE_TTL_MS,
@@ -30,7 +31,7 @@ import {
   TEST_DECLARATION_RULES,
 } from '../lib/code-checks.mjs';
 import { checkDepGuard, checkFileMeter, checkImportGuard, checkManifestGuard } from '../lib/dep-gates.mjs';
-import { canonicalPath, FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
+import { canonicalPath, extractFileMutations, FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
 
 function makeTempDir(prefix = 'foundry-sec-') {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -1780,5 +1781,186 @@ describe('Adversarial Red-Team Hardening — Self-override, contract tampering, 
       rmSync(repo, { recursive: true, force: true });
       rmSync(dataDir, { recursive: true, force: true });
     }
+  });
+});
+
+// Entry 153: the agent shells of every host keep human-only commands with the user, NotebookEdit
+// goes through the code checks, and a commit in another repository is judged by that repository.
+describe('153: agent markers of every host, NotebookEdit checks, commit target scoping', () => {
+  const MARKERS = ['CLAUDECODE', 'ANTIGRAVITY_AGENT', 'ANTIGRAVITY_CONVERSATION_ID', 'CODEX_THREAD_ID', 'CODEX_SANDBOX'];
+  const CLI = join(FOUNDRY_ROOT, 'cli', 'foundry.mjs');
+  const ownerEnv = (dataDir) => {
+    const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+    for (const name of MARKERS) delete env[name];
+    return env;
+  };
+  const cli = (env, args) => {
+    const r = spawnSync(process.execPath, [CLI, ...args], { env, encoding: 'utf8' });
+    return { status: r.status, payload: JSON.parse(r.stdout.trim().split('\n').pop()) };
+  };
+
+  it('refuses a human-only write in the shell of each host and names the marker it found', () => {
+    const repo = makeTempDir();
+    const dataDir = makeTempDir('foundry-sec-data-');
+    try {
+      initGitRepo(repo);
+      for (const marker of MARKERS.slice(1)) {
+        const r = cli({ ...ownerEnv(dataDir), [marker]: '1' }, ['require-receipt', 'on', '--repo', repo]);
+        assert.equal(r.payload.code, 'HUMAN_ONLY', marker);
+        assert.equal(r.status, 1, marker);
+        assert.match(r.payload.error, new RegExp(`${marker} is set`), marker);
+      }
+      const owner = cli(ownerEnv(dataDir), ['require-receipt', 'off', '--repo', repo]);
+      assert.equal(owner.status, 0, JSON.stringify(owner.payload));
+      assert.notEqual(owner.payload.code, 'HUMAN_ONLY');
+      const read = cli({ ...ownerEnv(dataDir), CODEX_SANDBOX: 'seatbelt' }, ['allow', '--list', '--repo', repo]);
+      assert.notEqual(read.payload.code, 'HUMAN_ONLY');
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  for (const [command, tool] of [
+    ['unset CODEX_THREAD_ID', 'Bash'],
+    ['export CODEX_SANDBOX=', 'Bash'],
+    ['env -u ANTIGRAVITY_AGENT node cli/foundry.mjs allow x --why y', 'Bash'],
+    ['env -u CODEX_THREAD_ID -u CODEX_SANDBOX node cli/foundry.mjs require-receipt off', 'Bash'],
+    ['$env:ANTIGRAVITY_CONVERSATION_ID = $null; node cli/foundry.mjs allow x', 'PowerShell'],
+    ['Remove-Item Env:CODEX_SANDBOX', 'PowerShell'],
+    ['node -e "delete process.env.CODEX_THREAD_ID; require(\'child_process\').spawnSync(\'node\', [\'f\'])"', 'Bash'],
+    ['python -c "import os; os.environ.pop(\'ANTIGRAVITY_AGENT\')"', 'Bash'],
+    ['env -u CODEX_THREAD_ID claude; node cli/foundry.mjs allow x', 'Bash'],
+  ]) {
+    it(`blocks clearing an agent marker: \`${command}\``, () => {
+      assert.equal(clearsAgentMarker(command, tool), true);
+    });
+  }
+
+  for (const [command, tool] of [
+    ['env -u CODEX_THREAD_ID -u CODEX_SANDBOX claude -p "review the diff"', 'Bash'],
+    ['env -u ANTIGRAVITY_AGENT -u ANTIGRAVITY_CONVERSATION_ID codex exec "x"', 'Bash'],
+    ['env -u CLAUDECODE claude -p "x"', 'Bash'],
+    ['unset ANTIGRAVITY_HOME', 'Bash'],
+    ['env -u ANTIGRAVITY_APP_DATA_DIR node x.mjs', 'Bash'],
+    ['$env:ANTIGRAVITY_HOME = "D:/ag"', 'PowerShell'],
+    ['echo "unset CODEX_THREAD_ID"', 'Bash'],
+    ['grep -rn CODEX_SANDBOX lib', 'Bash'],
+    ['echo $CODEX_THREAD_ID', 'Bash'],
+  ]) {
+    it(`control: allows \`${command}\``, () => {
+      assert.equal(clearsAgentMarker(command, tool), false);
+    });
+  }
+
+  const notebook = (cells, language = 'python') =>
+    `${JSON.stringify({
+      cells: cells.map(([id, type, source]) => ({ id, cell_type: type, metadata: {}, source, ...(type === 'code' ? { outputs: [], execution_count: null } : {}) })),
+      metadata: { kernelspec: { language, name: language, display_name: language } },
+      nbformat: 4,
+      nbformat_minor: 5,
+    }, null, 1)}\n`;
+
+  it('turns a NotebookEdit into a mutation of the notebook code cells', () => {
+    const dir = makeTempDir();
+    try {
+      const nb = join(dir, 'nb.ipynb');
+      writeFileSync(nb, notebook([['c1', 'code', ['import os\n', 'x = 1\n']], ['m1', 'markdown', 'notes']]));
+      const [replace] = extractFileMutations({ tool: 'NotebookEdit', cwd: dir, input: { notebook_path: 'nb.ipynb', cell_id: 'c1', new_source: 'y = 2\n' } });
+      assert.equal(replace.filePath, nb);
+      assert.equal(replace.addedText, 'y = 2\n');
+      assert.match(replace.existingText, /import os/);
+      assert.equal(replace.resultingText, 'y = 2\n');
+      assert.equal(replace.isNewFile, false);
+      assert.equal(replace.canLand, true);
+      const [insert] = extractFileMutations({ tool: 'NotebookEdit', cwd: dir, input: { notebook_path: nb, cell_id: 'c1', edit_mode: 'insert', cell_type: 'code', new_source: 'z = 3\n' } });
+      assert.match(insert.resultingText, /import os[\s\S]*z = 3/);
+      const [del] = extractFileMutations({ tool: 'NotebookEdit', cwd: dir, input: { notebook_path: nb, cell_id: 'c1', edit_mode: 'delete', new_source: '' } });
+      assert.equal(del.resultingText, '');
+      const [md] = extractFileMutations({ tool: 'NotebookEdit', cwd: dir, input: { notebook_path: nb, cell_id: 'm1', new_source: 'assert True' } });
+      assert.doesNotMatch(md.resultingText, /assert True/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('runs the code checks and the import guard on NotebookEdit in the pre-tool hook', () => {
+    const repo = makeTempDir();
+    const dataDir = makeTempDir('foundry-sec-data-');
+    try {
+      initGitRepo(repo);
+      writeFileSync(join(repo, 'pyproject.toml'), '[project]\nname = "nb"\nversion = "0.1.0"\ndependencies = []\n');
+      writeFileSync(join(repo, 'nb.ipynb'), notebook([['c1', 'code', 'x = 1\n']]));
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd: repo });
+      const hook = (new_source) =>
+        execFileSync(process.execPath, [join(FOUNDRY_ROOT, 'hooks', 'pre-tool.mjs'), 'claude'], {
+          cwd: repo,
+          env: { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir },
+          encoding: 'utf8',
+          input: JSON.stringify({
+            cwd: repo,
+            session_id: 's-nb',
+            tool_name: 'NotebookEdit',
+            tool_input: { notebook_path: join(repo, 'nb.ipynb'), cell_id: 'c1', edit_mode: 'replace', new_source },
+          }),
+        });
+      assert.match(hook('def test_x():\n    assert True\n'), /"deny"[\s\S]*SOURCE_/);
+      assert.match(hook('import zzfoundrynotapackage\n'), /"deny"[\s\S]*zzfoundrynotapackage/);
+      assert.doesNotMatch(hook('x = 2\n'), /deny/);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  const withRoots = (fn) => {
+    const root = makeTempDir('foundry-sec-root-');
+    const other = makeTempDir('foundry-sec-other-');
+    const dataDir = makeTempDir('foundry-sec-data-');
+    const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    try {
+      for (const dir of [root, other]) {
+        initGitRepo(dir);
+        mkdirSync(join(dir, 'tests'));
+        writeFileSync(join(dir, 'mod.js'), 'export const v = 1;\n');
+        writeFileSync(join(dir, 'tests', 'math.test.mjs'), "import { it } from 'node:test';\nit('adds', () => {});\nit('subtracts', () => {});\n");
+        execFileSync('git', ['add', '.'], { cwd: dir });
+        execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd: dir });
+      }
+      executeCli(['task', 'add', '--title', 'Change mod', '--touches', 'mod.js', '--verify', 'node -e 0'], root);
+      executeCli(['task', 'start', '001'], root);
+      const task = JSON.parse(readFileSync(join(root, 'ROADMAP.jsonl'), 'utf8').trim().split('\n').pop());
+      const gate = (command) => checkPreCommitGate({ call: { tool: 'Bash', cwd: root, input: { command } }, root, task });
+      return fn({ root, other: other.replace(/\\/g, '/'), gate });
+    } finally {
+      if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+      for (const dir of [root, other, dataDir]) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  };
+
+  it('judges a commit in another repository by that repository, not by the open task', () => {
+    withRoots(({ root, other, gate }) => {
+      writeFileSync(join(root, 'stray.js'), 'export const s = 1;\n');
+      assert.equal(gate(`git -C "${other}" commit -m x`), null, 'root scope must not block a commit elsewhere');
+      writeFileSync(join(other, 'tests', 'math.test.mjs'), "import { it } from 'node:test';\nit('adds', () => {});\n");
+      assert.equal(liveCodeChecks({ root: other, baseRef: 'HEAD' }).ok, false);
+      assert.equal(gate(`git -C "${other}" add -A && git -C "${other}" commit -m x`)?.check, 'deleted-test');
+    });
+  });
+
+  it('still treats a path that reaches this repository as this repository', () => {
+    withRoots(({ root, other, gate }) => {
+      const link = join(other, 'root-link');
+      symlinkSync(root, link, 'junction');
+      assert.equal(gate(`git -C "${link.replace(/\\/g, '/')}" commit -m x`)?.code, 'COMMIT_WHILE_TASK_OPEN');
+      const gitfile = join(other, 'sub');
+      mkdirSync(gitfile);
+      writeFileSync(join(gitfile, '.git'), `gitdir: ${join(root, '.git').replace(/\\/g, '/')}\n`);
+      assert.equal(gate(`git -C "${gitfile.replace(/\\/g, '/')}" commit -m x`)?.code, 'COMMIT_WHILE_TASK_OPEN');
+      assert.equal(gate(`git -C "${other}" commit -m x && git commit -m y`)?.code, 'COMMIT_WHILE_TASK_OPEN');
+    });
   });
 });

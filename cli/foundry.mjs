@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { checkLiveScope, collectOverridesForAudit, liveCodeChecks, readOverrides, receiptRequired, recordOverride, revokeOverride, setReceiptRequired } from '../lib/code-checks.mjs';
+import { AGENT_MARKERS, checkLiveScope, collectOverridesForAudit, liveCodeChecks, readOverrides, receiptRequired, recordOverride, revokeOverride, setReceiptRequired } from '../lib/code-checks.mjs';
 import { compressText } from '../lib/compressor.mjs';
 import { computeImpact, computeImpactMap, runDoctor } from '../lib/doctor.mjs';
 import { FOUNDRY_CLI, FOUNDRY_ROOT, foundryIdentity, resolveProjectRoot } from '../lib/host-adapter.mjs';
@@ -431,7 +431,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
   throw new UsageError(`Unknown command '${cmd}'. Expected task|allow|require-receipt|doctor|verify|impact|run.`);
 }
 
-// Claude Code sets CLAUDECODE in the shells its agent runs, not in the owner's terminal. The harness
+// Each host sets an agent marker in the shells its agent runs, not in the owner's terminal. The harness
 // guard reads command text and misses a CLI path held in a variable; this check sees the process.
 function humanOnlyWrite(argv) {
   const flags = parseCliArgs(argv);
@@ -456,11 +456,12 @@ function main() {
     process.stdout.write(`${JSON.stringify({ ...obj, identity })}\n`);
   };
   try {
-    if (process.env.CLAUDECODE && humanOnlyWrite(argv)) {
+    const marker = AGENT_MARKERS.find((name) => process.env[name]);
+    if (marker && humanOnlyWrite(argv)) {
       write({
         ok: false,
         code: 'HUMAN_ONLY',
-        error: 'This Foundry command changes what the guards accept, and it is running in the agent\'s shell (CLAUDECODE is set).',
+        error: `This Foundry command changes what the guards accept, and it is running in the agent's shell (${marker} is set).`,
         fix: `Ask the user to run it in their own terminal with ${FOUNDRY_CLI}.`,
       });
       process.exitCode = 1;
