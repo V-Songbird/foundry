@@ -274,7 +274,10 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
   if (cmd === 'task') {
     if (!sub) throw new UsageError(`foundry task requires a subcommand: ${TASK_SUBCOMMANDS}; task --help lists their flags.`);
     const taskFlags = { ...flags, _: rest.slice(1) };
+    const started = Date.now();
     const payload = runTaskCommand(sub, taskFlags, root);
+    // A factual meter on the answer only: the receipt and its Foundry-Proof hash never carry it.
+    if ((TASK_ALIASES[sub] ?? sub) === 'close' && payload && typeof payload === 'object') payload.duration_ms = Date.now() - started;
     return { exitCode: payload.ok === false ? 1 : 0, payload };
   }
 
@@ -340,15 +343,18 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
     if (typeof flags.commit !== 'string' || flags.commit.startsWith('-')) {
       throw new UsageError('foundry verify --commit requires a commit: --commit <sha> [--verify "<cmd>"]');
     }
+    const started = Date.now();
     const payload = verifyCommit(root, {
       commit: flags.commit,
       commands: flags.verify ?? flags.cmd,
       timeoutMs: resolveVerifyTimeoutMs(flags['timeout-ms']),
     });
+    payload.duration_ms = Date.now() - started;
     return { exitCode: payload.ok ? 0 : 1, payload };
   }
 
   if (cmd === 'verify') {
+    const started = Date.now();
     const ledgerRoot = resolveLedgerRoot(root);
     const requestedId = String(flags.id ?? rest[0] ?? '').trim();
     let task;
@@ -413,6 +419,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
               all_verified: verification.allVerified,
             }
           : null,
+        duration_ms: Date.now() - started,
       },
     };
   }

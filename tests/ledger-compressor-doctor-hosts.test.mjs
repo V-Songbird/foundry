@@ -21,7 +21,7 @@ import {
   sidecarHash,
   unwrapCommand,
 } from '../lib/compressor.mjs';
-import { boundVerifyOutput } from '../lib/ledger.mjs';
+import { boundVerifyOutput, proofJobLimit } from '../lib/ledger.mjs';
 import {
   analyzeAntigravityTranscript,
   antigravityHome,
@@ -2780,5 +2780,130 @@ describe('receipt worktrees, atomic close --commit, one active task per checkout
       assert.equal(readFileSync(join(repo, 'ROADMAP.jsonl'), 'utf8'), ledgerBefore);
       assert.equal(execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repo, encoding: 'utf8' }), worktreesBefore);
     });
+  });
+});
+
+describe('flat proof runner, proof concurrency floor, and duration_ms meters', () => {
+  const PROOF_RUNNER = join(FOUNDRY_ROOT, 'lib', 'proof-runner.mjs');
+
+  it('proof-runner loads only node: built-ins, so no child cold-loads the ledger module graph', () => {
+    const source = readFileSync(PROOF_RUNNER, 'utf8');
+    const specifiers = [...source.matchAll(/^\s*import\s[^;]*?from\s+['"]([^'"]+)['"]/gm)].map((m) => m[1]);
+    assert.ok(specifiers.length > 0);
+    assert.deepEqual(specifiers.filter((s) => !s.startsWith('node:')), []);
+    assert.doesNotMatch(source, /--one/);
+  });
+
+  it('proof-runner runs jobs at once: in order, false at the first failure, null at a timeout, never with NODE_TEST_CONTEXT', () => {
+    const dir = makeTempDir('foundry-160-runner-');
+    let pid = 0;
+    try {
+      writeFileSync(join(dir, 'ctx.mjs'), 'process.exit(process.env.NODE_TEST_CONTEXT ? 1 : 0);\n');
+      writeFileSync(join(dir, 'fail.mjs'), 'process.exit(3);\n');
+      writeFileSync(join(dir, 'mark.mjs'), "import { writeFileSync } from 'node:fs';\nwriteFileSync('ran.txt', 'x');\n");
+      writeFileSync(join(dir, 'hang.mjs'), "import { writeFileSync } from 'node:fs';\nwriteFileSync('pid.txt', String(process.pid));\nsetTimeout(() => {}, 30000);\n");
+      writeFileSync(join(dir, 'loud.mjs'), "const line = 'x'.repeat(1023) + '\\n';\nprocess.stdout.write(line.repeat(200));\nprocess.stderr.write(line.repeat(200));\n");
+      const job = (name, commands, timeoutMs = 20000) => ({ name, cwd: dir, commands, timeoutMs });
+      const started = Date.now();
+      const out = execFileSync(process.execPath, [PROOF_RUNNER], {
+        input: JSON.stringify({
+          jobs: [
+            job('pass', ['node ctx.mjs', 'node ctx.mjs']),
+            job('fail', ['node fail.mjs', 'node mark.mjs']),
+            job('hang', ['node hang.mjs'], 2000),
+            job('loud', ['node loud.mjs']),
+          ],
+          limit: 4,
+        }),
+        env: { ...process.env, NODE_TEST_CONTEXT: 'child-v8' },
+        encoding: 'utf8',
+        timeout: 60000,
+      });
+      const elapsed = Date.now() - started;
+      assert.deepEqual(JSON.parse(out), { pass: true, fail: false, hang: null, loud: true });
+      assert.equal(existsSync(join(dir, 'ran.txt')), false, 'a job stops at its first failing command');
+      assert.ok(elapsed < 20000, `returned after ${elapsed} ms`);
+      pid = Number(readFileSync(join(dir, 'pid.txt'), 'utf8'));
+      let alive = true;
+      for (const until = Date.now() + 3000; alive && Date.now() < until; ) {
+        try {
+          process.kill(pid, 0);
+          execFileSync(process.execPath, ['-e', 'setTimeout(() => {}, 200)']);
+        } catch {
+          alive = false;
+        }
+      }
+      assert.equal(alive, false, 'the timed-out command is killed, not left running');
+    } finally {
+      try {
+        if (pid) process.kill(pid);
+      } catch {
+        /* already gone */
+      }
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+  });
+
+  it('proofJobLimit keeps small hosts serial, runs at least two jobs from 4 cores, and honours FOUNDRY_PROOF_JOBS', () => {
+    const cases = [
+      [[3, 2, undefined], 1],
+      [[3, 3, undefined], 1],
+      [[3, 4, undefined], 2],
+      [[3, 6, undefined], 3],
+      [[2, 6, undefined], 2],
+      [[10, 16, undefined], 8],
+      [[1, 16, undefined], 1],
+      [[3, 16, '1'], 1],
+      [[3, 2, '3'], 3],
+      [[3, 16, '5'], 3],
+      [[3, 4, 'abc'], 2],
+      [[3, 4, '0'], 2],
+      [[3, 4, '-2'], 2],
+      [[3, 4, '2.5'], 2],
+    ];
+    for (const [[jobs, cores, env], want] of cases) {
+      assert.equal(proofJobLimit(jobs, cores, env), want, `jobs=${jobs} cores=${cores} env=${env}`);
+    }
+  });
+
+  it('runBoundedVerifyCommand reports duration_ms', () => {
+    const run = runBoundedVerifyCommand('node -e "process.exit(0)"', FOUNDRY_ROOT, 20000);
+    assert.equal(run.ok, true);
+    assert.ok(Number.isInteger(run.duration_ms) && run.duration_ms >= 0, JSON.stringify(run));
+  });
+
+  it('verify, task close and verify --commit report duration_ms outside the hashed receipt', () => {
+    const repo = makeTempDir('foundry-160-cli-');
+    const dataDir = makeTempDir('foundry-160-data-');
+    const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    try {
+      initGitRepo(repo);
+      writeFileSync(join(repo, '.gitignore'), '/ROADMAP.jsonl\n');
+      writeFileSync(join(repo, 'README.md'), '# Fixture\n');
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd: repo });
+      const plain = executeCli(['verify'], repo);
+      assert.ok(Number.isInteger(plain.payload.duration_ms), JSON.stringify(plain.payload));
+      const baseline = executeCli(['verify', '--baseline', '--cmd', 'node -e "process.exit(0)"'], repo);
+      assert.equal(baseline.payload.ok, true, JSON.stringify(baseline.payload));
+      assert.ok(Number.isInteger(baseline.payload.duration_ms), JSON.stringify(baseline.payload));
+      executeCli(['task', 'add', '--id', '001', '--title', 'Add src', '--touches', 'src.txt', '--verify', 'node -e "process.exit(0)"', '--no-red', 'fixture'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'src.txt'), 'one\n');
+      const closed = executeCli(['task', 'close', '001', '--commit', 'Add src'], repo);
+      assert.equal(closed.exitCode, 0, JSON.stringify(closed.payload));
+      assert.ok(Number.isInteger(closed.payload.duration_ms), JSON.stringify(closed.payload));
+      assert.equal('duration_ms' in closed.payload.proof, false);
+      const verified = executeCli(['verify', '--commit', 'HEAD'], repo);
+      assert.equal(verified.payload.match, true, JSON.stringify(verified.payload));
+      assert.ok(Number.isInteger(verified.payload.duration_ms), JSON.stringify(verified.payload));
+    } finally {
+      if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+      execFileSync('git', ['worktree', 'prune'], { cwd: repo });
+      rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
   });
 });
