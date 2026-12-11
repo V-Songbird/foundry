@@ -2907,3 +2907,87 @@ describe('flat proof runner, proof concurrency floor, and duration_ms meters', (
     }
   });
 });
+
+describe('task list and task search context filters', () => {
+  it('slices with --limit, projects with --compact, filters search by --status, and keeps the default payload', () => {
+    const repo = makeTempDir('foundry-list-filters-');
+    const dataDir = makeTempDir('foundry-list-filters-data-');
+    const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    try {
+      initGitRepo(repo);
+      for (const title of ['Alpha task', 'Beta task', 'Gamma task']) {
+        const added = executeCli(['task', 'add', '--title', title, '--touches', 'src/a.js', '--verify', 'node -e 0', '--summary', `${title} summary`], repo);
+        assert.equal(added.exitCode, 0);
+      }
+      // Give every entry the bulky fields a closed ledger carries: proof, notes and widenings
+      const file = join(repo, 'ROADMAP.jsonl');
+      const lines = readFileSync(file, 'utf8').split('\n').filter(Boolean);
+      const bulky = lines.map((line) => {
+        const row = JSON.parse(line);
+        if (!row.id) return line;
+        const tail = `ok ${row.id} passing\n`.repeat(120);
+        return JSON.stringify({
+          ...row,
+          status: row.id === '002' ? 'completed' : row.status,
+          notes: `Baseline and prediction for ${row.id}. `.repeat(20),
+          widenings: [{ add: ['src/b.js'], why: 'needed a helper '.repeat(10) }],
+          proof: { tree_digest: 'f'.repeat(64), red: { stdout_tail: tail }, frozen: { stdout_tail: tail }, verify: [{ cmd: 'node -e 0', exit: 0, stdout_tail: tail }] },
+        });
+      });
+      writeFileSync(file, `${bulky.join('\n')}\n`);
+
+      const full = executeCli(['task', 'list'], repo).payload;
+      assert.equal(full.total, 3);
+      assert.equal(full.entries.length, 3);
+      assert.ok(!('returned' in full), 'default list carries no returned count');
+      assert.ok(full.entries[0].proof && full.entries[0].notes, 'default list keeps every field');
+
+      const compact = executeCli(['task', 'list', '--compact'], repo).payload;
+      assert.deepEqual(compact.entries[0], {
+        id: '001',
+        title: 'Alpha task',
+        status: 'planned',
+        priority: full.entries[0].priority,
+        wave: full.entries[0].wave,
+        depends_on: full.entries[0].depends_on,
+        planned_touches: ['src/a.js'],
+      });
+      const fullBytes = JSON.stringify(full).length;
+      const compactBytes = JSON.stringify(compact).length;
+      assert.ok(compactBytes <= fullBytes * 0.3, `compact must cut at least 70%: ${compactBytes} of ${fullBytes} bytes`);
+
+      const limited = executeCli(['task', 'list', '--limit', '1', '--status', 'planned'], repo).payload;
+      assert.equal(limited.total, 2);
+      assert.equal(limited.returned, 1);
+      assert.deepEqual(limited.entries.map((e) => e.id), ['001']);
+      for (const bad of ['0', '-2', '1.5', 'many']) {
+        assert.throws(() => executeCli(['task', 'list', '--limit', bad], repo), /--limit needs a whole number/);
+      }
+      // A bare --limit parses as true; it must not read as limit 1
+      assert.throws(() => executeCli(['task', 'list', '--limit'], repo), /--limit needs a whole number/);
+      assert.throws(() => executeCli(['task', 'search', '--limit', '--compact'], repo), /--limit needs a whole number/);
+
+      // --compact takes no value, so the positional query after it survives
+      const found = executeCli(['task', 'search', '--compact', 'task', '--status', 'planned,in_progress', '--limit', '5'], repo).payload;
+      assert.equal(found.total, 2);
+      assert.equal(found.returned, 2);
+      assert.deepEqual(found.entries.map((e) => e.id), ['001', '003']);
+      assert.ok(!('proof' in found.entries[0]));
+      const plainSearch = executeCli(['task', 'search', 'gamma'], repo).payload;
+      assert.deepEqual(Object.keys(plainSearch), ['ok', 'total', 'entries']);
+      assert.ok(plainSearch.entries[0].proof);
+
+      for (const sub of ['list', 'search']) {
+        const help = executeCli(['task', sub, '--help'], repo).payload;
+        for (const flag of ['limit', 'compact', 'status']) assert.ok(help.flags[flag], `task ${sub} --help documents --${flag}`);
+        assert.match(help.usage, /--limit <n>/);
+      }
+    } finally {
+      if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+      rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+});

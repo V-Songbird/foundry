@@ -115,6 +115,7 @@ const BOOLEAN_FLAGS = new Set([
   'online',
   'strict-parity',
   'stats',
+  'compact',
   'no-run', // removed flag; still parsed as value-less so it cannot swallow the task id
   'list',
   'revoke',
