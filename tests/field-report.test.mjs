@@ -12,7 +12,7 @@ import { collapseTemplates } from '../lib/compressor.mjs';
 import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
 import { checkDepGuard, checkImportGuard } from '../lib/dep-gates.mjs';
 import { evaluateStopGate } from '../hooks/stop.mjs';
-import { computePackagedTreeDigest } from '../lib/doctor-hooks.mjs';
+import { checkFoundryPackage, computePackagedTreeDigest, inspectInstalledHosts } from '../lib/doctor-hooks.mjs';
 
 // Frictions an agent reported after real tasks under Foundry: blocks and noise that cost a turn
 // without protecting anything.
@@ -1274,6 +1274,121 @@ describe('field report: the plugin guard fires only when the plugin folder is th
       ]) {
         assert.equal(guard(repo, command, tool), 'HARNESS_PLUGIN_PROTECTED', command);
       }
+    });
+  });
+});
+
+describe('field report: doctor --hooks reports Foundry, not every installed plugin', () => {
+  function writeJson(file, doc) {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, JSON.stringify(doc));
+  }
+  function withHome(fn) {
+    const base = mkdtempSync(join(tmpdir(), 'foundry-doctor-hooks-'));
+    try {
+      const pkg = join(base, 'pkg');
+      const home = join(base, 'home');
+      writeJson(join(pkg, 'plugin.json'), { name: 'foundry', version: '2.1.0' });
+      mkdirSync(home, { recursive: true });
+      return fn(pkg, home);
+    } finally {
+      rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  }
+
+  it('counts third-party plugins instead of listing them, and names the active Foundry version', () => {
+    withHome((pkg, home) => {
+      const claudeCache = join(home, '.claude', 'plugins', 'cache', 'foundry', 'foundry', '2.1.0');
+      writeJson(join(claudeCache, 'plugin.json'), { name: 'foundry', version: '2.1.0' });
+      writeJson(join(home, '.claude', 'plugins', 'installed_plugins.json'), {
+        plugins: {
+          'foundry@foundry': [{ version: '2.1.0', installPath: claudeCache }],
+          'alpha@elsewhere': [{ version: '1.0.0' }],
+          'beta@other': [{ version: '3.0.0' }],
+        },
+      });
+      mkdirSync(join(home, '.codex', 'plugins', 'cache', 'elsewhere', 'gamma'), { recursive: true });
+      mkdirSync(join(home, '.gemini', 'config', 'plugins', 'delta'), { recursive: true });
+      const { hosts } = inspectInstalledHosts(home, pkg);
+      for (const name of ['claude', 'codex', 'antigravity']) {
+        assert.equal(hosts[name].plugins, undefined, `${name} still dumps its plugin inventory`);
+      }
+      assert.equal(hosts.claude.installed_plugins_count, 3);
+      assert.equal(hosts.claude.foundry_version, '2.1.0');
+      assert.equal(hosts.codex.installed_plugins_count, 1);
+      assert.equal(hosts.antigravity.installed_plugins_count, 1);
+      assert.ok(!JSON.stringify(hosts).includes('alpha'));
+    });
+  });
+
+  it('picks the highest cached version by number, so 2.10.0 beats 2.2.0', () => {
+    withHome((pkg, home) => {
+      const base = join(home, '.claude', 'plugins', 'cache', 'foundry', 'foundry');
+      for (const v of ['2.2.0', '2.10.0', '2.9.1']) writeJson(join(base, v, 'plugin.json'), { name: 'foundry', version: v });
+      const codexBase = join(home, '.codex', 'plugins', 'cache', 'foundry', 'foundry');
+      for (const v of ['2.3.0', '2.11.0-rc.1', '2.11.0']) mkdirSync(join(codexBase, v), { recursive: true });
+      const { hosts } = inspectInstalledHosts(home, pkg);
+      assert.match(hosts.claude.cache_path.replace(/\\/g, '/'), /\/2\.10\.0$/);
+      assert.equal(hosts.claude.foundry_version, '2.10.0');
+      assert.match(hosts.codex.cache_path.replace(/\\/g, '/'), /\/2\.11\.0$/);
+    });
+  });
+
+  it('reads the manifest version inside a Codex in-place Git cache', () => {
+    withHome((pkg, home) => {
+      const plRoot = join(home, '.codex', 'plugins', 'cache', 'foundry', 'foundry');
+      writeJson(join(plRoot, '.codex-plugin', 'plugin.json'), { name: 'foundry', version: '2.3.4' });
+      const { hosts } = inspectInstalledHosts(home, pkg);
+      assert.equal(hosts.codex.foundry_v2_active, true);
+      assert.equal(hosts.codex.foundry_version, '2.3.4');
+    });
+  });
+
+  it('lists a drift shared by several hosts once', () => {
+    withHome((pkg, home) => {
+      const claudeCache = join(home, '.claude', 'plugins', 'cache', 'foundry', 'foundry', '2.1.0');
+      const agCache = join(home, '.gemini', 'config', 'plugins', 'foundry');
+      for (const dir of [claudeCache, agCache]) {
+        writeJson(join(dir, 'plugin.json'), { name: 'foundry', version: '2.1.0' });
+        writeFileSync(join(dir, 'README.md'), '# drift\n');
+      }
+      const { hosts, cache_parity } = inspectInstalledHosts(home, pkg);
+      assert.deepEqual(cache_parity.drifted_hosts.sort(), ['antigravity', 'claude']);
+      assert.deepEqual(hosts.claude.drifted_files, ['README.md']);
+      assert.equal(hosts.antigravity.drifted_files, undefined);
+      assert.equal(hosts.antigravity.drifted_files_same_as, 'claude');
+    });
+  });
+
+  it('checks that every wired hook script exists and every matcher compiles', () => {
+    const own = checkFoundryPackage(FOUNDRY_ROOT);
+    assert.equal(own.hook_wiring.ok, true, JSON.stringify(own.hook_wiring));
+    assert.ok(own.hook_wiring.scripts_checked >= 17, JSON.stringify(own.hook_wiring));
+    assert.ok(own.hook_wiring.matchers_checked >= 9, JSON.stringify(own.hook_wiring));
+    withHome((pkg) => {
+      writeJson(join(pkg, 'hooks', 'hooks.json'), {
+        hooks: {
+          PreToolUse: [{ matcher: '^(Bash', hooks: [{ type: 'command', command: 'node', args: ['${CLAUDE_PLUGIN_ROOT}/hooks/gone.mjs', 'claude'] }] }],
+        },
+      });
+      writeJson(join(pkg, 'hooks', 'codex-hooks.json'), {
+        hooks: {
+          Stop: [{ hooks: [{ type: 'command', command: 'node "${PLUGIN_ROOT}/hooks/missing.mjs" codex' }] }],
+          PreCompact: [{ hooks: [{ type: 'command', command: 'node hooks/pre-compact.mjs codex' }] }],
+        },
+      });
+      writeFileSync(join(pkg, 'hooks.json'), '{ not json');
+      writeJson(join(pkg, '.agents', 'plugins', 'marketplace.json'), { name: 'foundry', plugins: [] });
+      const res = checkFoundryPackage(pkg);
+      assert.equal(res.valid, false);
+      assert.equal(res.hook_wiring.ok, false);
+      const codes = res.hook_wiring.problems.map((p) => `${p.code}:${p.file}`);
+      assert.ok(codes.includes('HOOK_SCRIPT_MISSING:hooks/hooks.json'), codes.join(' '));
+      assert.ok(codes.includes('HOOK_SCRIPT_MISSING:hooks/codex-hooks.json'), codes.join(' '));
+      assert.ok(codes.includes('BAD_MATCHER:hooks/hooks.json'), codes.join(' '));
+      assert.ok(codes.includes('HOOK_SCRIPT_UNRESOLVED:hooks/codex-hooks.json'), codes.join(' '));
+      assert.ok(codes.includes('INVALID_JSON:hooks.json'), codes.join(' '));
+      assert.ok(codes.includes('NO_FOUNDRY_PLUGIN:.agents/plugins/marketplace.json'), codes.join(' '));
     });
   });
 });
