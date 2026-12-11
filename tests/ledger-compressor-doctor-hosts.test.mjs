@@ -2206,6 +2206,47 @@ describe('Task 106 — Deterministic pre-release readiness gate (foundry doctor 
   });
 });
 
+describe('Entry 152 — task close --commit stages renames and deletions', () => {
+  it('commits every file of a task that ran git mv and reports the files from the commit', () => {
+    const repo = makeTempDir('foundry-rename-');
+    const dataDir = makeTempDir('foundry-rename-data-');
+    const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    try {
+      initGitRepo(repo);
+      mkdirSync(join(repo, 'bin'), { recursive: true });
+      writeFileSync(join(repo, 'bin', 'tool.mjs'), 'export const v = 1;\n');
+      writeFileSync(join(repo, 'README.md'), '# Fixture\n');
+      writeFileSync(join(repo, '.gitignore'), '/ROADMAP.jsonl\n');
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd: repo });
+      executeCli(
+        ['task', 'add', '--id', '001', '--title', 'Move tool', '--touches', 'bin/tool.mjs,cli/tool.mjs,README.md', '--verify', 'node -e "process.exit(0)"', '--no-red', 'fixture'],
+        repo
+      );
+      executeCli(['task', 'start', '001'], repo);
+      mkdirSync(join(repo, 'cli'), { recursive: true });
+      execFileSync('git', ['mv', 'bin/tool.mjs', 'cli/tool.mjs'], { cwd: repo });
+      writeFileSync(join(repo, 'cli', 'tool.mjs'), 'export const v = 2;\n');
+      writeFileSync(join(repo, 'README.md'), '# Fixture\n\nRun cli/tool.mjs.\n');
+      const closed = executeCli(['task', 'close', '001', '--commit', 'Move tool to cli/'], repo);
+      assert.equal(closed.exitCode, 0, JSON.stringify(closed.payload));
+      const files = execFileSync('git', ['show', '--name-only', '--no-renames', '--format=', 'HEAD'], { cwd: repo, encoding: 'utf8' })
+        .split('\n')
+        .filter(Boolean)
+        .sort();
+      assert.deepEqual(files, ['README.md', 'bin/tool.mjs', 'cli/tool.mjs']);
+      assert.deepEqual([...closed.payload.commit.files].sort(), files);
+      assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' }).trim(), '');
+    } finally {
+      if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+      rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+});
+
 describe('Bloque B & C — Antigravity post-tool loop-meter skip, lightweight roadmap-reader, modular doctor facade, and foundry impact --map + task start mini-map', () => {
   it('skips evaluateLoopMeter on Antigravity post-tool while keeping recordVerificationRun active, isolates hot-path hooks on roadmap-reader.mjs, and serves bounded impact --map & task start symbol_map', () => {
     const repo = makeTempDir('foundry-bc-');
