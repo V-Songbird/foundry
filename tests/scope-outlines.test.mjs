@@ -12,6 +12,7 @@ import {
   extractOutline,
   formatScopeOutlineBlock,
 } from '../lib/impact.mjs';
+import { repoHash } from '../lib/host-adapter.mjs';
 
 const WORKTREE_ROOT = resolve(import.meta.dirname, '..');
 
@@ -81,17 +82,17 @@ describe('extractOutline multi-language line-indexed extraction', () => {
 
     const jsRes = extractOutline('lib/demo.mjs', src);
     assert.equal(jsRes.lines, 10);
-    assert.deepEqual(jsRes.entries, ['alpha:2', 'helper:3', 'Engine:4', 'arrowFn:5']);
+    assert.deepEqual(jsRes.entries, ['alpha:2-2', 'helper:3-3', 'Engine:4-4', 'arrowFn:5-5']);
 
     const testRes = extractOutline('tests/demo.test.mjs', src);
     assert.equal(testRes.lines, 10);
     assert.deepEqual(testRes.entries, [
-      'alpha:2',
-      'helper:3',
-      'Engine:4',
-      'arrowFn:5',
-      'suite one:7',
-      'top level test:10',
+      'alpha:2-2',
+      'helper:3-3',
+      'Engine:4-4',
+      'arrowFn:5-5',
+      'suite one:7-9',
+      'top level test:10-10',
     ]);
   });
 
@@ -109,11 +110,11 @@ describe('extractOutline multi-language line-indexed extraction', () => {
       'fn internal_step() {}',
     ].join('\n');
     assert.deepEqual(extractOutline('src/main.rs', rs).entries, [
-      'core:2',
-      'Scene:3',
-      'impl Scene:6',
-      'render:9',
-      'internal_step:10',
+      'core:2-2',
+      'Scene:3-5',
+      'impl Scene:6-8',
+      'render:9-9',
+      'internal_step:10-10',
     ]);
 
     const go = [
@@ -122,7 +123,7 @@ describe('extractOutline multi-language line-indexed extraction', () => {
       'func (e *Engine) Run() {}',
       'func helper() {}',
     ].join('\n');
-    assert.deepEqual(extractOutline('main.go', go).entries, ['Engine:2', 'Run:3', 'helper:4']);
+    assert.deepEqual(extractOutline('main.go', go).entries, ['Engine:2-2', 'Run:3-3', 'helper:4-4']);
 
     const py = [
       '# def commented(): pass',
@@ -131,7 +132,7 @@ describe('extractOutline multi-language line-indexed extraction', () => {
       'async def fetch(): pass',
       'def _local(): pass',
     ].join('\n');
-    assert.deepEqual(extractOutline('app.py', py).entries, ['Runner:2', 'fetch:4', '_local:5']);
+    assert.deepEqual(extractOutline('app.py', py).entries, ['Runner:2-3', 'fetch:4-4', '_local:5-5']);
 
     const md = [
       '# Architecture',
@@ -145,9 +146,9 @@ describe('extractOutline multi-language line-indexed extraction', () => {
       '#### Level 4 ignored',
     ].join('\n');
     assert.deepEqual(extractOutline('docs/architecture.md', md).entries, [
-      'Architecture:1',
-      'Pipeline:7',
-      'Caching:8',
+      'Architecture:1-9',
+      'Pipeline:7-9',
+      'Caching:8-9',
     ]);
   });
 });
@@ -188,15 +189,15 @@ describe('Scope outlines in impact --map, SessionStart, PreCompact, and task sta
       }
       assert.deepEqual(mapRes.files['src/big.rs'], ['World', 'step_world']);
       assert.ok(mapRes.outlines['src/big.rs'].lines > 150);
-      assert.deepEqual(mapRes.outlines['src/big.rs'].entries, ['World:156', 'step_world:157', 'clamp_dt:158']);
+      assert.deepEqual(mapRes.outlines['src/big.rs'].entries, ['World:156-156', 'step_world:157-157', 'clamp_dt:158-158']);
 
       // 2. buildScopeOutlines skips small files, globs, and ../ traversal; strips hidden Unicode
       const outlines = buildScopeOutlines(repo, ['src/small.mjs', 'src/*.rs', '../escape.mjs', 'src/big.rs', 'docs/arch.md']);
       assert.deepEqual(outlines.map((o) => o.file), ['src/big.rs', 'docs/arch.md']);
       const block = formatScopeOutlineBlock(repo, ['src/big.rs', 'docs/arch.md'], { maxChars: 1200 });
-      assert.match(block, /Scope outlines \(jump with Read offset\/limit\):/);
-      assert.match(block, /src\/big\.rs \(\d+L\): World:156, step_world:157, clamp_dt:158/);
-      assert.match(block, /docs\/arch\.md \(\d+L\): ArchDoc:1, Rendering:157, Shaders:158/);
+      assert.match(block, /Scope outlines \(name:start-end, jump with Read offset\/limit\):/);
+      assert.match(block, /src\/big\.rs \(\d+L\): World:156-156, step_world:157-157, clamp_dt:158-158/);
+      assert.match(block, /docs\/arch\.md \(\d+L\): ArchDoc:1-158, Rendering:157-158, Shaders:158-158/);
       assert.ok(!block.includes('\u200B'), 'must strip invisible Unicode from outline labels');
       assert.ok(block.length <= 1200, 'outline block must respect maxChars');
 
@@ -228,9 +229,9 @@ describe('Scope outlines in impact --map, SessionStart, PreCompact, and task sta
       assert.equal(widened.scope_outlines[0].file, 'docs/arch.md');
 
       const ssOut = runHook('session-start.mjs', 'claude', { cwd: repo, session_id: 'ss-outline' }, repo, env);
-      assert.match(ssOut, /Scope outlines \(jump with Read offset\/limit\):/);
-      assert.match(ssOut, /step_world:157/);
-      assert.match(ssOut, /Rendering:157/);
+      assert.match(ssOut, /Scope outlines \(name:start-end, jump with Read offset\/limit\):/);
+      assert.match(ssOut, /step_world:157-157/);
+      assert.match(ssOut, /Rendering:157-158/);
       assert.doesNotMatch(ssOut, /tiny:1/, 'files <= 150 lines must not bloat SessionStart');
 
       const ssOff = runHook(
@@ -243,9 +244,9 @@ describe('Scope outlines in impact --map, SessionStart, PreCompact, and task sta
       assert.doesNotMatch(ssOff, /Scope outlines/);
 
       const pcOut = runHook('pre-compact.mjs', 'claude', { cwd: repo, session_id: 'pc-outline' }, repo, env);
-      assert.match(pcOut, /Scope outlines \(jump with Read offset\/limit\):/);
-      assert.match(pcOut, /step_world:157/);
-      assert.match(pcOut, /Rendering:157/);
+      assert.match(pcOut, /Scope outlines \(name:start-end, jump with Read offset\/limit\):/);
+      assert.match(pcOut, /step_world:157-157/);
+      assert.match(pcOut, /Rendering:157-158/);
     } finally {
       rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
@@ -360,13 +361,13 @@ describe('impact callers for Rust and Go, JVM and .NET symbols, single outline c
       'public record Point(int x, int y) {}',
     ].join('\n');
     assert.deepEqual(extractOutline('src/main/java/demo/Engine.java', java).entries, [
-      'Engine:5',
-      'Engine:7',
-      'run:8',
-      'helper:9',
-      'Hidden:12',
-      'Mode:13',
-      'Point:14',
+      'Engine:5-11',
+      'Engine:7-7',
+      'run:8-8',
+      'helper:9-9',
+      'Hidden:12-12',
+      'Mode:13-13',
+      'Point:14-14',
     ]);
 
     const kotlin = [
@@ -382,14 +383,14 @@ describe('impact callers for Rust and Go, JVM and .NET symbols, single outline c
       'fun String.shout() = uppercase()',
     ].join('\n');
     assert.deepEqual(extractOutline('src/main/kotlin/demo/User.kt', kotlin).entries, [
-      'User:2',
-      'secret:3',
-      'greet:4',
-      'Registry:5',
-      'register:6',
-      'hidden:7',
-      'Shape:9',
-      'shout:10',
+      'User:2-2',
+      'secret:3-3',
+      'greet:4-4',
+      'Registry:5-8',
+      'register:6-6',
+      'hidden:7-7',
+      'Shape:9-9',
+      'shout:10-10',
     ]);
 
     const cs = [
@@ -408,13 +409,13 @@ describe('impact callers for Rust and Go, JVM and .NET symbols, single outline c
       '}',
     ].join('\n');
     assert.deepEqual(extractOutline('src/Engine.cs', cs).entries, [
-      'Engine:3',
-      'Engine:5',
-      'RunAsync:6',
-      'Helper:7',
-      'IEngine:10',
-      'Cache:11',
-      'Point:12',
+      'Engine:3-9',
+      'Engine:5-5',
+      'RunAsync:6-6',
+      'Helper:7-7',
+      'IEngine:10-10',
+      'Cache:11-11',
+      'Point:12-12',
     ]);
 
     const repo = makeTempDir('foundry-impact-jvm-');
@@ -436,7 +437,7 @@ describe('impact callers for Rust and Go, JVM and .NET symbols, single outline c
         assert.deepEqual(map.files['src/main/kotlin/demo/User.kt'], ['Registry', 'Shape', 'User', 'greet', 'register', 'shout']);
         assert.deepEqual(map.files['build.gradle.kts'], ['configureBuild']);
         assert.deepEqual(map.files['src/Engine.cs'], ['Engine', 'IEngine', 'Point', 'RunAsync']);
-        assert.deepEqual(map.outlines['src/Engine.cs'].entries.slice(0, 2), ['Engine:3', 'Engine:5']);
+        assert.deepEqual(map.outlines['src/Engine.cs'].entries.slice(0, 2), ['Engine:3-9', 'Engine:5-5']);
 
         const javaImpact = computeImpact(repo, 'src/main/java/demo/Engine.java');
         assert.equal(javaImpact.ok, true);
@@ -465,7 +466,96 @@ describe('impact callers for Rust and Go, JVM and .NET symbols, single outline c
       const pad = Array.from({ length: 155 }, (_, i) => `// pad ${i}`).join('\n');
       writeFileSync(join(repo, 'src', 'Big.java'), `${pad}\npublic class Big {\n    public void go() {}\n}\n`);
       const outlines = buildScopeOutlines(repo, ['src/Big.java']);
-      assert.deepEqual(outlines.map((o) => [o.file, o.entries]), [['src/Big.java', ['Big:156', 'go:157']]]);
+      assert.deepEqual(outlines.map((o) => [o.file, o.entries]), [['src/Big.java', ['Big:156-158', 'go:157-157']]]);
+    } finally {
+      rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+});
+
+describe('Outline entries carry start-end spans that match Read offset/limit', () => {
+  it('ends each entry at its last body line across braces, closers, comments, and Python docstrings', () => {
+    const js = [
+      '/**',
+      ' * Doc.',
+      ' */',
+      'export function build(a,',
+      '  b) {',
+      '  if (a) {',
+      '    return b;',
+      '  }',
+      '',
+      '  // trailing note',
+      '  return a;',
+      '}',
+      '',
+      '// between',
+      'export const run = async (x) => {',
+      '  await x;',
+      '};',
+      'run(1);',
+      'export class Box {',
+      '  open() {}',
+      '}',
+      '',
+    ].join('\n');
+    assert.deepEqual(extractOutline('lib/build.mjs', js).entries, ['build:4-12', 'run:15-17', 'Box:19-21']);
+
+    const py = [
+      'def load(path,',
+      '         mode):',
+      '    """Read.',
+      '',
+      'Long text at column zero.',
+      '"""',
+      '    return path',
+      '',
+      '# section',
+      'class Store:',
+      '    pass',
+      'VALUE = 1',
+    ].join('\n');
+    assert.deepEqual(extractOutline('app/store.py', py).entries, ['load:1-7', 'Store:10-11']);
+  });
+
+  it('keeps true spans when sampling a large file, fits maxChars, and drops v3 cached outlines', () => {
+    const repo = makeTempDir('foundry-spans-');
+    const dataDir = makeTempDir('foundry-spans-data-');
+    try {
+      initGitRepo(repo);
+      const many = Array.from({ length: 40 }, (_, n) => `function f${n}() {\n  return ${n};\n}`).join('\n\n');
+      writeRepoFiles(repo, { 'src/many.mjs': many });
+
+      const [item] = buildScopeOutlines(repo, ['src/many.mjs']);
+      assert.equal(item.lines, 159);
+      assert.equal(item.total_entries, 40);
+      assert.equal(item.entries.length, 15);
+      assert.deepEqual(item.entries.slice(0, 3), ['f0:1-3', 'f3:13-15', 'f6:25-27']);
+      assert.equal(item.entries.at(-1), 'f39:157-159');
+
+      const tight = buildScopeOutlines(repo, ['src/many.mjs'], { maxChars: 80 });
+      assert.deepEqual(tight, [{ file: 'src/many.mjs', lines: 159, entries: ['f0:1-3', 'f13:53-55', 'f26:105-107', 'f39:157-159'], total_entries: 40 }]);
+      assert.deepEqual(buildScopeOutlines(repo, ['src/many.mjs'], { maxChars: 40 }), []);
+
+      const block = formatScopeOutlineBlock(repo, ['src/many.mjs'], { maxChars: 140 });
+      assert.equal(
+        block,
+        'Scope outlines (name:start-end, jump with Read offset/limit):\n- src/many.mjs (159L): f0:1-3, f13:53-55, f26:105-107, f39:157-159 (+36 more)'
+      );
+
+      const blob = execFileSync('git', ['hash-object', 'src/many.mjs'], { cwd: repo, encoding: 'utf8' }).trim();
+      mkdirSync(join(dataDir, 'impact'), { recursive: true });
+      writeFileSync(
+        join(dataDir, 'impact', `${repoHash(resolve(repo))}.json`),
+        JSON.stringify({
+          version: 3,
+          files: { 'src/many.mjs': { blob_sha: blob, specifiers: [], symbols: [], lines: 159, outline: ['f0:1'] } },
+        })
+      );
+      const map = withPluginData(dataDir, () => computeImpactMap(repo, ['src/many.mjs']));
+      assert.equal(map.cache.hits, 0, 'a version 3 index must be rebuilt');
+      assert.equal(map.outlines['src/many.mjs'].entries[0], 'f0:1-3');
     } finally {
       rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
