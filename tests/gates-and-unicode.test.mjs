@@ -14,6 +14,10 @@ import {
 } from '../lib/dep-gates.mjs';
 import { FOUNDRY_ROOT, normalizeCall, turnKeyOf } from '../lib/host-adapter.mjs';
 import { checkUnicodeGuard, isInstructionFile } from '../lib/unicode-guard.mjs';
+import { compressText, extractExecutionOutcome, summarizeCleanRunnerPass } from '../lib/compressor.mjs';
+import { evaluateTaskVerification } from '../lib/ledger.mjs';
+import { openTask } from '../lib/roadmap-reader.mjs';
+import { executeCli } from '../cli/foundry.mjs';
 
 function makeTempDir(prefix = 'foundry-gates-') {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -547,5 +551,167 @@ describe('Antigravity full /brain/<id>/ file-meter exemption and turnKeyOf bound
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Antigravity runner overwrite, unknown PostToolUse outcomes, and signal words in passing test titles', () => {
+  const agRun = (CommandLine, extra = {}) => ({ toolCall: { name: 'run_command', args: { CommandLine } }, ...extra });
+
+  it('returns an unknown outcome when an Antigravity run_command reports no output, no error and no exit code', () => {
+    const bare = extractExecutionOutcome('antigravity', agRun('node --test'));
+    assert.equal(bare.isShell, true);
+    assert.equal(bare.ok, null, 'a payload without output or error must not count as a pass');
+    assert.equal(bare.exitCode, null);
+
+    const failed = extractExecutionOutcome('antigravity', agRun('node --test', { toolResult: { output: 'Command exited with code 1.\nError: boom' } }));
+    assert.equal(failed.ok, false);
+    assert.equal(failed.exitCode, 1);
+    assert.match(failed.outputText, /Error: boom/);
+
+    const passed = extractExecutionOutcome('antigravity', agRun('node --test', { toolResult: 'Command exited with code 0.\nok' }));
+    assert.equal(passed.ok, true);
+    assert.equal(passed.exitCode, 0);
+
+    const errored = extractExecutionOutcome('antigravity', agRun('node --test', { error: 'command failed' }));
+    assert.equal(errored.ok, false);
+
+    const failureEvent = extractExecutionOutcome('antigravity', agRun('node --test', { hook_event_name: 'PostToolUseFailure' }));
+    assert.equal(failureEvent.ok, false);
+  });
+
+  it('post-tool records no verify[] result for an unknown Antigravity outcome and still records known ones', () => {
+    const repo = makeTempDir('foundry-ag-unknown-');
+    const dataDir = makeTempDir('foundry-ag-unknown-data-');
+    const prevData = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+    const step = 'node -e "process.exit(0)"';
+    const post = (extra) =>
+      execFileSync(process.execPath, [join(FOUNDRY_ROOT, 'hooks', 'post-tool.mjs'), 'antigravity'], {
+        cwd: repo,
+        env,
+        encoding: 'utf8',
+        input: JSON.stringify({ conversationId: 'ag-unknown', workspacePaths: [repo], ...agRun(step, extra) }),
+      });
+    const stepStatus = () => evaluateTaskVerification(repo, openTask(repo)).proof?.steps?.[step]?.status;
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+      execFileSync('git', ['config', 'user.name', 'Foundry Test'], { cwd: repo });
+      writeFileSync(join(repo, 'README.md'), '# Demo\n');
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
+      executeCli(['task', 'add', '--id', '401', '--title', 'Unknown outcome', '--touches', 'README.md', '--verify', step], repo);
+      assert.equal(executeCli(['task', 'start', '401'], repo).exitCode, 0);
+
+      assert.equal(post({}), '{}');
+      assert.equal(stepStatus(), undefined, 'an unknown outcome must leave the step neither verified nor failed');
+
+      post({ toolResult: { output: 'Command exited with code 0.\nok' } });
+      assert.equal(stepStatus(), 'verified');
+
+      post({});
+      assert.equal(stepStatus(), 'verified', 'an unknown outcome must not overwrite an earlier verified step');
+
+      post({ toolResult: { output: 'Command exited with code 1.\nError: boom' } });
+      assert.equal(stepStatus(), 'failed');
+    } finally {
+      if (prevData === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevData;
+      rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it('rewrites an Antigravity run_command test runner through foundry run with overwrite only when opted in', () => {
+    const repo = makeTempDir('foundry-ag-wrap-');
+    const dataDir = makeTempDir('foundry-ag-wrap-data-');
+    const pre = (CommandLine, wrap) => {
+      const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+      if (wrap) env.FOUNDRY_WRAP_RUNNERS = '1';
+      else delete env.FOUNDRY_WRAP_RUNNERS;
+      return JSON.parse(
+        execFileSync(process.execPath, [join(FOUNDRY_ROOT, 'hooks', 'pre-tool.mjs'), 'antigravity'], {
+          cwd: repo,
+          env,
+          encoding: 'utf8',
+          input: JSON.stringify({ conversationId: 'ag-wrap', workspacePaths: [repo], toolCall: { name: 'run_command', args: { CommandLine, Cwd: repo } } }),
+        })
+      );
+    };
+    try {
+      const wrapped = pre('node --test', true);
+      assert.equal(wrapped.decision, 'allow');
+      assert.match(wrapped.overwrite?.CommandLine ?? '', /^node "[^"]*\/cli\/foundry\.mjs" run -- node --test$/);
+      assert.deepEqual(Object.keys(wrapped.overwrite), ['CommandLine']);
+
+      assert.deepEqual(pre('node --test', false), { decision: 'allow' }, 'no overwrite without the opt-in');
+      assert.deepEqual(pre('git status', true), { decision: 'allow' }, 'no overwrite for a non-runner command');
+      assert.deepEqual(pre('node cli/foundry.mjs run -- node --test', true), { decision: 'allow' }, 'no double wrap');
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('compresses a clean pass whose passing test titles mention failed, failure or error', () => {
+    const titles = ['handles failed error paths', 'reports failure counts', 'keeps error codes stable', 'retries after a failed fetch'];
+    const spec = [
+      '▶ error handling suite',
+      ...titles.map((t, i) => `  ✔ ${t} (0.${i + 1}ms)`),
+      '✔ error handling suite (1.2ms)',
+      '▶ second suite',
+      ...titles.map((t, i) => `  ✔ second ${t} (0.${i + 1}ms)`),
+      '✔ second suite (1.1ms)',
+      'ℹ tests 8',
+      'ℹ suites 2',
+      'ℹ pass 8',
+      'ℹ fail 0',
+      'ℹ cancelled 0',
+      'ℹ skipped 0',
+      'ℹ todo 0',
+      'ℹ duration_ms 66.8',
+      '',
+    ].join('\n');
+    const specPass = summarizeCleanRunnerPass(spec, { command: 'node --test', exitCode: 0 });
+    assert.match(specPass ?? '', /^\[foundry hook: PASS — node --test \(\d+ lines: /);
+
+    const tap = [
+      'TAP version 13',
+      '# Subtest: error handling suite',
+      ...titles.flatMap((t, i) => [`    # Subtest: ${t}`, `    ok ${i + 1} - ${t}`, '      ---', '      duration_ms: 0.4', "      type: 'test'", '      ...']),
+      '    1..4',
+      'ok 1 - error handling suite',
+      '1..1',
+      '# tests 4',
+      '# suites 1',
+      '# pass 4',
+      '# fail 0',
+      '# cancelled 0',
+      '# skipped 0',
+      '# todo 0',
+      '',
+    ].join('\n');
+    const tapPass = summarizeCleanRunnerPass(tap, { command: 'node --test --test-reporter=tap', exitCode: 0 });
+    assert.match(tapPass ?? '', /^\[foundry hook: PASS — node --test --test-reporter=tap \(\d+ lines: /);
+
+    const jestLike = summarizeCleanRunnerPass(spec.replaceAll('✔', '✓'), { command: 'node --test', exitCode: 0 });
+    assert.match(jestLike ?? '', /^\[foundry hook: PASS/);
+
+    // The real compression path turns the same output into one PASS line.
+    const compressed = compressText(spec, { command: 'node --test', exitCode: 0, noSidecar: true });
+    assert.match(compressed, /^\[foundry hook: PASS — node --test \(\d+ lines: 8 tests, 8 passed, 0 failed/);
+    assert.equal(compressed.trim().split('\n').length, 1);
+
+    // Build output is not a test title: a check-marked warning still blocks the PASS summary.
+    const build = ['> demo@1.0.0 build', ...Array.from({ length: 14 }, (_, i) => `  dist/chunk-${i}.js  1.${i} kB`), '✔ Compiled with 2 warnings', ''].join('\n');
+    assert.equal(summarizeCleanRunnerPass(build, { command: 'npm run build', exitCode: 0 }), null);
+
+    // A real warning outside a passing title still blocks the PASS summary.
+    const warned = spec.replace('ℹ tests 8', '(node:123) Warning: something deprecated\nℹ tests 8');
+    assert.equal(summarizeCleanRunnerPass(warned, { command: 'node --test', exitCode: 0 }), null);
+    // `not ok` lines are never exempt.
+    const notOk = tap.replace('ok 1 - error handling suite', 'not ok 1 - error handling suite');
+    assert.equal(summarizeCleanRunnerPass(notOk, { command: 'node --test --test-reporter=tap', exitCode: 0 }), null);
   });
 });

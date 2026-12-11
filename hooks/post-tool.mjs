@@ -24,7 +24,7 @@ function main() {
 
     if (outcome.isShell && outcome.command) {
       const task = openTask(root);
-      if (task) {
+      if (task && outcome.ok !== null) {
         recordVerificationRun(root, task, outcome.command, outcome.ok);
       }
       if (host !== 'antigravity') {

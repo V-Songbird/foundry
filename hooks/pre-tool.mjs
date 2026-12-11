@@ -180,10 +180,11 @@ function main() {
       }
     }
 
-    // 6. Opt-in Claude Code test/build runner wrapper (routes failures through `foundry run --` so
-    //    deterministic failure/pass compression applies even on non-zero exit codes).
+    // 6. Opt-in test/build runner wrapper for Claude Code (`updatedInput`) and Antigravity `run_command`
+    //    (`overwrite.CommandLine`): routes failures through `foundry run --` so deterministic
+    //    failure/pass compression applies even on non-zero exit codes.
     if (
-      host === 'claude' &&
+      (host === 'claude' || host === 'antigravity') &&
       (call.tool === 'Bash' || call.tool === 'PowerShell') &&
       (process.env.FOUNDRY_WRAP_RUNNERS === '1' || settings.wrap_test_runners === true) &&
       isVerboseRunnerCommand(command) &&
