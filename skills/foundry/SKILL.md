@@ -1,6 +1,6 @@
 ---
 name: foundry
-description: Drives the Foundry CLI (`foundry`): ROADMAP.jsonl task ledger, scope widening, override inspection and diagnostics. Use when picking, starting, widening or closing tasks, or auditing hooks/references/unused dependencies.
+description: "Drives the Foundry CLI (`foundry`): ROADMAP.jsonl task ledger, scope widening, override inspection and diagnostics. Use when picking, starting, widening or closing tasks, or auditing hooks/references/unused dependencies."
 ---
 
 # Foundry CLI
@@ -9,7 +9,7 @@ Run `node "<foundry-root>/cli/foundry.mjs"`. Prints one JSON line; errors carry 
 
 ## Task Ledger (`ROADMAP.jsonl`)
 
-- `foundry task status [<id>]`, `foundry task show <id>`, `foundry task list [--status <s,s>]`, `foundry task search <text>`, `foundry task check`
+- `foundry task status [<id>]`, `foundry task show <id>`, `foundry task list [--status <s,s>] [--compact]`, `foundry task search <text>`, `foundry task check`
 - `foundry task pick [--limit <n>]` — ready tasks.
 - `foundry task pick-batch [--max <n>] [--worktree]` — disjoint batch (or worktrees).
 - `foundry task add --title "<t>" --touches <a,b> --verify "<cmd>" [--depends <ids>] [--no-red "<why>"]` — list flags may repeat.

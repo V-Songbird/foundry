@@ -1389,6 +1389,40 @@ describe('field report: doctor --hooks reports Foundry, not every installed plug
       assert.ok(codes.includes('NO_FOUNDRY_PLUGIN:.agents/plugins/marketplace.json'), codes.join(' '));
     });
   });
+
+  it('rejects skill frontmatter that strict YAML cannot parse and accepts quoted or folded scalars', () => {
+    const own = checkFoundryPackage(FOUNDRY_ROOT);
+    assert.equal(own.skill?.ok, true, JSON.stringify(own.skill));
+    const skillCodes = (pkg, body, agent) => {
+      mkdirSync(join(pkg, 'skills', 'foundry', 'agents'), { recursive: true });
+      writeFileSync(join(pkg, 'skills', 'foundry', 'SKILL.md'), body);
+      const agentPath = join(pkg, 'skills', 'foundry', 'agents', 'openai.yaml');
+      if (agent === undefined) rmSync(agentPath, { force: true });
+      else writeFileSync(agentPath, agent);
+      const res = checkFoundryPackage(pkg);
+      return { valid: res.valid, codes: (res.skill?.problems ?? []).map((p) => p.code) };
+    };
+    const goodAgent = 'interface:\n  display_name: "Foundry"\n  short_description: "Tasks"\n';
+    withHome((pkg) => {
+      const broken = skillCodes(pkg, '---\nname: foundry\ndescription: Drives the CLI (`foundry`): ledger and doctor.\n---\n\n# Foundry\n', goodAgent);
+      assert.equal(broken.valid, false);
+      assert.deepEqual(broken.codes, ['SKILL_UNQUOTED_COLON']);
+      for (const body of [
+        '---\nname: foundry\ndescription: "Drives the CLI (`foundry`): ledger and doctor."\n---\n',
+        "---\nname: 'foundry'\ndescription: 'Drives the CLI: ledger and doctor.'\n---\n",
+        '---\r\nname: foundry\r\ndescription: >-\r\n  Drives the CLI: ledger and doctor.\r\n---\r\n',
+        '---\nname: foundry\ndescription: Drives the CLI, ledger and doctor (see https://x.test/a).\n---\n',
+      ]) {
+        assert.deepEqual(skillCodes(pkg, body, goodAgent).codes, [], body);
+      }
+      assert.deepEqual(skillCodes(pkg, '# no frontmatter\n', goodAgent).codes, ['SKILL_FRONTMATTER_MISSING']);
+      assert.deepEqual(skillCodes(pkg, '---\nname: other\n---\n', goodAgent).codes, ['SKILL_FIELD_MISSING', 'SKILL_NAME_MISMATCH']);
+      assert.deepEqual(skillCodes(pkg, `---\nname: foundry\ndescription: "d"\n---\n${'x'.repeat(2048)}\n`, goodAgent).codes, ['SKILL_TOO_LARGE']);
+      assert.deepEqual(skillCodes(pkg, '---\nname: foundry\ndescription: "d"\n---\n', 'interface:\n  display_name: "Foundry"\n').codes, ['AGENT_FIELD_MISSING']);
+      assert.deepEqual(skillCodes(pkg, '---\nname: foundry\ndescription: "d"\n---\n', 'display_name: "Foundry"\n').codes, ['AGENT_INTERFACE_MISSING']);
+      assert.deepEqual(skillCodes(pkg, '---\nname: foundry\ndescription: "d"\n---\n').codes, []);
+    });
+  });
 });
 
 // Flags that swallowed or dropped values, prose-only errors an agent
