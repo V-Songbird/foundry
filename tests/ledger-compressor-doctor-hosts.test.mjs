@@ -701,10 +701,11 @@ describe('Task 102 — updatedToolOutput spread, PostToolUseFailure + Codex exit
       const claudeHooks = JSON.parse(readFileSync(join(FOUNDRY_ROOT, 'hooks', 'hooks.json'), 'utf8'));
       assert.equal(claudeHooks.hooks.PostToolUseFailure?.[0]?.matcher, '^(Bash|PowerShell)$');
 
-      // 2. RULESET & SUBAGENT_RULESET prune A1 procedural prescriptions while keeping outcome discipline
+      // 2. RULESET & SUBAGENT_RULESET use the Least-Action Kernel while pruning A1 procedural prescriptions
       for (const block of [RULESET, SUBAGENT_RULESET]) {
         assert.match(block, /^FOUNDRY ACTIVE\n/);
-        assert.match(block, /Stdlib does it\? Use the stdlib\./);
+        assert.match(block, /^\[KERNEL:LEAST_ACTION\]$/m);
+        assert.match(block, /\bRESOLVE\b/);
         assert.doesNotMatch(block, /One search:/i);
         assert.doesNotMatch(block, /move on the instant it comes up empty/i);
         assert.doesNotMatch(block, /One lookup per rung/i);
@@ -729,7 +730,7 @@ describe('Task 102 — updatedToolOutput spread, PostToolUseFailure + Codex exit
       const subOffOut = JSON.parse(
         runHook('subagent-start.mjs', 'claude', { cwd: repo, session_id: sid }, { ...env, FOUNDRY_RULESET: 'off' }, repo)
       );
-      assert.doesNotMatch(subOffOut.hookSpecificOutput.additionalContext, /FOUNDRY ACTIVE|Cut before adding/);
+      assert.doesNotMatch(subOffOut.hookSpecificOutput.additionalContext, /FOUNDRY ACTIVE|\[KERNEL:LEAST_ACTION\]|Cut before adding/);
 
       // event.source === 'resume' skips re-injecting RULESET when the transcript already contains it
       const transcriptFile = join(repo, 'session.jsonl');
@@ -742,7 +743,7 @@ describe('Task 102 — updatedToolOutput spread, PostToolUseFailure + Codex exit
         repo
       );
       assert.equal(resumeDupOut, '', 'resume with the ruleset in the transcript must not re-inject RULESET');
-      // A transcript written under an older header still counts: the match is on the ladder, not the header.
+      // A transcript written under an older header or the legacy 7-rung ladder still counts.
       writeFileSync(
         transcriptFile,
         `${JSON.stringify({ type: 'system', content: RULESET.replace(/^.*\n/, 'OLDER HEADER\n') })}\n`
@@ -757,6 +758,21 @@ describe('Task 102 — updatedToolOutput spread, PostToolUseFailure + Codex exit
         ),
         '',
         'resume with an older header in the transcript must not re-inject RULESET'
+      );
+      writeFileSync(
+        transcriptFile,
+        `${JSON.stringify({ type: 'system', content: 'FOUNDRY ACTIVE\n\nCut before adding. Apply the first rung that holds:' })}\n`
+      );
+      assert.equal(
+        runHook(
+          'session-start.mjs',
+          'claude',
+          { cwd: repo, session_id: sid, source: 'resume', transcript_path: transcriptFile },
+          env,
+          repo
+        ),
+        '',
+        'resume with the legacy ladder in the transcript must not re-inject RULESET'
       );
       // A transcript with neither gets the ruleset again.
       writeFileSync(transcriptFile, `${JSON.stringify({ type: 'system', content: 'FOUNDRY TASK ACTIVE [001]: x' })}\n`);
@@ -2394,8 +2410,8 @@ describe('v2.0.2 — Section-aware output compression, Slim Docs reachability (U
   });
 
   it('enforces Slim Docs reachability (UNLINKED_PUBLIC_DOC) on docs/{knowledge,apis}/ and verifies trimmed RULESET lengths', () => {
-    assert.equal(RULESET.length, 1281);
-    assert.equal(SUBAGENT_RULESET.length, 718);
+    assert.equal(RULESET.length, 980);
+    assert.equal(SUBAGENT_RULESET.length, 587);
     assert.doesNotMatch(RULESET, /the best code is the code never written/i);
     assert.doesNotMatch(RULESET, /Never cut: validation at trust boundaries/i);
     assert.doesNotMatch(SUBAGENT_RULESET, /Never cut: validation at trust boundaries/i);
