@@ -87,6 +87,38 @@ describe('hook ergonomics', () => {
     });
   });
 
+  it('hot hooks load ledger.mjs and impact.mjs only on demand, never at module load', () => {
+    const post = readFileSync(join(FOUNDRY_ROOT, 'hooks', 'post-tool.mjs'), 'utf8');
+    const start = readFileSync(join(FOUNDRY_ROOT, 'hooks', 'session-start.mjs'), 'utf8');
+    assert.doesNotMatch(post, /^import [^;]*from '\.\.\/lib\/ledger\.mjs'/m, 'a Read or zero-config run must not parse ledger.mjs');
+    assert.doesNotMatch(start, /^import [^;]*from '\.\.\/lib\/impact\.mjs'/m, 'a SessionStart with no open task must not parse impact.mjs');
+    assert.match(post, /await import\('\.\.\/lib\/ledger\.mjs'\)/);
+    assert.match(start, /await import\('\.\.\/lib\/impact\.mjs'\)/);
+  });
+
+  it('Claude PostToolUse Bash still records a verify[] run for the open task', () => {
+    withActiveTask(({ repo, env }) => {
+      const out = runHook(
+        'post-tool.mjs',
+        'claude',
+        {
+          cwd: repo,
+          session_id: 's-ergo-verify',
+          hook_event_name: 'PostToolUse',
+          tool_name: 'Bash',
+          tool_input: { command: 'node -e "process.exit(0)"' },
+          tool_response: { stdout: '', stderr: '', interrupted: false },
+        },
+        env,
+        repo
+      );
+      assert.doesNotThrow(() => out && JSON.parse(out));
+      const status = executeCli(['task', 'status'], repo);
+      assert.equal(status.exitCode, 0);
+      assert.match(JSON.stringify(status.payload), /"verified"/, 'the verify[] step must be sealed as verified');
+    });
+  });
+
   it('PostToolUse reads the open task through roadmap-reader', () => {
     const src = readFileSync(join(FOUNDRY_ROOT, 'hooks', 'post-tool.mjs'), 'utf8');
     assert.match(src, /import \{[^}]*\bopenTask\b[^}]*\} from '\.\.\/lib\/roadmap-reader\.mjs'/);

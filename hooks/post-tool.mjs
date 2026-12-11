@@ -1,10 +1,9 @@
 #!/usr/bin/env node
 import { extractExecutionOutcome, runPostToolCompression } from '../lib/compressor.mjs';
 import { detectHost, isFoundryDisabled, readStdinJson, resolveProjectRoot, sessionIdOf } from '../lib/host-adapter.mjs';
-import { evaluateLoopMeter, recordVerificationRun } from '../lib/ledger.mjs';
 import { openTask } from '../lib/roadmap-reader.mjs';
 
-function main() {
+async function main() {
   const event = readStdinJson();
   const host = detectHost(process.argv[2], event);
   try {
@@ -24,7 +23,11 @@ function main() {
 
     if (outcome.isShell && outcome.command) {
       const task = openTask(root);
-      if (task && outcome.ok !== null) {
+      const records = Boolean(task) && outcome.ok !== null;
+      // ledger.mjs pulls code-checks.mjs and impact.mjs: load it only when this run needs it.
+      const { evaluateLoopMeter, recordVerificationRun } =
+        records || host !== 'antigravity' ? await import('../lib/ledger.mjs') : {};
+      if (records) {
         recordVerificationRun(root, task, outcome.command, outcome.ok);
       }
       if (host !== 'antigravity') {
@@ -79,4 +82,4 @@ function main() {
   }
 }
 
-main();
+await main();

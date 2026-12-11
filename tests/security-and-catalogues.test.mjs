@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join, parse } from 'node:path';
+import { dirname, join, parse } from 'node:path';
 import { describe, it } from 'node:test';
 import { executeCli } from '../cli/foundry.mjs';
 import { evaluateStopGate } from '../hooks/stop.mjs';
@@ -65,19 +65,31 @@ function collectFiles(baseDir, extFilter = null) {
 }
 
 describe('Zero dynamic import() and untrusted repo RCE immunity', () => {
-  it('contains zero dynamic import() calls across lib/, hooks/, and cli/', () => {
+  const SELF_IMPORT = /^import\(\s*'\.\.\/lib\/([\w-]+\.mjs)'\s*\)/;
+
+  it('allows dynamic import() only in hooks/, only of a literal ../lib/*.mjs that exists', () => {
     const prodDirs = ['lib', 'hooks', 'cli'].map((d) => join(FOUNDRY_ROOT, d));
     const mjsFiles = prodDirs.flatMap((d) => collectFiles(d, (f) => f.endsWith('.mjs')));
     assert.ok(mjsFiles.length >= 14, 'expected all compiled runtime modules to be scanned');
+    const hooksDir = join(FOUNDRY_ROOT, 'hooks');
 
     for (const file of mjsFiles) {
       const raw = readFileSync(file, 'utf8');
       const blanked = blankRegions(raw, file, { stripComments: true, stripStrings: true });
-      assert.equal(
-        /\bimport\s*\(/.test(blanked),
-        false,
-        `Dynamic import() is forbidden in ${file}`
-      );
+      for (const m of blanked.matchAll(/\bimport\s*\(/g)) {
+        const self = SELF_IMPORT.exec(raw.slice(m.index));
+        assert.ok(
+          dirname(file) === hooksDir && self && existsSync(join(FOUNDRY_ROOT, 'lib', self[1])),
+          `Dynamic import() is forbidden in ${file} except a literal '../lib/<module>.mjs' from hooks/`
+        );
+      }
+    }
+  });
+
+  it('the dynamic import() rule rejects computed, outside-lib and non-hook specifiers', () => {
+    assert.ok(SELF_IMPORT.test("import('../lib/ledger.mjs')"));
+    for (const bad of ['import(name)', "import('../lib/' + name)", 'import(`../lib/${n}.mjs`)', "import('./x.mjs')", "import('../../repo/x.mjs')", "import('../lib/sub/x.mjs')"]) {
+      assert.equal(SELF_IMPORT.test(bad), false, bad);
     }
   });
 

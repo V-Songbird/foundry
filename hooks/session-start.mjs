@@ -13,12 +13,11 @@ import {
   transcriptHasRuleset,
   writeSessionOutput,
 } from '../lib/host-adapter.mjs';
-import { formatScopeOutlineBlock } from '../lib/impact.mjs';
 import { openTask } from '../lib/roadmap-reader.mjs';
 import { withoutHidden } from '../lib/unicode-guard.mjs';
 import { isReadOnlySubagent } from './subagent-start.mjs';
 
-function formatActiveTaskBlock(task, root) {
+async function formatActiveTaskBlock(task, root) {
   const clean = withoutHidden();
   const id = clean('id', String(task.id));
   const title = clean('title', String(task.title || ''));
@@ -32,6 +31,8 @@ function formatActiveTaskBlock(task, root) {
   ];
   if (!settingOff('SCOPE_OUTLINES') && root) {
     try {
+      // impact.mjs pulls code-checks.mjs and doctor-refs.mjs: load it only for an open task.
+      const { formatScopeOutlineBlock } = await import('../lib/impact.mjs');
       const outlineBlock = formatScopeOutlineBlock(root, task.planned_touches);
       if (outlineBlock) lines.push(outlineBlock);
     } catch {
@@ -43,7 +44,7 @@ function formatActiveTaskBlock(task, root) {
   return lines.join('\n');
 }
 
-function main() {
+async function main() {
   const event = readStdinJson();
   const host = detectHost(process.argv[2], event);
   try {
@@ -85,7 +86,7 @@ function main() {
       blocks.push(RULESET);
     }
     const task = openTask(root);
-    if (task) blocks.push(formatActiveTaskBlock(task, root));
+    if (task) blocks.push(await formatActiveTaskBlock(task, root));
 
     writeSessionOutput(host, 'SessionStart', blocks.join('\n\n'));
   } catch {
@@ -93,4 +94,4 @@ function main() {
   }
 }
 
-main();
+await main();
