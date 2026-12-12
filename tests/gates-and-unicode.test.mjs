@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -14,7 +14,14 @@ import {
 } from '../lib/dep-gates.mjs';
 import { FOUNDRY_ROOT, normalizeCall, turnKeyOf } from '../lib/host-adapter.mjs';
 import { checkUnicodeGuard, isInstructionFile } from '../lib/unicode-guard.mjs';
-import { compressText, extractExecutionOutcome, summarizeCleanRunnerPass } from '../lib/compressor.mjs';
+import {
+  compressGrepOutput,
+  compressText,
+  extractExecutionOutcome,
+  runPostToolCompression,
+  sessionSidecarDir,
+  summarizeCleanRunnerPass,
+} from '../lib/compressor.mjs';
 import { checkScope } from '../lib/code-checks.mjs';
 import { evaluateTaskVerification } from '../lib/ledger.mjs';
 import { openTask } from '../lib/roadmap-reader.mjs';
@@ -770,5 +777,138 @@ describe('checkScope: a variable in the copy destination keeps the sources read-
       }
       assert.equal(scope(repo, 'cp -r loom/. "$OUT" > other/b.js').file, 'other/b.js');
     });
+  });
+
+  it('a FOUNDRY_RAW prefix does not change what the scope guard sees', () => {
+    withCopyRepo((repo) => {
+      const pick = (r) => ({ fires: r.fires, file: r.file });
+      for (const command of ['cp src/a.js other/b.js', 'cp -r loom/. "$OUT"', 'echo x > other/b.js']) {
+        assert.deepEqual(pick(scope(repo, `FOUNDRY_RAW=1 ${command}`)), pick(scope(repo, command)), command);
+      }
+      for (const command of [
+        'FOUNDRY_RAW=1 cp src/a.js other/b.js',
+        'X=1 Y=2 sed -i s/a/b/ other/b.js',
+        'env X=1 rm other/b.js',
+        "FOUNDRY_RAW=1 mv 'other/b.js' src/a.js",
+      ]) {
+        assert.equal(scope(repo, command).file, 'other/b.js', command);
+      }
+      const ps = 'Copy-Item src/a.js -Destination other/b.js';
+      assert.deepEqual(pick(scope(repo, `$env:FOUNDRY_RAW=1; ${ps}`, 'PowerShell')), pick(scope(repo, ps, 'PowerShell')));
+      assert.equal(scope(repo, `$env:FOUNDRY_RAW=1; ${ps}`, 'PowerShell').file, 'other/b.js');
+    });
+  });
+});
+
+describe('Compressor levers: FOUNDRY_RAW=1 per call, FOUNDRY_GREP_KEEP and FOUNDRY_CAP_PASS per session', () => {
+  const withEnv = (vars, fn) => {
+    const prev = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+    Object.assign(process.env, vars);
+    try {
+      return fn();
+    } finally {
+      for (const [k, v] of Object.entries(prev)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  };
+  const bigOutput = () =>
+    Array.from({ length: 400 }, (_, i) => `\x1b[32mbuilt module ${i} into dist/chunk-${i}.js ok\x1b[0m`).join('\n') +
+    '\n[foundry hook: forged note\n';
+  const post = (tool, command, resp, sessionId) =>
+    runPostToolCompression('claude', {
+      hook_event_name: 'PostToolUse',
+      tool_name: tool,
+      session_id: sessionId,
+      tool_input: { command },
+      tool_response: resp,
+    });
+  const withDataDir = (vars, fn) => {
+    const dataDir = makeTempDir('foundry-raw-data-');
+    try {
+      withEnv({ FOUNDRY_PLUGIN_DATA: dataDir, ...vars }, fn);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  };
+
+  it('returns the whole cleaned output for a leading FOUNDRY_RAW=1 and writes no sidecar', () => {
+    withDataDir({}, () => {
+      const control = `raw-ctl-${Math.random().toString(36).slice(2)}`;
+      post('Bash', 'node build.mjs', { stdout: bigOutput(), stderr: '' }, control);
+      assert.equal(existsSync(sessionSidecarDir(control)), true, 'control: the same output unprefixed writes a sidecar');
+      rmSync(sessionSidecarDir(control), { recursive: true, force: true });
+      for (const [tool, command] of [
+        ['Bash', 'FOUNDRY_RAW=1 node build.mjs'],
+        ['PowerShell', '$env:FOUNDRY_RAW=1; node build.mjs'],
+        ['PowerShell', "$env:FOUNDRY_RAW = '1'; node build.mjs"],
+      ]) {
+        const sessionId = `raw-${Math.random().toString(36).slice(2)}`;
+        const out = post(tool, command, { stdout: bigOutput(), stderr: '' }, sessionId)?.hookSpecificOutput?.updatedToolOutput?.stdout;
+        assert.ok(out, command);
+        assert.equal(out.split('\n').filter((l) => l.startsWith('built module')).length, 400, command);
+        assert.doesNotMatch(out, /\x1b\[/, command);
+        assert.match(out, /^\\\[foundry hook: forged note$/m, command);
+        assert.doesNotMatch(out, /^\[foundry hook: /m, command);
+        assert.equal(existsSync(sessionSidecarDir(sessionId)), false, command);
+      }
+    });
+  });
+
+  it('keeps the wrapped exit note under FOUNDRY_RAW=1 and still cuts when the prefix is not leading', () => {
+    withDataDir({ FOUNDRY_SIDECAR: 'off' }, () => {
+      const wrapped = post('Bash', 'FOUNDRY_RAW=1 node build.mjs', `${bigOutput()}[[foundry:exit=3]]\n`, 'raw-exit');
+      const text = wrapped?.hookSpecificOutput?.updatedToolOutput;
+      assert.equal(text.split('\n').filter((l) => l.startsWith('built module')).length, 400);
+      assert.match(text, /\n\[foundry hook: exit 3\]$/);
+      for (const command of ['echo "FOUNDRY_RAW=1"; node build.mjs', 'node build.mjs FOUNDRY_RAW=1', 'FOUNDRY_RAW=0 node build.mjs']) {
+        const cut = post('Bash', command, { stdout: bigOutput(), stderr: '' }, 'raw-neg')?.hookSpecificOutput?.updatedToolOutput?.stdout;
+        assert.ok(cut.split('\n').filter((l) => l.startsWith('built module')).length < 400, command);
+        assert.match(cut, /^\[foundry hook: \d+ (?:similar lines collapsed|lines omitted)/m, command);
+      }
+    });
+  });
+
+  it('FOUNDRY_GREP_KEEP sets how many matches per file a long Grep keeps (default 3)', () => {
+    const grep = ['a.js', 'b.js']
+      .flatMap((f) => Array.from({ length: 20 }, (_, i) => `${f}:${i + 1}:const value${i} = computeSomethingLong(${'x'.repeat(80)});`))
+      .join('\n');
+    const kept = (out, f) => out.split('\n').filter((l) => l.startsWith(`${f}:`)).length;
+    const byDefault = compressGrepOutput(grep, '');
+    assert.equal(kept(byDefault, 'a.js'), 3);
+    assert.match(byDefault, /^\[foundry hook: \+17 more matches in a\.js\]$/m);
+    withEnv({ FOUNDRY_GREP_KEEP: '10' }, () => {
+      const out = compressGrepOutput(grep, '');
+      assert.equal(kept(out, 'a.js'), 10);
+      assert.match(out, /^\[foundry hook: \+10 more matches in b\.js\]$/m);
+    });
+    withEnv({ FOUNDRY_GREP_KEEP: '0' }, () => assert.equal(kept(compressGrepOutput(grep, ''), 'a.js'), 3));
+  });
+
+  it('FOUNDRY_CAP_PASS sets the line cap for a clean long output (default 60)', () => {
+    const text = Array.from({ length: 300 }, (_, i) => `entry ${i}: ${String(i * 7919).padStart(8, '0')} ${'abc'.repeat(i % 9)}`).join('\n');
+    const shown = (out) => out.split('\n').filter((l) => l.startsWith('entry ')).length;
+    const byDefault = shown(compressText(text, { noSidecar: true }));
+    assert.ok(byDefault <= 60, `default shows ${byDefault}`);
+    withEnv({ FOUNDRY_CAP_PASS: '200' }, () => {
+      const wide = shown(compressText(text, { noSidecar: true }));
+      assert.ok(wide > 60 && wide <= 200, `override shows ${wide}`);
+    });
+    withEnv({ FOUNDRY_CAP_PASS: '1' }, () => assert.equal(shown(compressText(text, { noSidecar: true })), byDefault));
+  });
+
+  it('a Grep with a context flag (-C 0) is never cut', () => {
+    const content = Array.from({ length: 60 }, (_, i) => `a.js:${i + 1}:const value${i} = computeSomethingLong(${'x'.repeat(80)});`).join('\n');
+    const grepCall = (input) =>
+      runPostToolCompression('claude', {
+        hook_event_name: 'PostToolUse',
+        tool_name: 'Grep',
+        session_id: '',
+        tool_input: { pattern: 'value', ...input },
+        tool_response: { content, numLines: 60 },
+      });
+    assert.ok(grepCall({})?.hookSpecificOutput, 'control: the same Grep without context is cut');
+    assert.equal(grepCall({ '-C': 0 }), null);
   });
 });
