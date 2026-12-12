@@ -2481,8 +2481,12 @@ describe('v2.0.2 — Section-aware output compression, Slim Docs reachability (U
   });
 
   it('enforces Slim Docs reachability (UNLINKED_PUBLIC_DOC) on docs/{knowledge,apis}/ and verifies trimmed RULESET lengths', () => {
-    assert.equal(RULESET.length, 980);
-    assert.equal(SUBAGENT_RULESET.length, 587);
+    assert.equal(RULESET.length, 1084);
+    assert.equal(SUBAGENT_RULESET.length, 649);
+    // Sessions without a task keep their targeted check; an active task leaves verify[] to close
+    assert.ok(RULESET.includes('VERIFY: 1 targeted check for non-trivial code;'));
+    assert.ok(RULESET.includes('Active Foundry task: task close runs verify[]; never pre-run it, target a test only to debug a failure.'));
+    assert.ok(SUBAGENT_RULESET.includes("never pre-run an active task's verify[] (task close runs it)"));
     assert.doesNotMatch(RULESET, /the best code is the code never written/i);
     assert.doesNotMatch(RULESET, /Never cut: validation at trust boundaries/i);
     assert.doesNotMatch(SUBAGENT_RULESET, /Never cut: validation at trust boundaries/i);

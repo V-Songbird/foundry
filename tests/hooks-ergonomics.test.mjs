@@ -216,6 +216,9 @@ describe('active-task context', () => {
       assert.ok(session.includes('\nProof: red+frozen at close; checkpoint commits stay unverified\n'));
       assert.ok(compact.includes('\nverify steps: node -e "process.exit(0)" (pending)\nProof: red+frozen at close'));
       assert.ok(subagent.endsWith('ACTIVE TASK [001]: Touch app | writable: app.js | proof: red+frozen'));
+      const defer = '\nDo not pre-run the full verify[] before close; run a targeted test only to debug a failure.';
+      assert.ok(session.includes(`(runs verify[] itself).${defer}`), 'session context defers verify[] to close');
+      assert.ok(compact.includes(`Proof: red+frozen at close${defer}`), 'compact summary defers verify[] to close');
       assert.equal('no_red' in executeCli(['task', 'status'], repo).payload.active_task, false);
     }, { noRed: null });
   });
