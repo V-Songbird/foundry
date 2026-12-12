@@ -12,7 +12,7 @@
   "icon": "./assets/icon-on-light.png",
   "keywords": [
     "guardrails",
-    "yagni",
+    "least-action",
     "dependency-guard",
     "scope",
     "roadmap",

@@ -11,7 +11,7 @@
   "repository": "https://github.com/V-Songbird/foundry",
   "keywords": [
     "guardrails",
-    "yagni",
+    "least-action",
     "dependency-guard",
     "scope",
     "roadmap",
@@ -23,7 +23,7 @@
   "interface": {
     "displayName": "Foundry",
     "shortDescription": "Local guardrails for AI coding agents",
-    "longDescription": "Enforce YAGNI, dependency gates, 6-language anti-shortcut checks, invisible-Unicode protection, and single-ledger task scope across Claude Code, Codex and Antigravity.",
+    "longDescription": "Enforce a least-action execution kernel, dependency gates, 6-language anti-shortcut checks, invisible-Unicode protection, and single-ledger task scope across Claude Code, Codex and Antigravity.",
     "developerName": "Victor Villegas",
     "category": "Productivity",
     "capabilities": [

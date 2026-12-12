@@ -26,10 +26,12 @@ Foundry is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`) and C
 
 ## Core Invariants
 
-1. **Zero dynamic code execution from target repositories:** Never call `import()` or execute files from an inspected repository. All check rules live in static `catalogue/*.json` data.
-2. **One ledger (`ROADMAP.jsonl`):** An `in_progress` entry defines `planned_touches` (writable scope), `verify[]` (acceptance commands), and `base_head` (sealed to `HEAD` on `task start`). Direct file edits to `ROADMAP.jsonl` are blocked by `pre-tool.mjs`; mutate via `cli/foundry.mjs task`.
-3. **One process per hook event:** Keep `hooks/pre-tool.mjs` free of heavy subprocesses on clean paths (`~30 ms` in-process; `~67 ms` p50 subprocess on Windows including Node startup) and fail-open on unexpected internal errors (except protected harness/Git baseline targets, which fail-closed).
-4. **Version parity:** `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `.codex-plugin/plugin.json`, and `plugin.json` must carry identical `"version"` strings (`foundry doctor --hooks` enforces parity).
+1. **No target-repo code:** never `import()` or run inspected-repo files; rules are static `catalogue/*.json`.
+2. **One ledger:** change `ROADMAP.jsonl` only via `cli/foundry.mjs task`; `task start` seals `base_head`, `planned_touches` is write scope.
+3. **One process per hook event:** `hooks/pre-tool.mjs` clean paths spawn no heavy subprocess (`~30 ms`); fail open, except protected harness/Git baseline targets.
+4. **Version parity:** the 4 manifests share one `"version"` (`doctor --hooks`).
+5. **Skill:** `skills/foundry/SKILL.md` < 2,048 bytes, naming every `--help` command, `task` subcommand and only accepted flags.
+6. **Ruleset pins:** tests pin `RULESET` / `SUBAGENT_RULESET` header, marker and length; update them together.
 
 ## Verification Commands
 
