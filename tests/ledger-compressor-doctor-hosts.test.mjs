@@ -435,7 +435,7 @@ describe('Compressor chained ls -la, 128-bit sha256 sidecars, expanded SECRET_RE
 });
 
 describe('Stop hook question passthrough and 3-host compact JSON contract', () => {
-  it('allows stopping when asking the user a question, blocks once on silent unclosed work, and emits compact JSON on all 3 hosts', () => {
+  it('allows stopping when asking the user a question, blocks once on silent unclosed work, and emits compact JSON on all 3 hosts', async () => {
     const repo = makeTempDir('foundry-stop-');
     const dataDir = makeTempDir('foundry-stop-data-');
     const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
@@ -454,7 +454,7 @@ describe('Stop hook question passthrough and 3-host compact JSON contract', () =
 
       // 1. Assistant asks user a trailing question -> MUST NOT BLOCK
       assert.equal(
-        evaluateStopGate('claude', { cwd: repo, last_assistant_message: 'I updated app.js. Should we also keep legacy exports?' }, repo),
+        await evaluateStopGate('claude', { cwd: repo, last_assistant_message: 'I updated app.js. Should we also keep legacy exports?' }, repo),
         null
       );
 
@@ -468,7 +468,7 @@ describe('Stop hook question passthrough and 3-host compact JSON contract', () =
         ].join('\n') + '\n'
       );
       assert.equal(
-        evaluateStopGate('antigravity', { workspacePaths: [repo], transcriptPath: agTranscript }, repo),
+        await evaluateStopGate('antigravity', { workspacePaths: [repo], transcriptPath: agTranscript }, repo),
         null
       );
 

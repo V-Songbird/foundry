@@ -5,8 +5,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { executeCli } from '../cli/foundry.mjs';
+import { checkLiveScope } from '../lib/code-checks.mjs';
 import { FOUNDRY_CLI, FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
-import { formatActiveTaskContext } from '../lib/roadmap-reader.mjs';
+import { treeState } from '../lib/ledger.mjs';
+import { formatActiveTaskContext, openTask } from '../lib/roadmap-reader.mjs';
 
 function makeTempDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -95,6 +97,33 @@ describe('hook ergonomics', () => {
     assert.doesNotMatch(start, /^import [^;]*from '\.\.\/lib\/impact\.mjs'/m, 'a SessionStart with no open task must not parse impact.mjs');
     assert.match(post, /await import\('\.\.\/lib\/ledger\.mjs'\)/);
     assert.match(start, /await import\('\.\.\/lib\/impact\.mjs'\)/);
+  });
+
+  it('Stop parses ledger.mjs and code-checks.mjs only after an open task passes the question filter', () => {
+    const stop = readFileSync(join(FOUNDRY_ROOT, 'hooks', 'stop.mjs'), 'utf8');
+    assert.doesNotMatch(stop, /^import [^;]*from '\.\.\/lib\/(?:ledger|code-checks)\.mjs'/m);
+    assert.match(stop, /import \{[^}]*\bopenTask\b[^}]*\} from '\.\.\/lib\/roadmap-reader\.mjs'/);
+    const at = (needle) => stop.indexOf(needle);
+    assert.ok(at("await import('../lib/ledger.mjs')") > at('isAskingUserQuestion(host, event)'), 'ledger loads after the question filter');
+    assert.ok(at("await import('../lib/code-checks.mjs')") > at('isAskingUserQuestion(host, event)'), 'code-checks loads after the question filter');
+  });
+
+  it('checkLiveScope reads the treeState it is handed and reaches the same verdict as its own git calls', () => {
+    withActiveTask(({ repo }) => {
+      writeFileSync(join(repo, 'app.js'), 'export const n = 2;\n');
+      writeFileSync(join(repo, 'stray.js'), 'export const s = 1;\n');
+      const task = openTask(repo);
+      const state = treeState(repo, task.base_head);
+      const own = checkLiveScope({ root: repo, task });
+      const shared = checkLiveScope({ root: repo, task, state });
+      assert.deepEqual(own.outside, ['stray.js']);
+      assert.deepEqual(shared.outside, own.outside);
+      assert.equal(shared.fires, true);
+      const fake = checkLiveScope({ root: repo, task, state: { ...state, changedFiles: ['app.js'] } });
+      assert.equal(fake.fires, false, 'the handed state is what the verdict reads');
+      const other = checkLiveScope({ root: repo, task, state: { ...state, base_head: 'f'.repeat(40) } });
+      assert.deepEqual(other.outside, ['stray.js'], 'a state taken against another base is ignored');
+    });
   });
 
   it('Claude PostToolUse Bash still records a verify[] run for the open task', () => {

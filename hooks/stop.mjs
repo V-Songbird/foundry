@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import { existsSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { checkLiveScope, collectOverridesForAudit } from '../lib/code-checks.mjs';
 import {
   detectHost,
   foundryIdentity,
@@ -12,7 +11,7 @@ import {
   runnableFix,
   writeStopDecision,
 } from '../lib/host-adapter.mjs';
-import { evaluateTaskVerification, openTask, writeTaskProof } from '../lib/ledger.mjs';
+import { openTask } from '../lib/roadmap-reader.mjs';
 import { withoutHidden } from '../lib/unicode-guard.mjs';
 
 const QUESTION_TOOL_NAMES = new Set([
@@ -136,7 +135,8 @@ export function isAskingUserQuestion(host, event = {}) {
 
 const STOP_LIST_LIMIT = 20;
 
-export function evaluateStopGate(host, event = {}, rootOverride = null) {
+// ledger.mjs and code-checks.mjs are the heavy modules: a Stop with no open task, or one that ends on a question, never parses them.
+export async function evaluateStopGate(host, event = {}, rootOverride = null) {
   const root = rootOverride || resolveProjectRoot(event, host);
   if (isFoundryDisabled(root)) return null;
 
@@ -158,8 +158,10 @@ export function evaluateStopGate(host, event = {}, rootOverride = null) {
     return null;
   }
 
+  const { evaluateTaskVerification, writeTaskProof } = await import('../lib/ledger.mjs');
+  const { checkLiveScope, collectOverridesForAudit } = await import('../lib/code-checks.mjs');
   const evaluated = evaluateTaskVerification(root, task);
-  const liveScope = checkLiveScope({ root, task });
+  const liveScope = checkLiveScope({ root, task, state: evaluated.state });
   const hasChanges = evaluated.state.available ? evaluated.state.changedFiles.length > 0 : false;
   const closeFailures = evaluated.close_failures.length;
 
@@ -208,11 +210,11 @@ export function evaluateStopGate(host, event = {}, rootOverride = null) {
   };
 }
 
-function main() {
+async function main() {
   const event = readStdinJson();
   const host = detectHost(process.argv[2], event);
   try {
-    const decision = evaluateStopGate(host, event);
+    const decision = await evaluateStopGate(host, event);
     writeStopDecision(
       host,
       decision && { ...decision, fix: runnableFix(decision.fix), identity: foundryIdentity(resolveProjectRoot(event, host)) }
@@ -223,5 +225,5 @@ function main() {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main();
+  await main();
 }

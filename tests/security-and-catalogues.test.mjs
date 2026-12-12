@@ -838,7 +838,7 @@ describe('Bloque A — foundry allow & isCheckAllowed glob, --file fix, task_id 
 });
 
 describe('Bloque D — Override hardening, mandatory visibility, read-only subagent skip, and uncovered guardrail branches', () => {
-  it('blocks wildcard *, enforces >=10 non-whitespace --why, applies 24h TTL unless task/--once/--permanent, and surfaces overrides on verify/stop/close', () => {
+  it('blocks wildcard *, enforces >=10 non-whitespace --why, applies 24h TTL unless task/--once/--permanent, and surfaces overrides on verify/stop/close', async () => {
     const repo = makeTempDir('foundry-blqd-');
     const dataDir = makeTempDir('foundry-blqd-data-');
     const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
@@ -961,7 +961,7 @@ describe('Bloque D — Override hardening, mandatory visibility, read-only subag
       assert.equal(verifyRes.payload.active_overrides[0].consumed, false);
 
       // (b) hooks/stop.mjs includes both active and consumed overrides in overrides_used
-      const stopDecision = evaluateStopGate('claude', { cwd: repo, last_assistant_message: 'Updated src/app.mjs.' }, repo);
+      const stopDecision = await evaluateStopGate('claude', { cwd: repo, last_assistant_message: 'Updated src/app.mjs.' }, repo);
       assert.equal(stopDecision?.code, 'OPEN_TASK_UNCLOSED');
       assert.ok(Array.isArray(stopDecision.overrides_used));
       assert.equal(stopDecision.overrides_used.length, 2);
@@ -1117,7 +1117,7 @@ describe('Bloque D — Override hardening, mandatory visibility, read-only subag
     }
   });
 
-  it('covers manifest-guard --file/--once, file-meter --file/--once, stop.mjs Claude transcript questions, and liveCodeChecks deleted tests', () => {
+  it('covers manifest-guard --file/--once, file-meter --file/--once, stop.mjs Claude transcript questions, and liveCodeChecks deleted tests', async () => {
     const repo = makeTempDir('foundry-cov-');
     const dataDir = makeTempDir('foundry-cov-data-');
     const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
@@ -1242,7 +1242,7 @@ describe('Bloque D — Override hardening, mandatory visibility, read-only subag
       executeCli(['task', 'start', '020'], repo);
 
       // Clean tree -> null
-      assert.equal(evaluateStopGate('claude', { cwd: repo }, repo), null);
+      assert.equal(await evaluateStopGate('claude', { cwd: repo }, repo), null);
 
       // Delete a test in tests/core.test.mjs -> liveCodeChecks catches deleted-test against HEAD
       writeFileSync(join(repo, 'tests', 'core.test.mjs'), "it('one', () => {});\n");
@@ -1251,7 +1251,7 @@ describe('Bloque D — Override hardening, mandatory visibility, read-only subag
       assert.ok(liveRes.findings.some((f) => f.id === 'deleted-test' && f.file === 'tests/core.test.mjs'));
 
       // stop_hook_active -> null
-      assert.equal(evaluateStopGate('claude', { cwd: repo, stop_hook_active: true }, repo), null);
+      assert.equal(await evaluateStopGate('claude', { cwd: repo, stop_hook_active: true }, repo), null);
 
       // Claude transcript with AskUserQuestion tool_use -> null
       const toolTranscript = join(dataDir, 'claude-tool-q.jsonl');
@@ -1263,7 +1263,7 @@ describe('Bloque D — Override hardening, mandatory visibility, read-only subag
         ].join('\n'),
         'utf8'
       );
-      assert.equal(evaluateStopGate('claude', { cwd: repo, transcript_path: toolTranscript }, repo), null);
+      assert.equal(await evaluateStopGate('claude', { cwd: repo, transcript_path: toolTranscript }, repo), null);
 
       // Claude transcript with trailing prose question -> null
       const proseTranscript = join(dataDir, 'claude-prose-q.jsonl');
@@ -1275,7 +1275,7 @@ describe('Bloque D — Override hardening, mandatory visibility, read-only subag
         ].join('\n'),
         'utf8'
       );
-      assert.equal(evaluateStopGate('claude', { cwd: repo, transcript_path: proseTranscript }, repo), null);
+      assert.equal(await evaluateStopGate('claude', { cwd: repo, transcript_path: proseTranscript }, repo), null);
 
       // Also verify collectOverridesForAudit distinguishes consumed vs active-only queries
       const auditWithConsumed = collectOverridesForAudit(repo, { taskId: '020', includeConsumed: true });

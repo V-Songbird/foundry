@@ -22,6 +22,13 @@ function withRepo(fn) {
   const dataDir = mkdtempSync(join(tmpdir(), 'foundry-field-data-'));
   const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
   process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+  const cleanup = () => {
+    if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+    else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+    rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  };
+  let result;
   try {
     execFileSync('git', ['init', '-q'], { cwd: repo });
     execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
@@ -33,13 +40,15 @@ function withRepo(fn) {
     writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: 'demo', dependencies: {} }));
     execFileSync('git', ['add', '.'], { cwd: repo });
     execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd: repo });
-    return fn(repo, dataDir);
-  } finally {
-    if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
-    else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
-    rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-    rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    result = fn(repo, dataDir);
+  } catch (err) {
+    cleanup();
+    throw err;
   }
+  // An async callback keeps the repo and env until it settles.
+  if (typeof result?.then === 'function') return result.finally(cleanup);
+  cleanup();
+  return result;
 }
 
 describe('field report: a copy reads its sources and writes only its destination', () => {
@@ -520,11 +529,11 @@ describe('field report: task start records files already changed outside scope',
     return started;
   };
 
-  it('names the recorded file and closes and commits without it while it is unchanged', () => {
-    withRepo((repo) => {
+  it('names the recorded file and closes and commits without it while it is unchanged', async () => {
+    await withRepo(async (repo) => {
       const started = startWithStray(repo);
       assert.deepEqual(started.preexisting, ['other/b.js'], JSON.stringify(started));
-      const gate = evaluateStopGate('claude', { cwd: repo, last_assistant_message: 'Done.' }, repo);
+      const gate = await evaluateStopGate('claude', { cwd: repo, last_assistant_message: 'Done.' }, repo);
       assert.equal(gate?.out_of_scope, undefined, JSON.stringify(gate));
       assert.deepEqual(gate.changed_files, ['src/a.js']);
       const closed = executeCli(['task', 'close', '001', '--commit', 'change a'], repo).payload;
@@ -623,15 +632,15 @@ describe('field report: close reports every blocker it has computed', () => {
 // Repeated stop-gate blocks listing hundreds of changed paths and every override reason cost a lot of
 // context. Close and verify still list everything.
 describe('field report: the stop gate sends counts and short lists', () => {
-  it('keeps the first 20 changed files and overrides, with the totals and no override reasons', () => {
-    withRepo((repo) => {
+  it('keeps the first 20 changed files and overrides, with the totals and no override reasons', async () => {
+    await withRepo(async (repo) => {
       executeCli(['task', 'add', '--title', 'Many files', '--touches', 'src/**', '--verify', 'node -e 0', '--no-red', 'fixture only'], repo);
       executeCli(['task', 'start', '001'], repo);
       for (let i = 0; i < 25; i++) {
         writeFileSync(join(repo, 'src', `f${i}.js`), `export const v${i} = ${i};\n`);
         executeCli(['allow', 'skipped-test', '--file', `src/f${i}.js`, '--why', `owner approved retiring file ${i}`], repo);
       }
-      const gate = evaluateStopGate('claude', { cwd: repo, last_assistant_message: 'Done.' }, repo);
+      const gate = await evaluateStopGate('claude', { cwd: repo, last_assistant_message: 'Done.' }, repo);
       assert.equal(gate?.code, 'OPEN_TASK_UNCLOSED');
       assert.equal(gate.changed_files.length, 20);
       assert.ok(gate.changed_count >= 25, String(gate.changed_count));
