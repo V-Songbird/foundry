@@ -39,8 +39,15 @@ export function textAsksUserQuestion(text) {
   return tailWindow.some((line) => /\?\s*["')\]*_`]*\s*$/.test(line));
 }
 
-function inspectTranscriptForQuestion(host, transcriptPath) {
-  if (!transcriptPath || !existsSync(transcriptPath)) return { askedTool: false, lastText: '' };
+// One read per Stop event: the question filter and the background check share it, keyed on the event itself.
+const inspected = new WeakMap();
+function inspectTranscriptForEvent(host, event, transcriptPath) {
+  if (!inspected.has(event)) inspected.set(event, inspectTranscript(host, transcriptPath));
+  return inspected.get(event);
+}
+
+function inspectTranscript(host, transcriptPath) {
+  if (!transcriptPath || !existsSync(transcriptPath)) return { askedTool: false, lastText: '', background: false };
   const lines = readTailLines(transcriptPath, 256 * 1024);
 
   if (host === 'antigravity') {
@@ -56,7 +63,7 @@ function inspectTranscriptForQuestion(host, transcriptPath) {
       if (row.type === 'PLANNER_RESPONSE') {
         if (Array.isArray(row.tool_calls)) {
           if (row.tool_calls.some((tc) => QUESTION_TOOL_NAMES.has(String(tc?.name || '')))) {
-            return { askedTool: true, lastText };
+            return { askedTool: true, lastText, background: false };
           }
         }
         if (!lastText && typeof row.response === 'string' && row.response.trim()) {
@@ -64,10 +71,11 @@ function inspectTranscriptForQuestion(host, transcriptPath) {
         }
       }
     }
-    return { askedTool: false, lastText };
+    return { askedTool: false, lastText, background: false };
   }
 
   let lastText = '';
+  let background = false;
   for (let i = lines.length - 1; i >= 0; i--) {
     let row;
     try {
@@ -88,11 +96,12 @@ function inspectTranscriptForQuestion(host, transcriptPath) {
         lastText = content;
       } else if (Array.isArray(content)) {
         for (const block of content) {
+          if (block?.type === 'tool_use' && block.input?.run_in_background === true) background = true;
           if (
             (block?.type === 'tool_use' || block?.type === 'function_call') &&
             QUESTION_TOOL_NAMES.has(String(block?.name || ''))
           ) {
-            return { askedTool: true, lastText };
+            return { askedTool: true, lastText, background };
           }
         }
         if (!lastText) {
@@ -106,7 +115,7 @@ function inspectTranscriptForQuestion(host, transcriptPath) {
       }
     }
   }
-  return { askedTool: false, lastText };
+  return { askedTool: false, lastText, background };
 }
 
 /**
@@ -127,7 +136,7 @@ export function isAskingUserQuestion(host, event = {}) {
   }
 
   const tp = host === 'antigravity' ? (event.transcriptPath || event.transcript_path) : (event.transcript_path || event.transcriptPath);
-  const { askedTool, lastText } = inspectTranscriptForQuestion(host, tp);
+  const { askedTool, lastText } = inspectTranscriptForEvent(host, event, tp);
   if (askedTool) return true;
   if (lastText && textAsksUserQuestion(lastText)) return true;
   return false;
@@ -158,7 +167,14 @@ export async function evaluateStopGate(host, event = {}, rootOverride = null) {
     return null;
   }
 
-  const { evaluateTaskVerification, writeTaskProof } = await import('../lib/ledger.mjs');
+  // Work this turn started in the background (often task close itself) reports back later: wait for it.
+  if (!isTaskCompleted && host !== 'antigravity') {
+    const tp = event.transcript_path || event.transcriptPath;
+    if (inspectTranscriptForEvent(host, event, tp).background) return null;
+  }
+
+  const { closeInFlight, evaluateTaskVerification, writeTaskProof } = await import('../lib/ledger.mjs');
+  if (!isTaskCompleted && closeInFlight(root)) return null;
   const { checkLiveScope, collectOverridesForAudit } = await import('../lib/code-checks.mjs');
   const evaluated = evaluateTaskVerification(root, task);
   const liveScope = checkLiveScope({ root, task, state: evaluated.state });

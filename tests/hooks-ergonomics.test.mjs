@@ -7,7 +7,7 @@ import { describe, it } from 'node:test';
 import { executeCli } from '../cli/foundry.mjs';
 import { checkLiveScope } from '../lib/code-checks.mjs';
 import { FOUNDRY_CLI, FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
-import { treeState } from '../lib/ledger.mjs';
+import { closeInFlight, markCloseInFlight, treeState } from '../lib/ledger.mjs';
 import { formatActiveTaskContext, openTask } from '../lib/roadmap-reader.mjs';
 
 function makeTempDir(prefix) {
@@ -71,6 +71,41 @@ describe('hook ergonomics', () => {
       assert.equal(reason.code, 'OPEN_TASK_UNCLOSED');
       assert.ok(reason.fix.includes(`${FOUNDRY_CLI} task close`), 'fix must name the runnable close command');
       assert.doesNotMatch(reason.fix, /Run verify\[\] commands/, 'close runs verify[] itself; a separate run doubles test time');
+    });
+  });
+
+  it('Stop stays quiet while a task close is running, and blocks again once it ends', () => {
+    withActiveTask(({ repo, env }) => {
+      writeFileSync(join(repo, 'app.js'), 'export const n = 2;\n');
+      const stop = (sid) => runHook('stop.mjs', 'claude', { cwd: repo, session_id: sid, hook_event_name: 'Stop' }, env, repo);
+      const release = markCloseInFlight(repo);
+      try {
+        assert.equal(stop('s-close-running'), '', 'a close in flight must not be reported as unclosed');
+      } finally {
+        release();
+      }
+      assert.equal(closeInFlight(repo), false);
+      assert.equal(JSON.parse(JSON.parse(stop('s-close-done')).reason).code, 'OPEN_TASK_UNCLOSED');
+    });
+  });
+
+  it('Stop skips a turn that launched background shell work, but not one whose launch came before the last user message', () => {
+    withActiveTask(({ repo, env }) => {
+      writeFileSync(join(repo, 'app.js'), 'export const n = 2;\n');
+      const transcript = join(repo, '..', `${repo.split(/[\\/]/).pop()}-t.jsonl`);
+      const bgCall = { type: 'assistant', message: { content: [{ type: 'tool_use', name: 'Bash', input: { command: 'node --test', run_in_background: true } }] } };
+      const human = { type: 'user', message: { content: 'carry on' } };
+      const reply = { type: 'assistant', message: { content: [{ type: 'text', text: 'Close is running in the background.' }] } };
+      const stop = (rows) => {
+        writeFileSync(transcript, rows.map((r) => JSON.stringify(r)).join('\n') + '\n');
+        return runHook('stop.mjs', 'claude', { cwd: repo, session_id: `s-bg-${rows.length}`, hook_event_name: 'Stop', transcript_path: transcript }, env, repo);
+      };
+      try {
+        assert.equal(stop([human, bgCall, reply]), '', 'this turn launched background work');
+        assert.equal(JSON.parse(JSON.parse(stop([bgCall, human, reply, reply])).reason).code, 'OPEN_TASK_UNCLOSED');
+      } finally {
+        rmSync(transcript, { force: true });
+      }
     });
   });
 
