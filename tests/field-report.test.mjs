@@ -14,6 +14,10 @@ import { checkDepGuard, checkImportGuard } from '../lib/dep-gates.mjs';
 import { evaluateStopGate } from '../hooks/stop.mjs';
 import { checkFoundryPackage, computePackagedTreeDigest, inspectInstalledHosts } from '../lib/doctor-hooks.mjs';
 
+// task --help is an index of usages; each subcommand's own --help carries its flags.
+const taskHelpRows = (dir) =>
+  Object.fromEntries(Object.keys(executeCli(['task', '--help'], dir).payload.subcommands).map((sub) => [sub, executeCli(['task', sub, '--help'], dir).payload]));
+
 // Frictions an agent reported after real tasks under Foundry: blocks and noise that cost a turn
 // without protecting anything.
 
@@ -826,13 +830,13 @@ describe('field report: every command answers --help with its own flags', () => 
     });
   });
 
-  it('task --help carries every subcommand with its flags; bare task points to it', () => {
+  it('task --help lists every subcommand, task <sub> --help its flags; bare task points to it', () => {
     withRepo((repo) => {
       const help = executeCli(['task', '--help'], repo).payload;
       assert.equal(help.ok, true);
       for (const sub of SUBS) assert.ok(help.subcommands[sub] || help.aliases[sub], sub);
-      assert.ok(help.subcommands.close.flags['changed-behaviour']);
-      assert.ok(help.subcommands.correct.flags.touches);
+      assert.ok(executeCli(['task', 'close', '--help'], repo).payload.flags['changed-behaviour']);
+      assert.ok(executeCli(['task', 'correct', '--help'], repo).payload.flags.touches);
       assert.throws(() => executeCli(['task'], repo), /task --help/);
       const top = executeCli(['--help'], repo).payload;
       for (const cmd of COMMANDS) assert.ok(isHelp({ ok: true, ...top.help[cmd] }), cmd);
@@ -844,7 +848,7 @@ describe('field report: every command answers --help with its own flags', () => 
   it('help rows state the values and forms the parser accepts', () => {
     const dir = mkdtempSync(join(tmpdir(), 'foundry-help-'));
     try {
-      const task = executeCli(['task', '--help'], dir).payload.subcommands;
+      const task = taskHelpRows(dir);
       assert.equal(task.add.flags.priority, `${Object.keys(PRIORITY_WEIGHT).join('|')} (default medium)`);
       const statuses = task['update-status'].flags.status.split('|');
       assert.deepEqual(statuses, [...VALID_STATUSES].filter((s) => s !== 'completed'));
@@ -1612,7 +1616,7 @@ describe('field report: the CLI parses what it is given and answers with machine
     const skill = readFileSync(new URL('../skills/foundry/SKILL.md', import.meta.url), 'utf8');
     assert.ok(Buffer.byteLength(skill) < 2048, `${Buffer.byteLength(skill)} bytes`);
     const top = executeCli(['--help'], tmpdir()).payload;
-    const task = executeCli(['task', '--help'], tmpdir()).payload.subcommands;
+    const task = taskHelpRows(tmpdir());
     const global = new Set(Object.keys(top.global_flags));
     const bad = [];
     for (const line of skill.split('\n').filter((l) => l.includes('`foundry '))) {

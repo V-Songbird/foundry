@@ -152,6 +152,11 @@ export function parseCliArgs(argv) {
     const join = LIST_JOIN[key];
     flags[key] = join && typeof flags[key] === 'string' && typeof value === 'string' ? `${flags[key]}${join}${value}` : value;
   };
+  // --add a b: paths keep coming until the next flag, so b is never read as the task id.
+  const takeMorePaths = (key, i) => {
+    while (key === 'add' && argv[i + 1] !== undefined && !argv[i + 1].startsWith('-')) set(key, argv[++i]);
+    return i;
+  };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--') {
@@ -162,6 +167,7 @@ export function parseCliArgs(argv) {
       const eq = arg.indexOf('=');
       if (eq !== -1) {
         set(arg.slice(2, eq), arg.slice(eq + 1));
+        i = takeMorePaths(arg.slice(2, eq), i);
         continue;
       }
       const key = arg.slice(2);
@@ -175,6 +181,7 @@ export function parseCliArgs(argv) {
         (!next.startsWith('--') || key === 'commit' || (VALUE_FLAGS.has(key) && !isFlagName(next)))
       ) {
         set(key, argv[++i]);
+        i = takeMorePaths(key, i);
       } else {
         flags[key] = true;
       }
@@ -259,8 +266,11 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
   const sub = cmd === 'task' ? rest[0] : undefined;
   const taskRow = sub ? TASK_HELP[TASK_ALIASES[sub] ?? sub] : undefined;
   if (wantsHelp && cmd === 'task') {
-    if (!sub) return helpRow('task', COMMAND_HELP.task, { subcommands: TASK_HELP, aliases: TASK_ALIASES });
-    if (!taskRow) throw new UsageError(`Unknown task subcommand '${sub}'. Use ${TASK_SUBCOMMANDS}; task --help lists their flags.`);
+    if (!sub) {
+      const subcommands = Object.fromEntries(Object.entries(TASK_HELP).map(([name, row]) => [name, row.usage]));
+      return helpRow('task', COMMAND_HELP.task, { subcommands, aliases: TASK_ALIASES, more: 'foundry task <subcommand> --help lists its flags' });
+    }
+    if (!taskRow) throw new UsageError(`Unknown task subcommand '${sub}'. Use ${TASK_SUBCOMMANDS}; task <subcommand> --help lists its flags.`);
     return helpRow(`task ${sub}`, taskRow, TASK_ALIASES[sub] ? { alias_of: TASK_ALIASES[sub] } : {});
   }
   if (wantsHelp && COMMAND_HELP[cmd] && !(cmd === 'run' && rest.length)) return helpRow(cmd, COMMAND_HELP[cmd]);
@@ -273,7 +283,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
     : resolveProjectRoot({ cwd: effectiveCwd }, 'claude');
 
   if (cmd === 'task') {
-    if (!sub) throw new UsageError(`foundry task requires a subcommand: ${TASK_SUBCOMMANDS}; task --help lists their flags.`);
+    if (!sub) throw new UsageError(`foundry task requires a subcommand: ${TASK_SUBCOMMANDS}; task --help lists their usage.`);
     const taskFlags = { ...flags, _: rest.slice(1) };
     const started = Date.now();
     const payload = runTaskCommand(sub, taskFlags, root);

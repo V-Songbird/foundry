@@ -3052,3 +3052,35 @@ describe('task list and task search context filters', () => {
     }
   });
 });
+
+describe('task help index and multi-path widen', () => {
+  it('task --help is a usage index under 1.5 KB and widen takes space-separated --add paths', () => {
+    const repo = makeTempDir('foundry-widen-multi-');
+    const dataDir = makeTempDir('foundry-widen-multi-data-');
+    const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    try {
+      initGitRepo(repo);
+      const index = executeCli(['task', '--help'], repo).payload;
+      const bytes = Buffer.byteLength(JSON.stringify(index));
+      assert.ok(bytes < 1500, `${bytes} bytes`);
+      assert.equal(index.subcommands.widen, 'task widen [<id>] --add <a,b | a b> --why "<reason>"');
+      assert.match(index.more, /task <subcommand> --help/);
+      assert.ok(executeCli(['task', 'widen', '--help'], repo).payload.flags.add);
+
+      assert.equal(executeCli(['task', 'add', '--title', 'Widen me', '--touches', 'src/a.js', '--verify', 'node -e 0'], repo).exitCode, 0);
+      assert.equal(executeCli(['task', 'start', '001'], repo).exitCode, 0);
+      const spaced = executeCli(['task', 'widen', '--add', 'src/b.js', 'src/c.js', '--why', 'two helpers'], repo).payload;
+      assert.equal(spaced.id, '001');
+      assert.deepEqual(spaced.planned_touches, ['src/a.js', 'src/b.js', 'src/c.js']);
+      const withId = executeCli(['task', 'widen', '001', '--add=src/d.js', 'src/e.js', '--add', 'src/f.js', '--why', 'more helpers'], repo).payload;
+      assert.deepEqual(withId.planned_touches.slice(3), ['src/d.js', 'src/e.js', 'src/f.js']);
+      assert.equal(executeCli(['task', 'widen', '--add', 'src/g.js', '--help'], repo).payload.command, 'task widen');
+    } finally {
+      if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+      rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+});
