@@ -9,7 +9,7 @@ import { executeCli, parseCliArgs } from '../cli/foundry.mjs';
 import { PRIORITY_WEIGHT, VALID_STATUSES } from '../lib/ledger.mjs';
 import { allCatalogues, checkDeletedTests, checkHarnessGuard, checkScope, checkSource, readOverrides, specsForCatalogue } from '../lib/code-checks.mjs';
 import { collapseTemplates } from '../lib/compressor.mjs';
-import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
+import { FOUNDRY_ROOT, RULESET, SUBAGENT_RULESET } from '../lib/host-adapter.mjs';
 import { checkDepGuard, checkImportGuard } from '../lib/dep-gates.mjs';
 import { evaluateStopGate } from '../hooks/stop.mjs';
 import { checkFoundryPackage, computePackagedTreeDigest, inspectInstalledHosts } from '../lib/doctor-hooks.mjs';
@@ -1654,5 +1654,11 @@ describe('field report: the CLI parses what it is given and answers with machine
     const agent = readFileSync(new URL('../skills/foundry/agents/openai.yaml', import.meta.url), 'utf8');
     assert.match(agent, /^policy:\s*\n\s+allow_implicit_invocation: true\s*$/m);
     assert.match(agent, /^\s+default_prompt: "[^"]*\$foundry\b[^"]*"\s*$/m);
+  });
+
+  it('README states the injected ruleset sizes the code ships', () => {
+    const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+    const size = (text) => `\`${text.length}\` chars / \`~${Math.round(text.length / 4)}\` tokens`;
+    assert.ok(readme.includes(`(${size(RULESET)}; ${size(SUBAGENT_RULESET)} on coding subagents`), 'README ruleset sizes drifted');
   });
 });
