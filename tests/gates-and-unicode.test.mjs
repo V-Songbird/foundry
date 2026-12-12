@@ -15,6 +15,7 @@ import {
 import { FOUNDRY_ROOT, normalizeCall, turnKeyOf } from '../lib/host-adapter.mjs';
 import { checkUnicodeGuard, isInstructionFile } from '../lib/unicode-guard.mjs';
 import { compressText, extractExecutionOutcome, summarizeCleanRunnerPass } from '../lib/compressor.mjs';
+import { checkScope } from '../lib/code-checks.mjs';
 import { evaluateTaskVerification } from '../lib/ledger.mjs';
 import { openTask } from '../lib/roadmap-reader.mjs';
 import { executeCli } from '../cli/foundry.mjs';
@@ -713,5 +714,61 @@ describe('Antigravity runner overwrite, unknown PostToolUse outcomes, and signal
     // `not ok` lines are never exempt.
     const notOk = tap.replace('ok 1 - error handling suite', 'not ok 1 - error handling suite');
     assert.equal(summarizeCleanRunnerPass(notOk, { command: 'node --test --test-reporter=tap', exitCode: 0 }), null);
+  });
+});
+
+describe('checkScope: a variable in the copy destination keeps the sources read-only', () => {
+  const withCopyRepo = (fn) => {
+    const repo = makeTempDir('foundry-cp-var-');
+    const dataDir = makeTempDir('foundry-cp-var-data-');
+    const prevData = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      for (const dir of ['src', 'loom', 'other']) mkdirSync(join(repo, dir));
+      writeFileSync(join(repo, 'src', 'a.js'), 'export const a = 1;\n');
+      writeFileSync(join(repo, 'loom', 'index.html'), '<p>loom</p>\n');
+      writeFileSync(join(repo, 'other', 'b.js'), 'export const b = 1;\n');
+      fn(repo);
+    } finally {
+      if (prevData === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevData;
+      rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  };
+  const scope = (repo, command, tool = 'Bash') =>
+    checkScope({ root: repo, task: { id: '1', scope: ['src/**'] }, call: { tool, cwd: repo, input: { command } } });
+
+  it('does not flag a read-only source when only the destination expands a variable', () => {
+    withCopyRepo((repo) => {
+      for (const command of [
+        'cp -r loom/. "$TARGET_DIR"',
+        'cp -r loom/. $TARGET_DIR/site',
+        'cp -r loom/. "${TARGET_DIR}/site"',
+        'cp -t "$OUT" loom/index.html',
+        'cp --target-directory=$OUT/site loom/index.html',
+      ]) {
+        assert.equal(scope(repo, command).fires, false, command);
+      }
+      assert.equal(scope(repo, 'Copy-Item loom/index.html -Destination $env:OUT', 'PowerShell').fires, false);
+    });
+  });
+
+  it('still keeps every argument when the expansion can vanish or sits outside the destination', () => {
+    withCopyRepo((repo) => {
+      for (const command of [
+        'cp src/a.js other/b.js $EMPTY',
+        'cp src/a.js other/b.js ${EMPTY}',
+        'cp $FLAGS other/b.js "$OUT"',
+        'cp other/b.js "$OUT" # note',
+        'cp other/b.js "`pwd`/x"',
+        'cp src/a.js other/b.js $(echo)',
+        'cp other/b.js "$(pwd)/x"',
+      ]) {
+        assert.equal(scope(repo, command).file, 'other/b.js', command);
+      }
+      assert.equal(scope(repo, 'cp -r loom/. "$OUT" > other/b.js').file, 'other/b.js');
+    });
   });
 });
