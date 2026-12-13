@@ -29,6 +29,7 @@ import {
   TASK_SUBCOMMANDS,
   treeState,
   verifyCommit,
+  verifyCommitRange,
   verifyRepoSeal,
 } from '../lib/ledger.mjs';
 
@@ -81,8 +82,8 @@ const COMMAND_HELP = {
     },
   },
   verify: {
-    usage: 'verify [<id>] [--mutate] [--in-place] [--baseline [--refresh]] | verify --commit <sha> [--verify "<cmd>"]',
-    about: 'Live code and scope checks for the active task, a baseline run, or a commit receipt check.',
+    usage: 'verify [<id>] [--mutate] [--in-place] [--baseline [--refresh]] | verify --commit <sha> [--verify "<cmd>"] | verify --range <a..b> [--attest-squash]',
+    about: 'Live code and scope checks for the active task, a baseline run, a commit receipt check, or a branch range proof.',
     flags: {
       id: 'entry id (default: active task)',
       base: 'compare with this ref (default: base_head)',
@@ -93,6 +94,8 @@ const COMMAND_HELP = {
       cmd: 'command(s) instead of verify[]',
       verify: 'same as --cmd',
       commit: 'check the receipt of this commit',
+      range: 'check every receipt across <base..head> (or <base...head>)',
+      'attest-squash': 'with --range: emit squash-surviving Foundry-Squash-* trailers',
       'timeout-ms': 'timeout per command',
     },
   },
@@ -145,6 +148,7 @@ const BOOLEAN_FLAGS = new Set([
   'refresh',
   'mutate',
   'in-place',
+  'attest-squash',
   'worktree',
   'help',
   'h',
@@ -402,6 +406,21 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
       commit: flags.commit,
       commands: flags.verify ?? flags.cmd,
       timeoutMs: resolveVerifyTimeoutMs(flags['timeout-ms']),
+    });
+    payload.duration_ms = Date.now() - started;
+    return { exitCode: payload.ok ? 0 : 1, payload };
+  }
+
+  if (cmd === 'verify' && flags.range !== undefined) {
+    if (typeof flags.range !== 'string' || !flags.range.includes('..') || flags.range.startsWith('-')) {
+      throw new UsageError('foundry verify --range requires a commit range: --range <base..head> [--attest-squash]');
+    }
+    const started = Date.now();
+    const payload = verifyCommitRange(root, {
+      range: flags.range,
+      commands: flags.verify ?? flags.cmd,
+      timeoutMs: resolveVerifyTimeoutMs(flags['timeout-ms']),
+      attestSquash: Boolean(flags['attest-squash']),
     });
     payload.duration_ms = Date.now() - started;
     return { exitCode: payload.ok ? 0 : 1, payload };

@@ -62,17 +62,25 @@ describe('cheat corpus: a commit that claims a proof can be checked by anyone', 
     withProvenTask((repo) => {
       const base = git(repo, 'rev-parse', 'HEAD');
       const closed = executeCli(['task', 'close', '001', '--commit', 'feat: v2'], repo);
+      const tree = git(repo, 'rev-parse', 'HEAD^{tree}');
       assert.equal(closed.payload.commit.committed, true);
-      assert.deepEqual(trailers(repo, 'Foundry-[A-Za-z]+').map((line) => line.replace(/^(Foundry-Proof: )[0-9a-f]{64}$/, '$1<sha256>')), [
-        'Foundry-Task: 001',
-        `Foundry-Base: ${base}`,
-        'Foundry-Verify: node check.mjs',
-        'Foundry-Red: proven',
-        'Foundry-Frozen: unchanged',
-        'Foundry-Overrides: 0',
-        'Foundry-Widened: 0',
-        'Foundry-Proof: <sha256>',
-      ]);
+      assert.deepEqual(
+        trailers(repo, 'Foundry-[A-Za-z]+').map((line) =>
+          line.replace(/^(Foundry-(?:Proof|Diff): )[0-9a-f]{64}$/, '$1<sha256>')
+        ),
+        [
+          'Foundry-Task: 001',
+          `Foundry-Base: ${base}`,
+          'Foundry-Verify: node check.mjs',
+          'Foundry-Red: proven',
+          'Foundry-Frozen: unchanged',
+          'Foundry-Overrides: 0',
+          'Foundry-Widened: 0',
+          `Foundry-Tree: ${tree}`,
+          'Foundry-Diff: <sha256>',
+          'Foundry-Proof: <sha256>',
+        ]
+      );
       const fromLedger = verifyCommit(repo);
       assert.equal(fromLedger.exitCode, 0);
       assert.equal(fromLedger.payload.match, true);

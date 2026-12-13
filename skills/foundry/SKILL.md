@@ -6,7 +6,7 @@ metadata:
   version: "2.2.1"
 ---
 
-Run `node "<foundry-root>/cli/foundry.mjs"` (JSON lines; `--help` lists flags).
+Run `node "<foundry-root>/cli/foundry.mjs"` (JSON; `--help` lists flags).
 
 ```
 [SKILL:FOUNDRY]
@@ -20,13 +20,13 @@ DROP: retrying HUMAN_ONLY; ask owner.
 - `foundry task status [<id>]`, `task show <id>`, `task check`
 - `foundry task list [--status <s>] [--limit <n>] [--compact]`, `foundry task search <q> [--limit <n>] [--compact]`
 - `foundry task pick [--limit <n>]`, `foundry task pick-batch [--max <n>] [--worktree]`
-- `foundry task add --title <t> --touches <p> --verify <cmd> [--depends <ids>] [--no-red <why>]`
-- `foundry task annotate --id <id> --notes <n>`, `foundry task update-deps --id <id> --depends <ids>`, `task archive`
-- `foundry task start <id>`, `foundry task widen --add <p> --why <why>`, `foundry task checkpoint --commit <msg>`
-- `foundry task close [<id>] [--timeout-ms <ms>] [--mutate] [--in-place] [--commit [<msg>]] [--changed-behaviour <why>]`
+- `foundry task add --title <t> --touches <p> --verify <cmd> [--depends <d>] [--no-red <w>]`
+- `foundry task annotate --id <id> --notes <n>`, `foundry task update-deps --id <id> --depends <d>`, `task archive`
+- `foundry task start <id>`, `foundry task widen --add <p> --why <w>`, `foundry task checkpoint --commit <m>`
+- `foundry task close [<id>] [--timeout-ms <n>] [--mutate] [--in-place] [--commit [<m>]] [--changed-behaviour <w>]`
 - Human-only: `task update-status`, `task correct`, `allow <check>`, `require-receipt on|off`, `seal [<globs>]`
 - `foundry allow --list`, `foundry require-receipt`, `foundry seal [--list] [--check]`
 - `foundry doctor [--hooks] [--strict-parity] [--refs] [--unused-deps] [--sessions] [--release [--online]]`
-- `foundry verify [<id>] [--mutate] [--in-place] [--baseline]`, `foundry verify --commit <sha>`
+- `foundry verify [<id>] [--mutate] [--in-place] [--baseline]`, `foundry verify --commit <sha>`, `foundry verify --range <r> [--attest-squash]`
 - `foundry impact <files>`, `foundry impact --map`
 - `foundry run [--timeout-ms <ms>] [--json] -- <cmd>`
