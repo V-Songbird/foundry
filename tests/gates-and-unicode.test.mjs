@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join, parse } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   checkDepGuard,
@@ -32,10 +32,9 @@ function makeTempDir(prefix = 'foundry-gates-') {
 }
 
 function makeNonTempDir(prefix = 'foundry-non-tmp-') {
-  // tmpdir() is exempt from file-meter, so to test file-meter counting non-exempt files
-  // we simulate a path inside a synthetic project dir that is NOT under tmpdir() (without writing to disk,
-  // since checkFileMeter inspects normalized call paths before the file exists).
-  return join('C:\\work\\__foundry_virtual_fixture__', `${prefix}${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  // Simulate a synthetic project dir at the OS filesystem root (outside tmpdir())
+  // without writing to disk, since checkFileMeter inspects normalized call paths before the file exists.
+  return join(parse(FOUNDRY_ROOT).root, '__foundry_virtual_fixture__', `${prefix}${Date.now()}-${Math.random().toString(36).slice(2)}`);
 }
 
 describe('Antigravity edit_file.Edits and write_file.Append normalization & enforcement', () => {
@@ -403,6 +402,90 @@ describe('file-meter scratch exemptions vs ~/.gemini/antigravity/scratch/<app>/'
 
     // Retry passes once checkpoint fired for this turn
     assert.equal(checkFileMeter(fifthCall, state, event, 'antigravity', virtualRoot), null);
+  });
+
+  it('meters repos cloned under os.tmpdir() while keeping stray tmpdir files, tmpdir root, and ancestor roots exempt', () => {
+    const nonTmp = makeNonTempDir('posix-check-');
+    assert.equal(isAbsolute(nonTmp), true, 'makeNonTempDir() must produce an absolute OS-root path');
+    assert.equal(isExemptFileMeterPath(join(nonTmp, 'src', 'a.mjs')), false);
+
+    const tmpRepo = makeTempDir('foundry-tmp-repo-');
+    const dataDir = makeTempDir('foundry-tmp-repo-data-');
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: tmpRepo });
+
+      const inRepoFile = join(tmpRepo, 'src', 'mod.mjs');
+      const strayTmpFile = join(tmpdir(), `foundry-stray-${Date.now()}.mjs`);
+      const siblingTmpFile = join(`${tmpRepo}-sibling`, 'scratch.mjs');
+
+      assert.equal(isExemptFileMeterPath(inRepoFile, tmpRepo), false, 'files inside a repo under os.tmpdir() must be metered');
+      assert.equal(isExemptFileMeterPath('src/mod.mjs', tmpRepo), false, 'relative paths inside a repo under os.tmpdir() must be metered');
+      assert.equal(isExemptFileMeterPath(inRepoFile), true, 'without root, tmpdir() paths remain exempt');
+      assert.equal(isExemptFileMeterPath(strayTmpFile, tmpRepo), true, 'stray tmpdir() files outside repo root remain exempt');
+      assert.equal(isExemptFileMeterPath(siblingTmpFile, tmpRepo), true, 'sibling tmpdir() dirs sharing a prefix remain exempt');
+      assert.equal(isExemptFileMeterPath(strayTmpFile, tmpdir()), true, 'os.tmpdir() itself as root must remain exempt');
+      assert.equal(isExemptFileMeterPath(strayTmpFile, dirname(tmpdir())), true, 'ancestor of os.tmpdir() as root must not un-exempt tmpdir()');
+      assert.equal(isExemptFileMeterPath(join(tmpRepo, 'scratchpad', 'note.mjs'), tmpRepo), true, '/scratchpad/ inside a tmpdir() repo stays exempt');
+
+      const state = {};
+      const event = { session_id: 'tmp-repo-s1', turn_id: 't1' };
+      for (let i = 1; i <= 4; i++) {
+        const call = {
+          tool: 'Write',
+          cwd: tmpRepo,
+          input: { file_path: join(tmpRepo, 'src', `m${i}.mjs`), content: `export const v = ${i};\n` },
+        };
+        assert.equal(checkFileMeter(call, state, event, 'claude', tmpRepo), null);
+      }
+      // Stray tmpdir() write outside tmpRepo must be exempt and not consume turn budget
+      assert.equal(
+        checkFileMeter(
+          { tool: 'Write', cwd: tmpRepo, input: { file_path: strayTmpFile, content: 'export const s = 1;\n' } },
+          state,
+          event,
+          'claude',
+          tmpRepo
+        ),
+        null
+      );
+      assert.equal(state.turn.count, 4);
+
+      const fifthCall = {
+        tool: 'Write',
+        cwd: tmpRepo,
+        input: { file_path: join(tmpRepo, 'src', 'm5.mjs'), content: 'export const v = 5;\n' },
+      };
+      const denial = checkFileMeter(fifthCall, state, event, 'claude', tmpRepo);
+      assert.ok(denial, '5th production file inside a repo under os.tmpdir() must fire file-meter');
+      assert.equal(denial.gate, 'file-meter');
+      assert.equal(denial.code, 'NEW_FILE_BUDGET_EXCEEDED');
+      assert.equal(denial.count, 5);
+      assert.equal(checkFileMeter(fifthCall, state, event, 'claude', tmpRepo), null, 'retry after checkpoint must pass');
+
+      // End-to-end hook enforcement via hooks/pre-tool.mjs on the real os.tmpdir() git repo
+      const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir, FOUNDRY_FILE_BUDGET: '1' };
+      const runPre = (filePath) =>
+        JSON.parse(
+          execFileSync(process.execPath, [join(FOUNDRY_ROOT, 'hooks', 'pre-tool.mjs'), 'antigravity'], {
+            cwd: tmpRepo,
+            env,
+            encoding: 'utf8',
+            input: JSON.stringify({
+              conversationId: 'conv-tmp-repo',
+              invocationNum: 1,
+              workspacePaths: [tmpRepo],
+              toolCall: { name: 'write_file', args: { Path: filePath, Content: 'export const x = 1;\n' } },
+            }),
+          })
+        );
+      assert.equal(runPre(join(tmpRepo, 'src', 'h1.mjs')).decision, 'allow');
+      const secondHook = runPre(join(tmpRepo, 'src', 'h2.mjs'));
+      assert.equal(secondHook.decision, 'deny');
+      assert.equal(JSON.parse(secondHook.reason).code, 'NEW_FILE_BUDGET_EXCEEDED');
+    } finally {
+      rmSync(tmpRepo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
   });
 });
 
