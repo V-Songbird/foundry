@@ -23,10 +23,10 @@ DROP: retrying HUMAN_ONLY; ask owner.
 - `foundry task add --title <t> --touches <a,b> --verify <cmd> [--depends <ids>] [--no-red <why>]`
 - `foundry task annotate --id <id> --notes <n>`, `foundry task update-deps --id <id> --depends <ids>`, `task archive`
 - `foundry task start <id>`, `foundry task widen --add <a,b> --why <why>`, `foundry task checkpoint --commit <msg>`
-- `foundry task close [<id>] [--timeout-ms <ms>] [--mutate] [--commit [<msg>]] [--changed-behaviour <why>]`
+- `foundry task close [<id>] [--timeout-ms <ms>] [--mutate] [--in-place] [--commit [<msg>]] [--changed-behaviour <why>]`
 - Human-only: `task update-status`, `task correct`, `allow <check>`, `require-receipt on|off`
 - `foundry allow --list`, `foundry require-receipt`
 - `foundry doctor [--hooks] [--strict-parity] [--refs] [--unused-deps] [--sessions] [--release [--online]]`
-- `foundry verify [<id>] [--mutate] [--baseline]`, `foundry verify --commit <sha>`
+- `foundry verify [<id>] [--mutate] [--in-place] [--baseline]`, `foundry verify --commit <sha>`
 - `foundry impact <files>`, `foundry impact --map`
 - `foundry run [--timeout-ms <ms>] [--json] -- <cmd>` (124 on timeout)

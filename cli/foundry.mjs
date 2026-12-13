@@ -68,7 +68,7 @@ const COMMAND_HELP = {
     },
   },
   verify: {
-    usage: 'verify [<id>] [--mutate] [--baseline [--refresh]] | verify --commit <sha> [--verify "<cmd>"]',
+    usage: 'verify [<id>] [--mutate] [--in-place] [--baseline [--refresh]] | verify --commit <sha> [--verify "<cmd>"]',
     about: 'Live code and scope checks for the active task, a baseline run, or a commit receipt check.',
     flags: {
       id: 'entry id (default: active task)',
@@ -76,6 +76,7 @@ const COMMAND_HELP = {
       baseline: 'run verify[] on the base ref',
       refresh: 'with --baseline: ignore the cache',
       mutate: 'run diff micro-mutation proof against verify[]',
+      'in-place': 'with --baseline: swap working-tree files atomically at the canonical directory',
       cmd: 'command(s) instead of verify[]',
       verify: 'same as --cmd',
       commit: 'check the receipt of this commit',
@@ -129,6 +130,7 @@ const BOOLEAN_FLAGS = new Set([
   'baseline',
   'refresh',
   'mutate',
+  'in-place',
   'worktree',
   'help',
   'h',
@@ -414,6 +416,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
           commands: flags.cmd ?? flags.verify ? splitVerifySteps(flags.cmd ?? flags.verify) : (task?.verify ?? []),
           timeoutMs,
           refresh: Boolean(flags.refresh),
+          inPlace: Boolean(flags['in-place']),
         })
       : null;
     let mutation = null;
