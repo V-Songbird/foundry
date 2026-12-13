@@ -2794,15 +2794,15 @@ describe('receipt worktrees, atomic close --commit, one active task per checkout
   it('task close --commit leaves the entry in_progress when the commit fails', () => {
     withFixture('foundry-154b-', (repo) => {
       commitAll(repo, 'initial');
-      executeCli(['task', 'add', '--id', '001', '--title', 'Add a', '--touches', 'a.txt', '--verify', ok, '--no-red', 'fixture'], repo);
-      executeCli(['task', 'start', '001'], repo);
-      writeFileSync(join(repo, 'a.txt'), 'a\n');
       const hooksDir = join(repo, '.git', 'hooks-154');
       mkdirSync(hooksDir, { recursive: true });
       execFileSync('git', ['config', 'core.hooksPath', hooksDir], { cwd: repo });
       const hook = join(hooksDir, 'pre-commit');
       writeFileSync(hook, '#!/bin/sh\nexit 1\n');
       chmodSync(hook, 0o755);
+      executeCli(['task', 'add', '--id', '001', '--title', 'Add a', '--touches', 'a.txt', '--verify', ok, '--no-red', 'fixture'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'a.txt'), 'a\n');
       const failed = executeCli(['task', 'close', '001', '--commit', 'Add a', '--notes', 'n1'], repo);
       assert.equal(failed.exitCode, 1, JSON.stringify(failed.payload));
       assert.equal(failed.payload.code, 'COMMIT_FAILED');

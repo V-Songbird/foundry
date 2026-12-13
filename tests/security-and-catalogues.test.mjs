@@ -1626,8 +1626,11 @@ describe('Adversarial Red-Team Hardening — Self-override, contract tampering, 
       const fakeCommit = execFileSync('git', ['commit-tree', fakeTree, '-m', 'forged baseline'], { cwd: repo, encoding: 'utf8' }).trim();
       execFileSync('git', ['replace', baseSha, fakeCommit], { cwd: repo });
 
-      // Both out-of-scope test edit AND replace ref AND skipped-test are caught at task close!
-      assert.throws(() => executeCli(['task', 'close', '202'], repo), /outside task 202 scope|Live code checks failed/);
+      // Out-of-band git replace tampering is caught fail-fast at task close by live control-plane seal!
+      const refusedReplace = executeCli(['task', 'close', '202'], repo);
+      assert.equal(refusedReplace.exitCode, 1, JSON.stringify(refusedReplace.payload));
+      assert.equal(refusedReplace.payload.code, 'SEALED_STATE_TAMPERED');
+      assert.ok(refusedReplace.payload.control_tampered.includes('.git/refs/replace'));
       const verifyReplaced = executeCli(['verify', '--id', '202'], repo);
       assert.equal(verifyReplaced.exitCode, 1);
       assert.ok(

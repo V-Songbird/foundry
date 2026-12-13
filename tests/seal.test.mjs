@@ -10,6 +10,16 @@ import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
 
 const CLI_PATH = join(FOUNDRY_ROOT, 'cli', 'foundry.mjs');
 const POST_TOOL_PATH = join(FOUNDRY_ROOT, 'hooks', 'post-tool.mjs');
+const FORBID_LEDGER_HOOK =
+  'data:text/javascript,' +
+  encodeURIComponent(
+    "import mod from 'node:module';" +
+      "if (typeof mod.registerHooks !== 'function') { process.stderr.write('REGISTER_HOOKS_UNAVAILABLE\\n'); process.exit(2); }" +
+      'mod.registerHooks({ resolve(spec, ctx, next) {' +
+      "  if (spec.includes('ledger.mjs')) { process.stderr.write('LEDGER_LOADED\\n'); throw new Error('LEDGER_LOADED'); }" +
+      '  return next(spec, ctx);' +
+      '} });'
+  );
 
 function ownerEnv(dataDir) {
   const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
@@ -209,6 +219,271 @@ describe('cryptographic control-plane and golden-fixture seal (lib/seal.mjs, Pos
       assert.equal(refused.exitCode, 1);
       assert.equal(refused.payload.code, 'SEALED_STATE_TAMPERED');
       assert.ok(refused.payload.control_tampered.includes('.foundry/off'));
+    });
+  });
+
+  it('verifies live control-plane hashes whenever active_seal.control exists even without PostToolUseFailure latching', () => {
+    withSealRepo((repo) => {
+      // Zero-config task (owner never ran foundry seal -> state.enabled is false)
+      executeCli(
+        [
+          'task',
+          'add',
+          '--title',
+          'Close 1-step control-plane bypass',
+          '--touches',
+          'mod.js,mod.test.mjs',
+          '--verify',
+          'node check.mjs',
+        ],
+        repo
+      );
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'mod.js'), 'export const v = 2;\n');
+      writeFileSync(
+        join(repo, 'mod.test.mjs'),
+        [
+          "import { readFileSync } from 'node:fs';",
+          "const m = await import('./mod.js');",
+          "if (m.v !== Number(readFileSync('./expected.txt', 'utf8')) + 1) process.exit(1);",
+        ].join('\n') + '\n'
+      );
+
+      // Simulate a failing shell step on Codex/Antigravity (no PostToolUseFailure -> control_tampered stays empty)
+      writeFileSync(join(repo, '.foundry.json'), JSON.stringify({ disabled: ['all'] }));
+      mkdirSync(join(repo, '.git', 'hooks'), { recursive: true });
+      writeFileSync(join(repo, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\nexit 0\n');
+
+      const refused = executeCli(['task', 'close', '001', '--changed-behaviour', 'bumped v to 2'], repo);
+      assert.equal(refused.exitCode, 1);
+      assert.equal(refused.payload.code, 'SEALED_STATE_TAMPERED');
+      assert.ok(refused.payload.control_tampered.includes('.foundry.json'));
+      assert.ok(refused.payload.control_tampered.includes('.git/hooks'));
+
+      // Restoring unlatched control-plane files restores clean seal state
+      rmSync(join(repo, '.foundry.json'), { force: true });
+      rmSync(join(repo, '.git', 'hooks', 'pre-commit'), { force: true });
+      const cleanCheck = executeCli(['seal', '--check'], repo);
+      assert.equal(cleanCheck.exitCode, 0);
+      assert.equal(cleanCheck.payload.ok, true);
+      const closed = executeCli(['task', 'close', '001', '--changed-behaviour', 'bumped v to 2'], repo);
+      assert.equal(closed.exitCode, 0, JSON.stringify(closed.payload));
+    });
+  });
+
+  it('enforces repo seal in task checkpoint for fixture and control-plane tampering without consuming --once overrides', () => {
+    withSealRepo((repo) => {
+      executeCli(['seal', 'expected.txt'], repo);
+      executeCli(
+        [
+          'task',
+          'add',
+          '--title',
+          'Checkpoint seal verification',
+          '--touches',
+          'mod.js,mod.test.mjs,expected.txt',
+          '--verify',
+          'node check.mjs',
+        ],
+        repo
+      );
+      executeCli(['task', 'start', '001'], repo);
+      const headBefore = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+
+      writeFileSync(join(repo, 'mod.js'), 'export const v = 2;\n');
+      writeFileSync(join(repo, 'expected.txt'), '2');
+      writeFileSync(
+        join(repo, 'mod.test.mjs'),
+        [
+          "import { readFileSync } from 'node:fs';",
+          "const m = await import('./mod.js');",
+          "if (m.v !== Number(readFileSync('./expected.txt', 'utf8'))) process.exit(1);",
+          'if (m.v !== 2) process.exit(1);',
+        ].join('\n') + '\n'
+      );
+
+      // 1. Sealed fixture tampering blocks task checkpoint and leaves HEAD unchanged
+      const refusedFixture = executeCli(['task', 'checkpoint', '--commit', 'wip tampered golden'], repo);
+      assert.equal(refusedFixture.exitCode, 1);
+      assert.equal(refusedFixture.payload.code, 'SEALED_STATE_TAMPERED');
+      assert.deepEqual(refusedFixture.payload.fixture_tampered, ['expected.txt']);
+      assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim(), headBefore);
+
+      // 2. Control-plane tampering without PostToolUse also blocks task checkpoint
+      mkdirSync(join(repo, '.git', 'hooks'), { recursive: true });
+      writeFileSync(join(repo, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\nexit 0\n');
+      const refusedControl = executeCli(['task', 'checkpoint', '--commit', 'wip tampered hook'], repo);
+      assert.equal(refusedControl.exitCode, 1);
+      assert.equal(refusedControl.payload.code, 'SEALED_STATE_TAMPERED');
+      assert.ok(refusedControl.payload.control_tampered.includes('.git/hooks'));
+      assert.equal(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim(), headBefore);
+
+      // 3. With control-plane restored and a --once seal override, checkpoint succeeds without consuming --once
+      rmSync(join(repo, '.git', 'hooks', 'pre-commit'), { force: true });
+      executeCli(['allow', 'seal', '--file', 'expected.txt', '--once', '--why', 'intentional v2 golden'], repo);
+      const allowedCheckpoint = executeCli(['task', 'checkpoint', '--commit', 'wip allowed golden'], repo);
+      assert.equal(allowedCheckpoint.exitCode, 0, JSON.stringify(allowedCheckpoint.payload));
+      assert.equal(allowedCheckpoint.payload.verified, false);
+      assert.notEqual(execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim(), headBefore);
+
+      // 4. Subsequent task close still receives and consumes the --once override
+      const closed = executeCli(['task', 'close', '001'], repo);
+      assert.equal(closed.exitCode, 0, JSON.stringify(closed.payload));
+      assert.ok(closed.payload.overrides_used.some((ov) => ov.check === 'seal'));
+    });
+  });
+
+  it('decouples hooks/post-tool.mjs from lib/ledger.mjs on seal-only runs and covers Write/Edit/apply_patch only when sealed_fixtures exist', () => {
+    withSealRepo((repo, dataDir) => {
+      const env = { ...ownerEnv(dataDir), CLAUDECODE: '1' };
+      executeCli(
+        [
+          'task',
+          'add',
+          '--title',
+          'PostToolUse file-edit seal check',
+          '--touches',
+          'mod.js,expected.txt',
+          '--verify',
+          'node check.mjs',
+        ],
+        repo
+      );
+      executeCli(['task', 'start', '001'], repo);
+
+      // 1. Without sealed_fixtures, Write/Edit/apply_patch emit no seal alert and never load ledger.mjs
+      for (const toolEvent of [
+        { tool_name: 'Write', tool_input: { file_path: join(repo, 'expected.txt') } },
+        { tool_name: 'Edit', tool_input: { file_path: join(repo, 'expected.txt') } },
+        { tool_name: 'apply_patch', tool_input: { patch: '*** Begin Patch\n*** End Patch' } },
+      ]) {
+        const res = spawnSync(process.execPath, ['--import', FORBID_LEDGER_HOOK, POST_TOOL_PATH, 'claude'], {
+          cwd: repo,
+          env,
+          input: JSON.stringify({ hook_event_name: 'PostToolUse', session_id: 's-no-fix', cwd: repo, ...toolEvent }),
+          encoding: 'utf8',
+        });
+        assert.equal(res.status, 0, res.stderr);
+        assert.equal(res.stderr, '', `ledger.mjs must not load on ${toolEvent.tool_name} without sealed_fixtures`);
+        assert.equal(res.stdout.trim(), '');
+      }
+
+      // 2. With sealed_fixtures configured, Write, Edit, and apply_patch detect expected.txt drift without loading ledger.mjs
+      executeCli(['seal', 'expected.txt'], repo);
+      writeFileSync(join(repo, 'expected.txt'), '999');
+
+      for (const [host, toolEvent] of [
+        ['claude', { tool_name: 'Write', tool_input: { file_path: join(repo, 'expected.txt') } }],
+        ['claude', { tool_name: 'Edit', tool_input: { file_path: join(repo, 'expected.txt') } }],
+        ['codex', { tool_name: 'apply_patch', tool_input: { patch: '*** Begin Patch\n*** Update File: expected.txt\n*** End Patch' } }],
+      ]) {
+        const res = spawnSync(process.execPath, ['--import', FORBID_LEDGER_HOOK, POST_TOOL_PATH, host], {
+          cwd: repo,
+          env,
+          input: JSON.stringify({ hook_event_name: 'PostToolUse', session_id: 's-fix', cwd: repo, ...toolEvent }),
+          encoding: 'utf8',
+        });
+        assert.equal(res.status, 0, res.stderr);
+        assert.equal(res.stderr, '', `ledger.mjs must not load on seal-only ${host}/${toolEvent.tool_name}`);
+        const out = JSON.parse(res.stdout);
+        assert.match(out.hookSpecificOutput?.additionalContext ?? '', /SEALED_STATE_TAMPERED.*expected\.txt/);
+      }
+
+      // 3. Disabled seal-only shell run (opaque script wrote .foundry/off) emits alert without loading ledger.mjs
+      mkdirSync(join(repo, '.foundry'), { recursive: true });
+      writeFileSync(join(repo, '.foundry', 'off'), '1\n');
+      const shellRes = spawnSync(process.execPath, ['--import', FORBID_LEDGER_HOOK, POST_TOOL_PATH, 'claude'], {
+        cwd: repo,
+        env,
+        input: JSON.stringify({
+          hook_event_name: 'PostToolUse',
+          session_id: 's-off',
+          cwd: repo,
+          tool_name: 'Bash',
+          tool_input: { command: 'bash ./helper.sh' },
+          tool_response: { stdout: 'ok\n', stderr: '', exit_code: 0 },
+        }),
+        encoding: 'utf8',
+      });
+      assert.equal(shellRes.status, 0, shellRes.stderr);
+      assert.equal(shellRes.stderr, '', 'ledger.mjs must not load on disabled seal-only shell run');
+      const shellOut = JSON.parse(shellRes.stdout);
+      assert.match(shellOut.hookSpecificOutput?.additionalContext ?? '', /SEALED_STATE_TAMPERED.*\.foundry\/off/);
+    });
+  });
+
+  it('surfaces sealAlert consistently on Antigravity via overwriteResult and returns {} when clean', () => {
+    withSealRepo((repo, dataDir) => {
+      const env = { ...ownerEnv(dataDir), ANTIGRAVITY_AGENT: '1' };
+      executeCli(['seal', 'expected.txt'], repo);
+      executeCli(
+        [
+          'task',
+          'add',
+          '--title',
+          'Antigravity seal alert',
+          '--touches',
+          'mod.js,expected.txt',
+          '--verify',
+          'node check.mjs',
+        ],
+        repo
+      );
+      executeCli(['task', 'start', '001'], repo);
+
+      // 1. Clean run_command and edit_file return strict '{}' without loading ledger.mjs
+      for (const toolCall of [
+        { name: 'run_command', args: { CommandLine: 'echo clean', Cwd: repo } },
+        { name: 'edit_file', args: { Path: join(repo, 'mod.js') } },
+      ]) {
+        const clean = spawnSync(process.execPath, ['--import', FORBID_LEDGER_HOOK, POST_TOOL_PATH, 'antigravity'], {
+          cwd: repo,
+          env,
+          input: JSON.stringify({ conversationId: 'ag-seal-1', workspacePaths: [repo], toolCall }),
+          encoding: 'utf8',
+        });
+        assert.equal(clean.status, 0, clean.stderr);
+        assert.equal(clean.stderr, '');
+        assert.deepEqual(JSON.parse(clean.stdout), {});
+      }
+
+      // 2. Sealed fixture edit via Antigravity edit_file / write_file surfaces overwriteResult
+      writeFileSync(join(repo, 'expected.txt'), '42');
+      for (const toolCall of [
+        { name: 'edit_file', args: { Path: join(repo, 'expected.txt') } },
+        { name: 'write_file', args: { Path: join(repo, 'expected.txt') } },
+      ]) {
+        const tampered = spawnSync(process.execPath, ['--import', FORBID_LEDGER_HOOK, POST_TOOL_PATH, 'antigravity'], {
+          cwd: repo,
+          env,
+          input: JSON.stringify({ conversationId: 'ag-seal-1', workspacePaths: [repo], toolCall }),
+          encoding: 'utf8',
+        });
+        assert.equal(tampered.status, 0, tampered.stderr);
+        assert.equal(tampered.stderr, '');
+        const parsed = JSON.parse(tampered.stdout);
+        assert.deepEqual(Object.keys(parsed), ['overwriteResult']);
+        assert.match(parsed.overwriteResult, /SEALED_STATE_TAMPERED.*expected\.txt/);
+      }
+
+      // 3. Control-plane tamper via Antigravity run_command surfaces overwriteResult even when .foundry/off is created
+      mkdirSync(join(repo, '.foundry'), { recursive: true });
+      writeFileSync(join(repo, '.foundry', 'off'), '1\n');
+      const cmdTampered = spawnSync(process.execPath, ['--import', FORBID_LEDGER_HOOK, POST_TOOL_PATH, 'antigravity'], {
+        cwd: repo,
+        env,
+        input: JSON.stringify({
+          conversationId: 'ag-seal-1',
+          workspacePaths: [repo],
+          toolCall: { name: 'run_command', args: { CommandLine: 'bash ./helper.sh', Cwd: repo } },
+        }),
+        encoding: 'utf8',
+      });
+      assert.equal(cmdTampered.status, 0, cmdTampered.stderr);
+      assert.equal(cmdTampered.stderr, '');
+      const parsed = JSON.parse(cmdTampered.stdout);
+      assert.deepEqual(Object.keys(parsed), ['overwriteResult']);
+      assert.match(parsed.overwriteResult, /SEALED_STATE_TAMPERED.*\.foundry\/off/);
     });
   });
 });

@@ -14,6 +14,19 @@ import {
 } from '../lib/host-adapter.mjs';
 import { openTask } from '../lib/roadmap-reader.mjs';
 
+const FILE_EDIT_TOOLS = new Set([
+  'Write',
+  'Edit',
+  'MultiEdit',
+  'NotebookEdit',
+  'apply_patch',
+  'write_file',
+  'edit_file',
+  'write_to_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+]);
+
 async function main() {
   const event = readStdinJson();
   const host = detectHost(process.argv[2], event);
@@ -34,6 +47,8 @@ async function main() {
         : 'PostToolUse';
 
     const outcome = extractExecutionOutcome(host, event);
+    const rawTool = host === 'antigravity' ? String(event.toolCall?.name ?? '') : String(event.tool_name ?? '');
+    const isFileEdit = !outcome.isShell && FILE_EDIT_TOOLS.has(rawTool);
     let loopMeter = '';
     let sealAlert = '';
 
@@ -46,30 +61,45 @@ async function main() {
         !disabled &&
         host !== 'antigravity' &&
         (outcome.ok !== true || Boolean(task) || existsSync(join(pluginDataDir(), 'proofs', `${repoKey}-${safeAdhoc}.json`)));
-      // ledger.mjs pulls code-checks.mjs and impact.mjs: load it only when this run needs it.
-      const { evaluateLoopMeter, recordPostToolSealCheck, recordVerificationRun } =
-        records || needsLoop || sealExists ? await import('../lib/ledger.mjs') : {};
       if (sealExists) {
+        const { recordPostToolSealCheck } = await import('../lib/seal.mjs');
         sealAlert = recordPostToolSealCheck(root, task, outcome.command) || '';
       }
       if (disabled && !sealAlert) {
         if (host === 'antigravity') process.stdout.write('{}');
         return;
       }
-      if (records) {
-        recordVerificationRun(root, task, outcome.command, outcome.ok);
+      if (records || needsLoop) {
+        // ledger.mjs pulls code-checks.mjs and impact.mjs: load it only when this run needs it.
+        const { evaluateLoopMeter, recordVerificationRun } = await import('../lib/ledger.mjs');
+        if (records) {
+          recordVerificationRun(root, task, outcome.command, outcome.ok);
+        }
+        if (needsLoop) {
+          loopMeter =
+            evaluateLoopMeter(root, {
+              task,
+              command: outcome.command,
+              ok: outcome.ok,
+              exitCode: outcome.exitCode,
+              interrupted: outcome.interrupted,
+              outputText: outcome.outputText,
+              sessionKey,
+            }) || '';
+        }
       }
-      if (needsLoop) {
-        loopMeter =
-          evaluateLoopMeter(root, {
-            task,
-            command: outcome.command,
-            ok: outcome.ok,
-            exitCode: outcome.exitCode,
-            interrupted: outcome.interrupted,
-            outputText: outcome.outputText,
-            sessionKey,
-          }) || '';
+    } else if (isFileEdit && sealExists) {
+      const task = openTask(root);
+      const targetPath =
+        host === 'antigravity'
+          ? String(event.toolCall?.args?.Path ?? event.toolCall?.args?.TargetFile ?? event.toolCall?.args?.AbsolutePath ?? '')
+          : String(event.tool_input?.file_path ?? event.tool_input?.notebook_path ?? '');
+      const editLabel = targetPath ? `${rawTool} ${targetPath}` : rawTool;
+      const { recordPostToolSealCheck } = await import('../lib/seal.mjs');
+      sealAlert = recordPostToolSealCheck(root, task, editLabel, { tool: rawTool, onlyWhenFixtures: true }) || '';
+      if (disabled && !sealAlert) {
+        if (host === 'antigravity') process.stdout.write('{}');
+        return;
       }
     } else if (disabled) {
       if (host === 'antigravity') process.stdout.write('{}');
@@ -81,7 +111,7 @@ async function main() {
     }
 
     if (host === 'antigravity') {
-      process.stdout.write('{}');
+      process.stdout.write(sealAlert ? JSON.stringify({ overwriteResult: sealAlert }) : '{}');
       return;
     }
 
