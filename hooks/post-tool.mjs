@@ -19,7 +19,11 @@ async function main() {
   const host = detectHost(process.argv[2], event);
   try {
     const root = resolveProjectRoot(event, host);
-    if (isFoundryDisabled(root)) {
+    const ledgerRoot = resolveLedgerRoot(root);
+    const repoKey = repoHash(ledgerRoot);
+    const sealExists = existsSync(join(pluginDataDir(), 'seals', `${repoKey}.json`));
+    const disabled = isFoundryDisabled(root);
+    if (disabled && !sealExists) {
       if (host === 'antigravity') process.stdout.write('{}');
       return;
     }
@@ -31,18 +35,27 @@ async function main() {
 
     const outcome = extractExecutionOutcome(host, event);
     let loopMeter = '';
+    let sealAlert = '';
 
     if (outcome.isShell && outcome.command) {
       const task = openTask(root);
-      const records = Boolean(task) && outcome.ok !== null;
+      const records = !disabled && Boolean(task) && outcome.ok !== null;
       const sessionKey = sessionIdOf(event);
       const safeAdhoc = `adhoc-${String(sessionKey || 'default')}`.replace(/[^a-zA-Z0-9_-]/g, '_');
       const needsLoop =
+        !disabled &&
         host !== 'antigravity' &&
-        (outcome.ok !== true || Boolean(task) || existsSync(join(pluginDataDir(), 'proofs', `${repoHash(resolveLedgerRoot(root))}-${safeAdhoc}.json`)));
+        (outcome.ok !== true || Boolean(task) || existsSync(join(pluginDataDir(), 'proofs', `${repoKey}-${safeAdhoc}.json`)));
       // ledger.mjs pulls code-checks.mjs and impact.mjs: load it only when this run needs it.
-      const { evaluateLoopMeter, recordVerificationRun } =
-        records || needsLoop ? await import('../lib/ledger.mjs') : {};
+      const { evaluateLoopMeter, recordPostToolSealCheck, recordVerificationRun } =
+        records || needsLoop || sealExists ? await import('../lib/ledger.mjs') : {};
+      if (sealExists) {
+        sealAlert = recordPostToolSealCheck(root, task, outcome.command) || '';
+      }
+      if (disabled && !sealAlert) {
+        if (host === 'antigravity') process.stdout.write('{}');
+        return;
+      }
       if (records) {
         recordVerificationRun(root, task, outcome.command, outcome.ok);
       }
@@ -58,6 +71,13 @@ async function main() {
             sessionKey,
           }) || '';
       }
+    } else if (disabled) {
+      if (host === 'antigravity') process.stdout.write('{}');
+      return;
+    }
+
+    if (sealAlert) {
+      loopMeter = [sealAlert, loopMeter].filter(Boolean).join('\n');
     }
 
     if (host === 'antigravity') {

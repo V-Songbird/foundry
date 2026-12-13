@@ -9,9 +9,11 @@ import { computeImpact, computeImpactMap, runDoctor } from '../lib/doctor.mjs';
 import { FOUNDRY_CLI, FOUNDRY_ROOT, foundryIdentity, resolveProjectRoot } from '../lib/host-adapter.mjs';
 import {
   codedError,
+  configureRepoSeal,
   evaluateBaselineVerification,
   evaluateTaskVerification,
   formatOpenTaskEntry,
+  listRepoSeal,
   openTask,
   parsePositiveIntFlag,
   readEntries,
@@ -27,6 +29,7 @@ import {
   TASK_SUBCOMMANDS,
   treeState,
   verifyCommit,
+  verifyRepoSeal,
 } from '../lib/ledger.mjs';
 
 const GLOBAL_FLAGS = {
@@ -54,6 +57,16 @@ const COMMAND_HELP = {
     },
   },
   'require-receipt': { usage: 'require-receipt [on|off]', about: 'Read the require-receipt switch; on|off is human-only.', flags: {} },
+  seal: {
+    usage: 'seal [<globs...>] [--list] [--check] [--clear]',
+    about: 'Seal control-plane files and golden-fixture globs, or check seal integrity. Human-only except --list and --check.',
+    flags: {
+      globs: 'fixture or snapshot globs, comma-separated (or positional)',
+      list: 'list configured fixture globs and active task seal summary',
+      check: 'verify sealed control-plane and fixture hashes now',
+      clear: 'clear configured seal state',
+    },
+  },
   doctor: {
     usage: 'doctor [--hooks] [--strict-parity] [--refs] [--unused-deps] [--sessions] [--release [--online]]',
     about: 'Diagnostics.',
@@ -123,6 +136,7 @@ const BOOLEAN_FLAGS = new Set([
   'compact',
   'no-run', // removed flag; still parsed as value-less so it cannot swallow the task id
   'list',
+  'clear',
   'revoke',
   'once',
   'permanent',
@@ -261,7 +275,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
         ok: true,
         name: 'foundry',
         version: pkgVersion,
-        commands: ['task', 'allow', 'require-receipt', 'doctor', 'verify', 'impact', 'run'],
+        commands: ['task', 'allow', 'require-receipt', 'seal', 'doctor', 'verify', 'impact', 'run'],
         help: Object.fromEntries(Object.entries(COMMAND_HELP).map(([name, row]) => [name, { ...row, usage: `foundry ${row.usage}` }])),
         global_flags: GLOBAL_FLAGS,
       },
@@ -342,6 +356,28 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
     const want = String(rest[0] ?? '').toLowerCase();
     if (want && want !== 'on' && want !== 'off') throw new UsageError('foundry require-receipt [on|off]');
     return { exitCode: 0, payload: { ok: true, required: want ? setReceiptRequired(root, want === 'on') : receiptRequired(root) } };
+  }
+
+  if (cmd === 'seal') {
+    if (flags.list) {
+      return { exitCode: 0, payload: listRepoSeal(root) };
+    }
+    if (flags.check) {
+      const active = openTask(root);
+      const res = verifyRepoSeal(root, { taskId: active?.id ?? null, consumeOverrides: false, directCheck: true });
+      return { exitCode: res.ok ? 0 : 1, payload: res };
+    }
+    if (flags.clear) {
+      return { exitCode: 0, payload: configureRepoSeal(root, { clear: true }) };
+    }
+    const globs = [
+      ...(typeof flags.globs === 'string' ? flags.globs.split(',') : []),
+      ...rest.flatMap((r) => String(r).split(',')),
+    ]
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const active = openTask(root);
+    return { exitCode: 0, payload: configureRepoSeal(root, { globs, taskId: active?.id ?? null }) };
   }
 
   if (cmd === 'doctor') {
@@ -527,7 +563,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
     return { exitCode, rawOutput, payload: null };
   }
 
-  throw new UsageError(`Unknown command '${cmd}'. Expected task|allow|require-receipt|doctor|verify|impact|run.`);
+  throw new UsageError(`Unknown command '${cmd}'. Expected task|allow|require-receipt|seal|doctor|verify|impact|run.`);
 }
 
 // Each host sets an agent marker in the shells its agent runs, not in the owner's terminal. The harness
@@ -537,6 +573,7 @@ function humanOnlyWrite(argv) {
   const [cmd, sub] = flags._;
   if (cmd === 'allow') return !flags.list;
   if (cmd === 'require-receipt') return sub !== undefined;
+  if (cmd === 'seal') return !flags.list && !flags.check;
   return cmd === 'task' && (sub === 'correct' || sub === 'update-status');
 }
 

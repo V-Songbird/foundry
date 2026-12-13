@@ -20,13 +20,13 @@ DROP: retrying HUMAN_ONLY; ask owner.
 - `foundry task status [<id>]`, `task show <id>`, `task check`
 - `foundry task list [--status <s>] [--limit <n>] [--compact]`, `foundry task search <q> [--limit <n>] [--compact]`
 - `foundry task pick [--limit <n>]`, `foundry task pick-batch [--max <n>] [--worktree]`
-- `foundry task add --title <t> --touches <a,b> --verify <cmd> [--depends <ids>] [--no-red <why>]`
+- `foundry task add --title <t> --touches <p> --verify <cmd> [--depends <ids>] [--no-red <why>]`
 - `foundry task annotate --id <id> --notes <n>`, `foundry task update-deps --id <id> --depends <ids>`, `task archive`
-- `foundry task start <id>`, `foundry task widen --add <a,b> --why <why>`, `foundry task checkpoint --commit <msg>`
+- `foundry task start <id>`, `foundry task widen --add <p> --why <why>`, `foundry task checkpoint --commit <msg>`
 - `foundry task close [<id>] [--timeout-ms <ms>] [--mutate] [--in-place] [--commit [<msg>]] [--changed-behaviour <why>]`
-- Human-only: `task update-status`, `task correct`, `allow <check>`, `require-receipt on|off`
-- `foundry allow --list`, `foundry require-receipt`
+- Human-only: `task update-status`, `task correct`, `allow <check>`, `require-receipt on|off`, `seal [<globs>]`
+- `foundry allow --list`, `foundry require-receipt`, `foundry seal [--list] [--check]`
 - `foundry doctor [--hooks] [--strict-parity] [--refs] [--unused-deps] [--sessions] [--release [--online]]`
 - `foundry verify [<id>] [--mutate] [--in-place] [--baseline]`, `foundry verify --commit <sha>`
 - `foundry impact <files>`, `foundry impact --map`
-- `foundry run [--timeout-ms <ms>] [--json] -- <cmd>` (124 on timeout)
+- `foundry run [--timeout-ms <ms>] [--json] -- <cmd>`
