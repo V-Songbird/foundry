@@ -54,6 +54,23 @@ Foundry proves what running the tests can prove. It cannot tell a good test from
 
 - **Single-ledger `ROADMAP.jsonl` scope & verification:** Repositories without `ROADMAP.jsonl` (or with no `in_progress` task) impose zero file-scope restrictions. Starting a task (`foundry task start <id>`) seals `base_head` to `HEAD`, restricts writes to `planned_touches` (expandable via audited `foundry task widen`), refuses a raw `git commit` while the task is open, and requires `foundry task close` to re-verify scope, 6-language checks and Git index/replace integrity, and to run `verify[]` itself before sealing `proof.tree_digest`: on the task's code, on the code at `base_head` (where a new or changed test must fail), and with the tests that existed before the task (which must still pass). A run of `verify[]` made by the agent does not count.
 
+## Less code, same safeguards
+
+Writing less code is not the goal on its own. A shorter answer that drops an input check, or no longer reports a failed request, is worse, not leaner. Foundry's rules say what to cut and what to keep. They cut packages the project does not need, options and abstractions nobody asked for, and hand-written copies of something the platform already provides. They keep checks on untrusted input, HTTP status handling and errors that fail loudly.
+
+We measured it on 13 small coding tasks, each run 3 times on Claude Sonnet 5.5 and Claude Opus 5.5, with and without Foundry:
+
+- **About 27% less code on both models**, counted in code tokens, so comments and formatting do not count.
+- **Every task passed our checks on both models.** Without Foundry, one task failed every time on both models, because the agent added a package the project did not need.
+- **Cost per session:** 8% lower on Opus and 8% higher on Sonnet.
+
+Two tasks show where the savings come from:
+
+- **Fetching JSON when the request mentions an HTTP library in passing.** The project does not have that library. Without Foundry, the agent added it as a new package in all 6 runs. With Foundry, it used Node's built-in `fetch` in all 6 runs, added no package, and checked the HTTP status, so a failed request raises a clear error instead of passing bad data along.
+- **Loading a `.env` file.** Without Foundry, the agent wrote its own parser every time. With Foundry, it used Node's built-in `util.parseEnv` in every run on both models, with about a quarter of the code.
+
+These are small tasks, each confined to one file and run 3 times. Differences of a few percent are within run-to-run noise. Both examples above held in every run.
+
 ## Install
 
 Requires [Node.js](https://nodejs.org) 22+ and Git 2.25+.
