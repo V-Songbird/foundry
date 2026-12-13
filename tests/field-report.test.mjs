@@ -1879,10 +1879,11 @@ describe('audit regressions: commit-tree proofs, corrupt ledger recovery, proveC
       try {
         const agPluginDir = join(fakeHome, '.gemini', 'config', 'plugins', 'foundry');
         mkdirSync(agPluginDir, { recursive: true });
-        writeFileSync(join(agPluginDir, 'plugin.json'), JSON.stringify({ name: 'foundry', version: '2.2.0' }));
+        writeFileSync(join(agPluginDir, 'plugin.json'), JSON.stringify({ name: 'foundry', version: '2.0.0' }));
+        const pkgVer = checkFoundryPackage(FOUNDRY_ROOT).version;
         const hostCheck = inspectInstalledHosts(fakeHome, FOUNDRY_ROOT, repo);
         assert.ok(
-          hostCheck.advisories.some((a) => a.includes('(installed v2.2.0 vs package v2.2.')),
+          hostCheck.advisories.some((a) => a.includes(`(installed v2.0.0 vs package v${pkgVer})`)),
           `expected version drift note in ${JSON.stringify(hostCheck.advisories)}`
         );
       } finally {
