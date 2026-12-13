@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { AGENT_MARKERS, checkLiveScope, collectOverridesForAudit, liveCodeChecks, readOverrides, receiptRequired, recordOverride, revokeOverride, setReceiptRequired } from '../lib/code-checks.mjs';
+import { AGENT_MARKERS, checkLiveScope, collectOverridesForAudit, liveCodeChecks, readOverrides, receiptRequired, recordOverride, revokeOverride, setReceiptRequired, untouchedPreexisting } from '../lib/code-checks.mjs';
 import { compressText } from '../lib/compressor.mjs';
 import { computeImpact, computeImpactMap, runDoctor } from '../lib/doctor.mjs';
 import { FOUNDRY_CLI, FOUNDRY_ROOT, foundryIdentity, resolveProjectRoot } from '../lib/host-adapter.mjs';
@@ -18,12 +18,14 @@ import {
   resolveLedgerRoot,
   resolveTaskTargetRoot,
   resolveVerifyTimeoutMs,
+  runDiffMutationProof,
   runTaskCommand,
   spawnShellBounded,
   splitVerifySteps,
   TASK_ALIASES,
   TASK_HELP,
   TASK_SUBCOMMANDS,
+  treeState,
   verifyCommit,
 } from '../lib/ledger.mjs';
 
@@ -66,13 +68,14 @@ const COMMAND_HELP = {
     },
   },
   verify: {
-    usage: 'verify [<id>] [--baseline [--refresh]] | verify --commit <sha> [--verify "<cmd>"]',
+    usage: 'verify [<id>] [--mutate] [--baseline [--refresh]] | verify --commit <sha> [--verify "<cmd>"]',
     about: 'Live code and scope checks for the active task, a baseline run, or a commit receipt check.',
     flags: {
       id: 'entry id (default: active task)',
       base: 'compare with this ref (default: base_head)',
       baseline: 'run verify[] on the base ref',
       refresh: 'with --baseline: ignore the cache',
+      mutate: 'run diff micro-mutation proof against verify[]',
       cmd: 'command(s) instead of verify[]',
       verify: 'same as --cmd',
       commit: 'check the receipt of this commit',
@@ -125,6 +128,7 @@ const BOOLEAN_FLAGS = new Set([
   'map',
   'baseline',
   'refresh',
+  'mutate',
   'worktree',
   'help',
   'h',
@@ -412,14 +416,34 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
           refresh: Boolean(flags.refresh),
         })
       : null;
-    const ok = baseline ? baseline.available && baseline.all_passed : code.ok && !scope.fires;
+    let mutation = null;
+    if (flags.mutate) {
+      const mutCommands = flags.cmd ?? flags.verify ? splitVerifySteps(flags.cmd ?? flags.verify) : (task?.verify ?? []);
+      if (!mutCommands.length) {
+        throw new UsageError('foundry verify --mutate requires an active task with verify[] or --verify "<cmd>"');
+      }
+      const fullState = treeState(targetRoot, baseRef);
+      const left = task ? untouchedPreexisting(targetRoot, task) : new Set();
+      const changedFiles = left.size ? fullState.changedFiles.filter((rel) => !left.has(rel)) : fullState.changedFiles;
+      mutation = runDiffMutationProof(targetRoot, {
+        baseRef,
+        changedFiles,
+        commands: mutCommands,
+        timeoutMs,
+        noRed: task?.no_red ?? null,
+      });
+    }
+    const baseOrLiveOk = baseline ? baseline.available && baseline.all_passed : code.ok && !scope.fires;
+    const ok = baseOrLiveOk && !mutation?.hollow;
     const activeOverrides = collectOverridesForAudit(targetRoot, { taskId: task?.id ?? null, includeConsumed: false });
     return {
       exitCode: ok ? 0 : 1,
       payload: {
         ok,
+        ...(mutation?.hollow ? { code: 'HOLLOW_TEST_ORACLE', error: mutation.error } : {}),
         base_ref: baseRef,
         ...(baseline ? { base_head_tree_sha: baseline.base_head_tree_sha, timeout_ms: timeoutMs, baseline } : {}),
+        ...(mutation ? { mutation } : {}),
         code_checks: code,
         scope,
         active_overrides: activeOverrides,
