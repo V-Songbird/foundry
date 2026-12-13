@@ -13,6 +13,7 @@ import {
   evaluateTaskVerification,
   formatOpenTaskEntry,
   openTask,
+  parsePositiveIntFlag,
   readEntries,
   resolveLedgerRoot,
   resolveTaskTargetRoot,
@@ -444,9 +445,8 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
       .map((s) => s.trim())
       .filter(Boolean);
     const targetCwd = flags.repo && !flags.cwd ? root : effectiveCwd;
+    const maxFiles = flags.limit !== undefined ? parsePositiveIntFlag('--limit', flags.limit) : undefined;
     if (flags.map) {
-      const limitNum = flags.limit !== undefined ? Number(flags.limit) : undefined;
-      const maxFiles = Number.isFinite(limitNum) && limitNum > 0 ? Math.trunc(limitNum) : undefined;
       const payload = computeImpactMap(root, targets, {
         cwd: targetCwd,
         ...(maxFiles ? { maxFiles } : {}),

@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { executeCli, parseCliArgs } from '../cli/foundry.mjs';
-import { PRIORITY_WEIGHT, VALID_STATUSES } from '../lib/ledger.mjs';
+import { PRIORITY_WEIGHT, splitVerifySteps, VALID_STATUSES } from '../lib/ledger.mjs';
 import { AGENT_MARKERS, allCatalogues, checkDeletedTests, checkHarnessGuard, checkPreCommitGate, checkScope, checkSource, readOverrides, specsForCatalogue } from '../lib/code-checks.mjs';
 import { collapseTemplates } from '../lib/compressor.mjs';
 import { FOUNDRY_ROOT, RULESET, SUBAGENT_RULESET } from '../lib/host-adapter.mjs';
@@ -1802,6 +1802,92 @@ describe('audit regressions: commit-tree proofs, corrupt ledger recovery, proveC
       assert.equal(executeCli(['task', 'check'], repo).payload.ok, true, 'archived dependency 001 must satisfy task check');
       assert.equal(executeCli(['task', 'pick'], repo).payload.candidates[0]?.id, '002', 'archived dependency 001 must unblock task pick');
       assert.equal(executeCli(['verify', '--commit', wave1Sha], repo).payload.match, true, 'verify --commit must still resolve archived 001 proof');
+    });
+  });
+
+  it('rejects non-positive and non-integer CLI flags (--limit, --wave, --max) with USAGE_ERROR and preserves chained cd verify steps', () => {
+    assert.deepEqual(
+      splitVerifySteps('cd packages/app && node test.mjs && node lint.mjs'),
+      ['cd packages/app && node test.mjs', 'cd packages/app && node lint.mjs']
+    );
+    assert.deepEqual(
+      splitVerifySteps('(cd packages/a && node a.mjs) && (cd packages/b && node b.mjs)'),
+      ['(cd packages/a && node a.mjs)', '(cd packages/b && node b.mjs)']
+    );
+
+    withRepo((repo) => {
+      for (const badArgs of [
+        ['impact', '--map', '--limit', 'NaN'],
+        ['impact', '--map', '--limit', '0'],
+        ['impact', '--map', '--limit', '-3'],
+        ['impact', '--map', '--limit'],
+        ['task', 'list', '--wave', '0'],
+        ['task', 'list', '--wave', 'NaN'],
+        ['task', 'pick', '--limit', '0'],
+        ['task', 'pick', '--wave', '-1'],
+        ['task', 'pick-batch', '--max', '0'],
+        ['task', 'pick-batch', '--wave', '1.5'],
+        ['task', 'pick-batch', '--worktree', '--max', '-2'],
+        ['task', 'add', '--title', 'Bad wave', '--touches', 'src/a.js', '--verify', 'node -e 0', '--wave', '0'],
+      ]) {
+        assert.throws(
+          () => executeCli(badArgs, repo),
+          (err) => err?.code === 'USAGE_ERROR' && /needs a whole number of at least 1/.test(err.message),
+          `expected USAGE_ERROR for ${badArgs.join(' ')}`
+        );
+      }
+
+      // Chained cd verify step executes subsequent commands inside the target subdirectory during task close
+      mkdirSync(join(repo, 'packages', 'sub'), { recursive: true });
+      writeFileSync(join(repo, 'packages', 'sub', 'val.mjs'), 'export const v = 1;\n');
+      writeFileSync(
+        join(repo, 'packages', 'sub', 'check.mjs'),
+        "import assert from 'node:assert/strict';\nimport { v } from './val.mjs';\nassert.equal(v, 1);\n"
+      );
+      writeFileSync(
+        join(repo, 'packages', 'sub', 'lint.mjs'),
+        "import assert from 'node:assert/strict';\nimport { v } from './val.mjs';\nassert.ok(Number.isInteger(v));\n"
+      );
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'seed subpkg'], { cwd: repo });
+
+      executeCli(
+        [
+          'task',
+          'add',
+          '--title',
+          'Update subpkg',
+          '--touches',
+          'packages/sub/val.mjs,packages/sub/check.mjs',
+          '--verify',
+          'cd packages/sub && node check.mjs && node lint.mjs',
+        ],
+        repo
+      );
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'packages', 'sub', 'val.mjs'), 'export const v = 2;\n');
+      writeFileSync(
+        join(repo, 'packages', 'sub', 'check.mjs'),
+        "import assert from 'node:assert/strict';\nimport { v } from './val.mjs';\nassert.equal(v, 2);\n"
+      );
+      const closed = executeCli(['task', 'close', '001', '--changed-behaviour', 'bumped v to 2'], repo);
+      assert.equal(closed.exitCode, 0, JSON.stringify(closed.payload));
+      assert.equal(closed.payload.proof.red.result, 'proven');
+
+      // Installed host cache version mismatch surfaces explicit installed vs package version note
+      const fakeHome = mkdtempSync(join(tmpdir(), 'foundry-verdrift-'));
+      try {
+        const agPluginDir = join(fakeHome, '.gemini', 'config', 'plugins', 'foundry');
+        mkdirSync(agPluginDir, { recursive: true });
+        writeFileSync(join(agPluginDir, 'plugin.json'), JSON.stringify({ name: 'foundry', version: '2.2.0' }));
+        const hostCheck = inspectInstalledHosts(fakeHome, FOUNDRY_ROOT, repo);
+        assert.ok(
+          hostCheck.advisories.some((a) => a.includes('(installed v2.2.0 vs package v2.2.')),
+          `expected version drift note in ${JSON.stringify(hostCheck.advisories)}`
+        );
+      } finally {
+        rmSync(fakeHome, { recursive: true, force: true });
+      }
     });
   });
 });

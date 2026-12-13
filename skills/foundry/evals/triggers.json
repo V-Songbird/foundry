@@ -1,0 +1,82 @@
+[
+  {
+    "query": "Check which task is currently active in ROADMAP.jsonl and pick the next ready wave-1 task so we can seal base_head and start work.",
+    "should_trigger": true
+  },
+  {
+    "query": "I hit an OUT_OF_SCOPE refusal editing lib/parser.mjs during task 042—widen the active task's planned_touches cleanly with the reason and close the task.",
+    "should_trigger": true
+  },
+  {
+    "query": "Run a mid-task unverified checkpoint commit on our open Foundry task before refactoring the second module, since raw git commit is blocked.",
+    "should_trigger": true
+  },
+  {
+    "query": "Audit this repository's markdown link anchors, unused npm dependencies, and pre-release readiness using the foundry doctor flags.",
+    "should_trigger": true
+  },
+  {
+    "query": "We intentionally updated an existing assertion in tests/auth.test.mjs for the new contract; close active task 019 with the changed-behaviour explanation.",
+    "should_trigger": true
+  },
+  {
+    "query": "Select up to 4 non-overlapping ready tasks from ROADMAP.jsonl that can run in parallel git worktrees.",
+    "should_trigger": true
+  },
+  {
+    "query": "List all active guard overrides and check whether require-receipt is currently enabled in this workspace.",
+    "should_trigger": true
+  },
+  {
+    "query": "Map which test files and downstream modules depend on lib/host-adapter.mjs before we touch its exports.",
+    "should_trigger": true
+  },
+  {
+    "query": "Add a docs-only task to ROADMAP.jsonl touching README.md with node --test as verify and a no-red reason, then annotate it with the owner's note.",
+    "should_trigger": true
+  },
+  {
+    "query": "Verify commit receipt trailers on HEAD~1 and run our slow integration command under foundry's compressed runner with a 45-second timeout in JSON mode.",
+    "should_trigger": true
+  },
+  {
+    "query": "Open ROADMAP.jsonl in Python and rewrite line 14's status string directly from planned to done using json.dumps.",
+    "should_trigger": false
+  },
+  {
+    "query": "Migrate our legacy monorepo subdirectories into a flat packages/ workspace layout and update tsconfig project references.",
+    "should_trigger": false
+  },
+  {
+    "query": "Write a GitHub Actions workflow YAML that runs npm ci and playwright tests on ubuntu-latest every push.",
+    "should_trigger": false
+  },
+  {
+    "query": "Package my new custom slash command and MCP server into an installable Antigravity plugin manifest.",
+    "should_trigger": false
+  },
+  {
+    "query": "Debug why our Express session cookie gets dropped on cross-origin POST redirects in Chrome DevTools.",
+    "should_trigger": false
+  },
+  {
+    "query": "Render a responsive SVG Voronoi diagram in the browser using HTML5 Canvas and D3 Delaunay triangulation.",
+    "should_trigger": false
+  },
+  {
+    "query": "Diagnose why our PostgreSQL connection pool exhausts available sockets under bursty webhook traffic.",
+    "should_trigger": false
+  },
+  {
+    "query": "Configure Brotli static asset compression and immutable Cache-Control headers in our Nginx reverse proxy.",
+    "should_trigger": false
+  },
+  {
+    "query": "Run git rebase -i HEAD~4 to squash my local feature branch commits and rewrite the commit messages.",
+    "should_trigger": false
+  },
+  {
+    "query": "Convert our OpenAPI 3.1 YAML specification into TypeScript client types and Zod request validators.",
+    "should_trigger": false
+  }
+]
