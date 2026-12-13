@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -41,7 +41,7 @@ import {
   resolveAntigravityTranscriptPath,
   runDoctor,
 } from '../lib/doctor.mjs';
-import { FOUNDRY_ROOT, isFoundryDisabled, repoHash, resolveProjectRoot, RULESET, SUBAGENT_RULESET } from '../lib/host-adapter.mjs';
+import { extractFileMutations, FOUNDRY_ROOT, isFoundryDisabled, repoHash, resolveProjectRoot, RULESET, SUBAGENT_RULESET, sweepStaleProofWorktrees } from '../lib/host-adapter.mjs';
 import {
   checkRoadmapGuard,
   evaluateLoopMeter,
@@ -3221,6 +3221,38 @@ describe('doctor --unused-deps and doctor --sessions behavioral verification', (
       else process.env.ANTIGRAVITY_HOME = prevAg;
       rmSync(repo, { recursive: true, force: true });
       rmSync(agHome, { recursive: true, force: true });
+    }
+  });
+
+  it('sweeps expired foundry-basewt/verifywt directories while unlinking junctions safely and invalidates extractFileMutations cache on disk changes', () => {
+    const fakeTmp = makeTempDir('foundry-sweep-tmp-');
+    const realNm = makeTempDir('foundry-real-nm-');
+    try {
+      writeFileSync(join(realNm, 'pkg.js'), 'export const keep = 1;\n');
+      const staleDir = join(fakeTmp, 'foundry-basewt-stale1');
+      const freshDir = join(fakeTmp, 'foundry-verifywt-fresh1');
+      mkdirSync(join(staleDir, '1', 'wt'), { recursive: true });
+      mkdirSync(join(freshDir, 'wt'), { recursive: true });
+      symlinkSync(realNm, join(staleDir, '1', 'wt', 'node_modules'), 'junction');
+      const oldDate = new Date(Date.now() - 48 * 60 * 60 * 1000);
+      utimesSync(staleDir, oldDate, oldDate);
+
+      const swept = sweepStaleProofWorktrees(24 * 60 * 60 * 1000, fakeTmp);
+      assert.equal(swept, 1);
+      assert.equal(existsSync(staleDir), false, 'stale proof worktree parent must be swept');
+      assert.equal(existsSync(freshDir), true, 'fresh proof worktree parent must remain');
+      assert.equal(existsSync(join(realNm, 'pkg.js')), true, 'junction target files must never be deleted');
+
+      // Disk-stamp cache coherence on extractFileMutations(call)
+      const target = join(fakeTmp, 'mut.js');
+      writeFileSync(target, 'const v = 1;\n');
+      const call = { tool: 'Edit', cwd: fakeTmp, input: { file_path: target, old_string: '1', new_string: '2' } };
+      assert.equal(extractFileMutations(call)[0].resultingText, 'const v = 2;\n');
+      writeFileSync(target, 'const v = 1;\nconst extra = 9;\n');
+      assert.equal(extractFileMutations(call)[0].resultingText, 'const v = 2;\nconst extra = 9;\n');
+    } finally {
+      rmSync(fakeTmp, { recursive: true, force: true });
+      rmSync(realNm, { recursive: true, force: true });
     }
   });
 });

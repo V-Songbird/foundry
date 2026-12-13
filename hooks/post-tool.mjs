@@ -1,6 +1,17 @@
 #!/usr/bin/env node
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { extractExecutionOutcome, runPostToolCompression } from '../lib/compressor.mjs';
-import { detectHost, isFoundryDisabled, readStdinJson, resolveProjectRoot, sessionIdOf } from '../lib/host-adapter.mjs';
+import {
+  detectHost,
+  isFoundryDisabled,
+  pluginDataDir,
+  readStdinJson,
+  repoHash,
+  resolveLedgerRoot,
+  resolveProjectRoot,
+  sessionIdOf,
+} from '../lib/host-adapter.mjs';
 import { openTask } from '../lib/roadmap-reader.mjs';
 
 async function main() {
@@ -24,13 +35,18 @@ async function main() {
     if (outcome.isShell && outcome.command) {
       const task = openTask(root);
       const records = Boolean(task) && outcome.ok !== null;
+      const sessionKey = sessionIdOf(event);
+      const safeAdhoc = `adhoc-${String(sessionKey || 'default')}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const needsLoop =
+        host !== 'antigravity' &&
+        (outcome.ok !== true || Boolean(task) || existsSync(join(pluginDataDir(), 'proofs', `${repoHash(resolveLedgerRoot(root))}-${safeAdhoc}.json`)));
       // ledger.mjs pulls code-checks.mjs and impact.mjs: load it only when this run needs it.
       const { evaluateLoopMeter, recordVerificationRun } =
-        records || host !== 'antigravity' ? await import('../lib/ledger.mjs') : {};
+        records || needsLoop ? await import('../lib/ledger.mjs') : {};
       if (records) {
         recordVerificationRun(root, task, outcome.command, outcome.ok);
       }
-      if (host !== 'antigravity') {
+      if (needsLoop) {
         loopMeter =
           evaluateLoopMeter(root, {
             task,
@@ -39,7 +55,7 @@ async function main() {
             exitCode: outcome.exitCode,
             interrupted: outcome.interrupted,
             outputText: outcome.outputText,
-            sessionKey: sessionIdOf(event),
+            sessionKey,
           }) || '';
       }
     }

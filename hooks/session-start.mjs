@@ -10,6 +10,7 @@ import {
   RULESET,
   settingOff,
   SUBAGENT_RULESET,
+  sweepStaleProofWorktrees,
   transcriptHasRuleset,
   writeSessionOutput,
 } from '../lib/host-adapter.mjs';
@@ -43,6 +44,7 @@ async function main() {
     try {
       gcSessionStates();
       sweepStaleSidecars();
+      sweepStaleProofWorktrees();
     } catch {
       /* best-effort maintenance */
     }
