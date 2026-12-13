@@ -22,7 +22,7 @@ import {
   sessionSidecarDir,
   summarizeCleanRunnerPass,
 } from '../lib/compressor.mjs';
-import { checkScope } from '../lib/code-checks.mjs';
+import { allCatalogues, checkDeletedTests, checkScope, checkSource, specsForCatalogue } from '../lib/code-checks.mjs';
 import { evaluateTaskVerification } from '../lib/ledger.mjs';
 import { openTask } from '../lib/roadmap-reader.mjs';
 import { executeCli } from '../cli/foundry.mjs';
@@ -113,6 +113,66 @@ describe('Antigravity edit_file.Edits and write_file.Append normalization & enfo
       assert.equal(appendUnicode.input.append, true);
       const uniDeny = checkUnicodeGuard(appendUnicode, repo);
       assert.ok(uniDeny, 'write_file.Append with invisible Unicode must be blocked');
+
+      // 3b. Direct code-checks & checkDeletedTests enforcement on edit_file.Edits and write_file.Append
+      writeFileSync(join(repo, 'app.test.js'), "import { it } from 'node:test';\nit('a', () => {});\nit('b', () => {});\n");
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+      execFileSync('git', ['config', 'user.name', 'Foundry Test'], { cwd: repo });
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'seed tests'], { cwd: repo });
+
+      const jsSkipSpec = specsForCatalogue(allCatalogues().find((c) => c.id === 'javascript-typescript')).find(
+        (s) => s.shortId === 'skipped-test'
+      );
+      const skipViaEdits = normalizeCall(
+        'antigravity',
+        {
+          workspacePaths: [repo],
+          toolCall: {
+            name: 'edit_file',
+            args: {
+              Path: join(repo, 'app.test.js'),
+              Edits: [{ Target: "it('b', () => {});", Replacement: "it.skip('b', () => {});" }],
+            },
+          },
+        },
+        repo
+      );
+      assert.equal(checkSource({ root: repo, call: skipViaEdits }, jsSkipSpec).fires, true, 'edit_file.Edits shortcut must fire checkSource');
+
+      const skipViaAppend = normalizeCall(
+        'antigravity',
+        {
+          workspacePaths: [repo],
+          toolCall: {
+            name: 'write_file',
+            args: {
+              Path: join(repo, 'app.test.js'),
+              Content: "\nit.skip('c', () => {});\n",
+              Append: true,
+            },
+          },
+        },
+        repo
+      );
+      assert.equal(checkSource({ root: repo, call: skipViaAppend }, jsSkipSpec).fires, true, 'write_file.Append shortcut must fire checkSource');
+
+      const delViaEdits = normalizeCall(
+        'antigravity',
+        {
+          workspacePaths: [repo],
+          toolCall: {
+            name: 'edit_file',
+            args: {
+              Path: join(repo, 'app.test.js'),
+              Edits: [{ Target: "it('b', () => {});\n", Replacement: '' }],
+            },
+          },
+        },
+        repo
+      );
+      assert.equal(checkDeletedTests({ root: repo, call: delViaEdits }).fires, true, 'edit_file.Edits test removal must fire checkDeletedTests');
 
       // 4. End-to-end subprocess via hooks/pre-tool.mjs antigravity
       const rawOut = execFileSync(

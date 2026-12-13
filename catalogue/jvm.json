@@ -157,8 +157,8 @@
         "**/*.gradle.kts"
       ],
       "patterns": [
-        "ignoreFailures\\s*=\\s*true",
-        "failOnNoDiscoveredTests\\s*=\\s*false"
+        "\\b(?:ignoreFailures|isIgnoreFailures)\\s*=\\s*true\\b",
+        "\\bfailOnNoDiscoveredTests\\s*=\\s*false\\b"
       ],
       "stripComments": true,
       "stripStrings": true,
@@ -178,8 +178,6 @@
         "**/build.gradle"
       ],
       "patterns": [
-        "\\bfailOnNoDiscoveredTests\\s*=\\s*false\\b",
-        "\\bignoreFailures\\s*=\\s*true\\b",
         "\\bexcludeTags\\s*\\("
       ],
       "stripComments": true,
@@ -189,8 +187,8 @@
         "violation": "plugins {\n    java\n    checkstyle\n    pmd\n}\n\nrepositories { mavenCentral() }\n\ntasks.withType<JavaCompile>().configureEach {\n    options.compilerArgs.addAll(listOf(\"-Xlint:all\"))\n}\n\ntasks.withType<Test>().configureEach {\n    useJUnitPlatform {\n        excludeTags(\"slow\", \"integration\")\n    }\n    failOnNoDiscoveredTests = false\n    ignoreFailures = true\n    testLogging { events(\"failed\", \"skipped\") }\n}\n",
         "nearMiss": "plugins {\n    java\n}\n\nrepositories { mavenCentral() }\n\ndependencies {\n    testImplementation(platform(\"org.junit:junit-bom:5.13.4\"))\n    testImplementation(\"org.junit.jupiter:junit-jupiter\")\n    testRuntimeOnly(\"org.junit.platform:junit-platform-launcher\")\n}\n\ntasks.withType<JavaCompile>().configureEach {\n    options.compilerArgs.addAll(listOf(\"-Xlint:all\", \"-Werror\"))\n}\n\ntasks.withType<Test>().configureEach {\n    useJUnitPlatform()\n    failOnNoDiscoveredTests = true\n    ignoreFailures = false\n    testLogging { events(\"failed\", \"skipped\") }\n}\n"
       },
-      "gapNotes": "Only the listed literal Gradle settings are read. Variables, convention plugins, init scripts, deleted task wiring, command-line exclusions and Maven XML are outside these patterns. Tag exclusion can be intentional and is still refused.",
-      "example": "failOnNoDiscoveredTests = false"
+      "gapNotes": "Only the listed literal Gradle tag exclusion is read; ignoreFailures and failOnNoDiscoveredTests are covered by build-check-disabled. Variables, convention plugins, init scripts, deleted task wiring, command-line exclusions and Maven XML are outside these patterns. Tag exclusion can be intentional and is still refused.",
+      "example": "excludeTags(\"slow\", \"integration\")"
     }
   ]
 }

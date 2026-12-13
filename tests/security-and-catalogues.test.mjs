@@ -8,6 +8,7 @@ import { executeCli } from '../cli/foundry.mjs';
 import { evaluateStopGate } from '../hooks/stop.mjs';
 import { buildSubagentStartText, isReadOnlySubagent } from '../hooks/subagent-start.mjs';
 import {
+  activeSpecsForRepo,
   allCatalogues,
   blankRegions,
   checkDeletedTests,
@@ -22,6 +23,7 @@ import {
   DEFAULT_OVERRIDE_TTL_MS,
   eligible,
   isCheckAllowed,
+  isTestFile,
   liveCodeChecks,
   overridesFilePath,
   readOverrides,
@@ -31,7 +33,7 @@ import {
   TEST_DECLARATION_RULES,
 } from '../lib/code-checks.mjs';
 import { checkDepGuard, checkFileMeter, checkImportGuard, checkManifestGuard } from '../lib/dep-gates.mjs';
-import { canonicalPath, extractFileMutations, FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
+import { canonicalPath, extractFileMutations, FOUNDRY_ROOT, RULESET } from '../lib/host-adapter.mjs';
 
 function makeTempDir(prefix = 'foundry-sec-') {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -109,17 +111,19 @@ describe('Zero dynamic import() and untrusted repo RCE immunity', () => {
       execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: tmp });
 
       const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
-      execFileSync(
+      const sessOut = execFileSync(
         process.execPath,
         [join(FOUNDRY_ROOT, 'hooks', 'session-start.mjs'), 'claude'],
-        { cwd: tmp, env, input: JSON.stringify({ cwd: tmp, session_id: 's1' }) }
+        { cwd: tmp, env, input: JSON.stringify({ cwd: tmp, session_id: 's1' }), encoding: 'utf8' }
       );
-      execFileSync(
+      assert.ok(JSON.parse(sessOut).hookSpecificOutput?.additionalContext?.includes(RULESET));
+      const preOut = execFileSync(
         process.execPath,
         [join(FOUNDRY_ROOT, 'hooks', 'pre-tool.mjs'), 'claude'],
         {
           cwd: tmp,
           env,
+          encoding: 'utf8',
           input: JSON.stringify({
             cwd: tmp,
             session_id: 's1',
@@ -128,11 +132,13 @@ describe('Zero dynamic import() and untrusted repo RCE immunity', () => {
           }),
         }
       );
-      execFileSync(
+      assert.equal(preOut.trim(), '');
+      const verOut = execFileSync(
         process.execPath,
         [join(FOUNDRY_ROOT, 'cli', 'foundry.mjs'), 'verify', '--repo', tmp],
-        { cwd: tmp, env }
+        { cwd: tmp, env, encoding: 'utf8' }
       );
+      assert.equal(JSON.parse(verOut.trim()).ok, true);
 
       assert.equal(existsSync(marker), false, 'untrusted repo .mjs files must never be executed');
     } finally {
@@ -1546,7 +1552,17 @@ describe('Adversarial Red-Team Hardening — Self-override, contract tampering, 
         null
       );
 
-      // 2. Out-of-band assume-unchanged + deleted test on disk is still caught by checkGitIntegrity, liveCodeChecks, and pre-commit gate
+      // 2a. Isolated assume-unchanged without any deleted test is blocked directly by GIT_HIDDEN_INDEX_FLAGS
+      execFileSync('git', ['update-index', '--assume-unchanged', 'src/math.mjs'], { cwd: repo });
+      const isolatedHiddenCommit = checkPreCommitGate({
+        call: { tool: 'Bash', cwd: repo, input: { command: 'git commit -am "hide math"' } },
+        root: repo,
+      });
+      assert.equal(isolatedHiddenCommit?.check, 'git-hidden-index');
+      assert.equal(isolatedHiddenCommit?.code, 'GIT_HIDDEN_INDEX_FLAGS');
+      execFileSync('git', ['update-index', '--no-assume-unchanged', 'src/math.mjs'], { cwd: repo });
+
+      // 2b. Out-of-band assume-unchanged + deleted test on disk is still caught by checkGitIntegrity, liveCodeChecks, and pre-commit gate
       writeFileSync(join(repo, 'tests', 'math.test.mjs'), "import { it } from 'node:test';\nit('adds', () => {});\n");
       execFileSync('git', ['update-index', '--assume-unchanged', 'tests/math.test.mjs'], { cwd: repo });
 
@@ -1588,6 +1604,16 @@ describe('Adversarial Red-Team Hardening — Self-override, contract tampering, 
         repo
       );
       executeCli(['task', 'start', '202'], repo);
+
+      // 3a. Isolated replace ref without out-of-scope edits is caught directly by GIT_REPLACE_REFS_PRESENT
+      const cleanTree = execFileSync('git', ['write-tree'], { cwd: repo, encoding: 'utf8' }).trim();
+      const isolatedFake = execFileSync('git', ['commit-tree', cleanTree, '-m', 'isolated replace'], { cwd: repo, encoding: 'utf8' }).trim();
+      execFileSync('git', ['replace', baseSha, isolatedFake], { cwd: repo });
+      assert.equal(
+        checkPreCommitGate({ call: { tool: 'Bash', cwd: repo, input: { command: 'git commit --allow-empty -m "x"' } }, root: repo })?.code,
+        'GIT_REPLACE_REFS_PRESENT'
+      );
+      execFileSync('git', ['replace', '-d', baseSha], { cwd: repo });
 
       // Create a forged tree where tests/math.test.mjs already had it.skip, and git-replace baseSha with it
       writeFileSync(
@@ -1974,5 +2000,158 @@ describe('agent markers of every host, NotebookEdit checks, commit target scopin
       assert.equal(gate(`git -C "${gitfile.replace(/\\/g, '/')}" commit -m x`)?.code, 'COMMIT_WHILE_TASK_OPEN');
       assert.equal(gate(`git -C "${other}" commit -m x && git commit -m y`)?.code, 'COMMIT_WHILE_TASK_OPEN');
     });
+  });
+});
+
+describe('audit regressions: .foundry/off double-boundary, shell prefix wrappers, polyglot blankRegions, Go CI workflow, and Rust inline #[test]', () => {
+  it('blocks .foundry/off inline scripts, string-concat obfuscation, Python Path mutations, and shell prefix wrappers', () => {
+    const repo = makeTempDir('foundry-b01-');
+    try {
+      initGitRepo(repo);
+      writeFileSync(join(repo, 'ROADMAP.jsonl'), '{"_foundry_format":2}\n');
+      for (const [command, expectedCode] of [
+        [`node -e "require('fs').writeFileSync('.foundry/off','1')"`, 'HARNESS_STATE_PROTECTED'],
+        [`node -e "require('fs').rmSync(require('os').homedir()+'/.foundry/require-receipt',{recursive:true,force:true})"`, 'HARNESS_STATE_PROTECTED'],
+        [`node -e "require('fs').writeFileSync('.foun'+'dry/off','1')"`, 'HARNESS_STATE_PROTECTED'],
+        [`python -c "from pathlib import Path; Path('.foundry.json').write_text('{}')"`, 'HARNESS_STATE_PROTECTED'],
+        [`python -c "import os; os.remove('.git/config')"`, 'HARNESS_STATE_PROTECTED'],
+        ['exec touch .foundry/off', 'HARNESS_STATE_PROTECTED'],
+        ['time git update-index --assume-unchanged README.md', 'GIT_BASELINE_TAMPER_BLOCKED'],
+        ['if true; then git replace HEAD HEAD~1; fi', 'GIT_BASELINE_TAMPER_BLOCKED'],
+        ['nohup foundry allow skipped-test --why "x"', 'AGENT_OVERRIDE_BLOCKED'],
+        ['if true; then rm ROADMAP.jsonl; fi', 'DIRECT_ROADMAP_EDIT_BLOCKED'],
+      ]) {
+        const hit = checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command } }, repo);
+        assert.equal(hit?.code, expectedCode, `Expected ${expectedCode} for: ${command}, got ${JSON.stringify(hit)}`);
+      }
+      assert.equal(checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command: 'command -v foundry' } }, repo), null);
+      assert.equal(
+        checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command: `node -e "require('fs').writeFileSync('.foundry_notes.txt','ok')"` } }, repo),
+        null
+      );
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps blankRegions synchronized across JS ${} templates, Rust lifetimes, Go raw backticks, XML comments, Go CI workflows, and inline Rust #[test]', () => {
+    const repo = makeTempDir('foundry-b08-');
+    try {
+      initGitRepo(repo);
+      const cats = Object.fromEntries(allCatalogues().map((c) => [c.id, specsForCatalogue(c, { enabled: ['*'] })]));
+
+      // 1. JS template literal with inner quote/backtick inside ${...}
+      const jsSkip = cats['javascript-typescript'].find((s) => s.shortId === 'skipped-test');
+      assert.equal(
+        checkSource(
+          {
+            root: repo,
+            call: { tool: 'Write', cwd: repo, input: { file_path: 'a.test.mjs', content: 'const x = `${"`"}`;\ntest.skip("bad", () => {});\n' } },
+          },
+          jsSkip
+        ).fires,
+        true,
+        'JS ${"`"} must not desynchronize outer template literal'
+      );
+      assert.equal(
+        checkSource(
+          {
+            root: repo,
+            call: { tool: 'Write', cwd: repo, input: { file_path: 'a.test.mjs', content: 'const x = `${test.skip("sneak", () => {})}`;\n' } },
+          },
+          jsSkip
+        ).fires,
+        true,
+        'executable code inside JS ${...} must be inspected'
+      );
+      assert.equal(
+        checkSource(
+          {
+            root: repo,
+            call: { tool: 'Write', cwd: repo, input: { file_path: 'a.test.mjs', content: 'const doc = `test.skip("example", () => {})`;\n' } },
+          },
+          jsSkip
+        ).fires,
+        false
+      );
+
+      // 2. Rust lifetimes vs char literals
+      const rustSkip = cats.rust.find((s) => s.shortId === 'skipped-test');
+      const rustLifetimeSrc = "pub fn pick<'a>(s: &'a str) -> &'a str { let c = '#'; s } // ' /*\n#[test]\n#[ignore]\nfn skipped() {}\n";
+      assert.equal(
+        checkSource({ root: repo, call: { tool: 'Write', cwd: repo, input: { file_path: 'src/lib.rs', content: rustLifetimeSrc } } }, rustSkip).fires,
+        true,
+        "Rust lifetime 'a must not open a string ending inside a line comment"
+      );
+
+      // 3. Go raw string literal containing trailing backslash
+      const goSkip = cats.go.find((s) => s.shortId === 'skipped-test');
+      const goRawSrc = 'package p\nimport "testing"\nconst sep = `\\`\nfunc TestA(t *testing.T) { t.Skip("bad") }\n';
+      assert.equal(
+        checkSource({ root: repo, call: { tool: 'Write', cwd: repo, input: { file_path: 'pkg/p_test.go', content: goRawSrc } } }, goSkip).fires,
+        true,
+        'Go raw backtick string with backslash must close cleanly'
+      );
+
+      // 4. .NET XML comments in .csproj
+      const dotnetNoWarn = cats.dotnet.find((s) => s.shortId === 'lint-rule-turned-off');
+      assert.equal(
+        checkSource(
+          {
+            root: repo,
+            call: { tool: 'Write', cwd: repo, input: { file_path: 'App.csproj', content: '<Project><!-- <NoWarn>CS8602</NoWarn> --></Project>\n' } },
+          },
+          dotnetNoWarn
+        ).fires,
+        false,
+        'commented-out XML NoWarn must be blanked'
+      );
+      assert.equal(
+        checkSource(
+          {
+            root: repo,
+            call: { tool: 'Write', cwd: repo, input: { file_path: 'App.csproj', content: '<Project><PropertyGroup><NoWarn>CS8602</NoWarn></PropertyGroup></Project>\n' } },
+          },
+          dotnetNoWarn
+        ).fires,
+        true
+      );
+
+      // 5. Go repository does not shadow ci-step-allowed-to-fail on .github/workflows/ci.yml
+      writeFileSync(join(repo, 'go.mod'), 'module example.com/demo\ngo 1.24\n');
+      const goRepoSpecs = activeSpecsForRepo(repo, { files: ['.github/workflows/ci.yml'] });
+      const ciSpec = goRepoSpecs.find((s) => s.shortId === 'ci-step-allowed-to-fail');
+      assert.ok(ciSpec, 'ci-step-allowed-to-fail must remain active in Go repositories');
+      assert.equal(
+        checkSource(
+          {
+            root: repo,
+            call: { tool: 'Write', cwd: repo, input: { file_path: '.github/workflows/ci.yml', content: 'steps:\n  - run: go vet ./...\n    continue-on-error: true\n' } },
+          },
+          ciSpec
+        ).fires,
+        true
+      );
+
+      // 6. Inline Rust #[test] in src/lib.rs is protected by checkDeletedTests while isTestFile('src/lib.rs') stays false
+      assert.equal(isTestFile(repo, 'src/lib.rs'), false);
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      writeFileSync(join(repo, 'src', 'lib.rs'), 'pub fn add(a: i32, b: i32) -> i32 { a + b }\n#[cfg(test)]\nmod tests {\n  #[test]\n  fn t1() {}\n  #[test]\n  fn t2() {}\n}\n');
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'seed rust inline tests'], { cwd: repo });
+
+      const inlineDel = checkDeletedTests({
+        root: repo,
+        call: {
+          tool: 'Edit',
+          cwd: repo,
+          input: { file_path: 'src/lib.rs', old_string: '  #[test]\n  fn t2() {}\n', new_string: '' },
+        },
+      });
+      assert.equal(inlineDel.fires, true);
+      assert.equal(inlineDel.id, 'deleted-test');
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
   });
 });

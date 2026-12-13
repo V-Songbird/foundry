@@ -7,7 +7,7 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { executeCli, parseCliArgs } from '../cli/foundry.mjs';
 import { PRIORITY_WEIGHT, VALID_STATUSES } from '../lib/ledger.mjs';
-import { allCatalogues, checkDeletedTests, checkHarnessGuard, checkScope, checkSource, readOverrides, specsForCatalogue } from '../lib/code-checks.mjs';
+import { AGENT_MARKERS, allCatalogues, checkDeletedTests, checkHarnessGuard, checkPreCommitGate, checkScope, checkSource, readOverrides, specsForCatalogue } from '../lib/code-checks.mjs';
 import { collapseTemplates } from '../lib/compressor.mjs';
 import { FOUNDRY_ROOT, RULESET, SUBAGENT_RULESET } from '../lib/host-adapter.mjs';
 import { checkDepGuard, checkImportGuard } from '../lib/dep-gates.mjs';
@@ -319,7 +319,7 @@ describe('field report: a human-only write refuses inside the agent shell', () =
   };
   const envs = (dataDir) => {
     const owner = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
-    delete owner.CLAUDECODE;
+    for (const marker of AGENT_MARKERS) delete owner[marker];
     return { owner, agent: { ...owner, CLAUDECODE: '1' } };
   };
 
@@ -443,7 +443,8 @@ describe('field report: a human-only write refuses inside the agent shell', () =
   it('judges a long single-line command in linear time', () => {
     withRepo((repo) => {
       const started = Date.now();
-      checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command: `echo ${'env '.repeat(200000)}` } }, repo);
+      const verdict = checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command: `echo ${'env '.repeat(200000)}` } }, repo);
+      assert.equal(verdict, null, 'long plain echo must not false-positive in checkHarnessGuard');
       assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
     });
   });
@@ -909,7 +910,7 @@ describe('field report: every command answers --help with its own flags', () => 
     const CLI = fileURLToPath(new URL('../cli/foundry.mjs', import.meta.url));
     withOpenTask((repo, dataDir) => {
       const owner = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
-      delete owner.CLAUDECODE;
+      for (const marker of AGENT_MARKERS) delete owner[marker];
       const agent = { ...owner, CLAUDECODE: '1' };
       const run = (env, args) => {
         const r = spawnSync(process.execPath, [CLI, ...args, '--repo', repo], { env, encoding: 'utf8' });
@@ -1660,5 +1661,147 @@ describe('field report: the CLI parses what it is given and answers with machine
     const readme = readFileSync(new URL('../README.md', import.meta.url), 'utf8');
     const size = (text) => `\`${text.length}\` chars / \`~${Math.round(text.length / 4)}\` tokens`;
     assert.ok(readme.includes(`(${size(RULESET)}; ${size(SUBAGENT_RULESET)} on coding subagents`), 'README ruleset sizes drifted');
+  });
+});
+
+describe('audit regressions: commit-tree proofs, corrupt ledger recovery, proveChange boundaries, PowerShell markers, and archived IDs', () => {
+  it('verify --commit detects post-close git commit --amend extra files and in-scope edits even when verify[] stays green', () => {
+    withRepo((repo) => {
+      mkdirSync(join(repo, 'tests'), { recursive: true });
+      writeFileSync(join(repo, 'src', 'a.js'), 'export const a = 1;\n');
+      writeFileSync(join(repo, 'tests', 'a.test.mjs'), "import assert from 'node:assert/strict';\nimport { a } from '../src/a.js';\nassert.equal(a, 1);\n");
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'seed'], { cwd: repo });
+
+      executeCli(['task', 'add', '--title', 'Bump a', '--touches', 'src/a.js,tests/a.test.mjs', '--verify', 'node tests/a.test.mjs'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'src', 'a.js'), 'export const a = 2;\n');
+      writeFileSync(join(repo, 'tests', 'a.test.mjs'), "import assert from 'node:assert/strict';\nimport { a } from '../src/a.js';\nassert.equal(a, 2);\n");
+
+      const closed = executeCli(['task', 'close', '001', '--changed-behaviour', 'a bumped to 2', '--commit', 'feat: bump a'], repo);
+      assert.equal(closed.exitCode, 0);
+      assert.equal(executeCli(['verify', '--commit', 'HEAD'], repo).payload.match, true);
+
+      // 1. In-scope post-close amendment that keeps verify[] green must fail checked.tree
+      writeFileSync(join(repo, 'src', 'a.js'), 'export const a = 2;\nexport const sneaky = true;\n');
+      execFileSync('git', ['add', 'src/a.js'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '--amend', '--no-edit'], { cwd: repo });
+      const amendedInScope = executeCli(['verify', '--commit', 'HEAD'], repo);
+      assert.equal(amendedInScope.exitCode, 1);
+      assert.equal(amendedInScope.payload.match, false);
+      assert.equal(amendedInScope.payload.checked.tree, false);
+      assert.ok(amendedInScope.payload.mismatches.includes('tree'));
+
+      // 2. Out-of-scope backdoor.mjs post-close amendment must also fail checked.tree
+      writeFileSync(join(repo, 'backdoor.mjs'), 'export const pwn = 1;\n');
+      execFileSync('git', ['add', 'backdoor.mjs'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '--amend', '--no-edit'], { cwd: repo });
+      const amendedExtra = executeCli(['verify', '--commit', 'HEAD'], repo);
+      assert.equal(amendedExtra.exitCode, 1);
+      assert.ok(amendedExtra.payload.mismatches.includes('tree'));
+    });
+  });
+
+  it('recovers active tasks from partially corrupt ROADMAP.jsonl and blocks raw git commit on corrupt ledgers', async () => {
+    const { openTask } = await import('../lib/roadmap-reader.mjs');
+    withRepo((repo) => {
+      executeCli(['task', 'add', '--title', 'Scoped work', '--touches', 'src/a.js', '--verify', 'node -e 0'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      const ledgerFile = join(repo, 'ROADMAP.jsonl');
+      writeFileSync(ledgerFile, `${readFileSync(ledgerFile, 'utf8')}{"id":"999","truncated":\n`);
+
+      const recovered = openTask(repo);
+      assert.equal(recovered?.id, '001', 'openTask must recover valid in_progress entry despite corrupt trailing line');
+      assert.equal(
+        checkScope({ root: repo, task: recovered, call: { tool: 'Write', cwd: repo, input: { file_path: join(repo, 'other', 'b.js'), content: 'x' } } }).fires,
+        true
+      );
+      const commitBlock = checkPreCommitGate({
+        call: { tool: 'Bash', cwd: repo, input: { command: 'git commit -am "bypass"' } },
+        root: repo,
+        task: null,
+      });
+      assert.equal(commitBlock?.code, 'CORRUPT_ROADMAP_LEDGER');
+
+      const health = executeCli(['task', 'check'], repo);
+      assert.equal(health.payload.ok, false);
+      assert.ok(health.payload.findings.some((f) => f.code === 'CORRUPT_JSON_LINE'));
+    });
+  });
+
+  it('anchors proveChange file matching on path/token boundaries so test-auth.mjs and extra-a.test.mjs never collide', () => {
+    withRepo((repo) => {
+      mkdirSync(join(repo, 'tests'), { recursive: true });
+      writeFileSync(join(repo, 'src', 'auth.mjs'), 'export const ok = (s) => typeof s === "string" && s.length > 0;\n');
+      writeFileSync(join(repo, 'tests', 'test-auth.mjs'), "import { ok } from '../src/auth.mjs';\nif (!ok('token')) process.exit(1);\n");
+      writeFileSync(
+        join(repo, 'tests', 'a.test.mjs'),
+        "import assert from 'node:assert/strict';\nimport { it } from 'node:test';\nit('old a', () => { assert.equal(1, 1); });\n"
+      );
+      writeFileSync(
+        join(repo, 'tests', 'extra-a.test.mjs'),
+        "import assert from 'node:assert/strict';\nimport { it } from 'node:test';\nit('extra', () => { assert.equal(2, 2); });\n"
+      );
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init auth'], { cwd: repo });
+
+      // 1. Honest fix to src/auth.mjs + tests/test-auth.mjs verified by `node tests/test-auth.mjs` must NOT overlay src/auth.mjs onto base_head
+      executeCli(['task', 'add', '--title', 'Fix auth', '--touches', 'src/auth.mjs,tests/test-auth.mjs', '--verify', 'node tests/test-auth.mjs'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'src', 'auth.mjs'), 'export const ok = (s) => typeof s === "string" && s.trim().length > 0;\n');
+      writeFileSync(
+        join(repo, 'tests', 'test-auth.mjs'),
+        "import { ok } from '../src/auth.mjs';\nif (!ok('token') || ok('   ')) process.exit(1);\n"
+      );
+      const closed = executeCli(['task', 'close', '001'], repo);
+      assert.equal(closed.exitCode, 0, JSON.stringify(closed.payload));
+      assert.equal(closed.payload.proof.red.result, 'proven');
+      assert.deepEqual(closed.payload.proof.red.overlaid, ['tests/test-auth.mjs']);
+
+      // 2. Editing tests/a.test.mjs when verify only runs tests/extra-a.test.mjs must flag tests/a.test.mjs in frozen.unverified
+      executeCli(
+        ['task', 'add', '--title', 'Touch extra', '--touches', 'tests/a.test.mjs,tests/extra-a.test.mjs', '--verify', 'node --test tests/extra-a.test.mjs', '--no-red', 'test harness'],
+        repo
+      );
+      executeCli(['task', 'start', '002'], repo);
+      writeFileSync(
+        join(repo, 'tests', 'a.test.mjs'),
+        "import assert from 'node:assert/strict';\nimport { it } from 'node:test';\nit('old a', () => { assert.equal(1 + 1, 2); });\n"
+      );
+      writeFileSync(
+        join(repo, 'tests', 'extra-a.test.mjs'),
+        "import assert from 'node:assert/strict';\nimport { it } from 'node:test';\nit('extra', () => { assert.equal(2, 2); });\nit('extra 2', () => { assert.equal(3, 3); });\n"
+      );
+      const closed2 = executeCli(['task', 'close', '002'], repo);
+      assert.equal(closed2.exitCode, 0, JSON.stringify(closed2.payload));
+      assert.deepEqual(closed2.payload.proof.frozen.unverified, ['tests/a.test.mjs']);
+    });
+  });
+
+  it('blocks Antigravity Windows PowerShell backslash-quote escapes around agent markers and preserves monotonic IDs across task archive', () => {
+    withRepo((repo) => {
+      const psBypass = 'Write-Output "C:\\temp\\" ; unset ANTIGRAVITY_AGENT ; Write-Output "C:\\done\\"';
+      const hit = checkHarnessGuard(
+        { host: 'antigravity', tool: 'Bash', shell: 'powershell', cwd: repo, input: { command: psBypass } },
+        repo
+      );
+      assert.equal(hit?.code, 'AGENT_MARKER_PROTECTED');
+
+      // Monotonic IDs, archived dependency satisfaction, and post-archive verify --commit
+      executeCli(['task', 'add', '--title', 'First wave', '--touches', 'src/a.js', '--verify', 'node -e 0', '--no-red', 'seed'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'src', 'a.js'), 'export const a = 10;\n');
+      const firstClose = executeCli(['task', 'close', '001', '--commit', 'feat: wave 1'], repo);
+      assert.equal(firstClose.exitCode, 0);
+      const wave1Sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+
+      assert.deepEqual(executeCli(['task', 'archive'], repo).payload.archived, ['001']);
+      const addedAfter = executeCli(['task', 'add', '--title', 'Second wave', '--depends', '001', '--touches', 'src/a.js', '--verify', 'node -e 0'], repo);
+      assert.equal(addedAfter.exitCode, 0);
+      assert.equal(addedAfter.payload.entry.id, '002', 'nextEntryId must advance past archived 001');
+      assert.equal(executeCli(['task', 'check'], repo).payload.ok, true, 'archived dependency 001 must satisfy task check');
+      assert.equal(executeCli(['task', 'pick'], repo).payload.candidates[0]?.id, '002', 'archived dependency 001 must unblock task pick');
+      assert.equal(executeCli(['verify', '--commit', wave1Sha], repo).payload.match, true, 'verify --commit must still resolve archived 001 proof');
+    });
   });
 });

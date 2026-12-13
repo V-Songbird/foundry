@@ -177,10 +177,11 @@ describe('hook ergonomics', () => {
         env,
         repo
       );
-      assert.doesNotThrow(() => out && JSON.parse(out));
+      assert.equal(out.trim(), '', 'clean non-verbose PostToolUse should emit no JSON wrapper');
       const status = executeCli(['task', 'status'], repo);
       assert.equal(status.exitCode, 0);
-      assert.match(JSON.stringify(status.payload), /"verified"/, 'the verify[] step must be sealed as verified');
+      assert.equal(status.payload.verification?.all_verified, true, 'the verify[] step must be sealed as verified');
+      assert.equal(status.payload.verification?.steps?.[0]?.status, 'verified');
     });
   });
 

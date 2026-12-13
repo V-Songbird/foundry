@@ -34,7 +34,7 @@ import { checkUnicodeGuard } from '../lib/unicode-guard.mjs';
 
 const CODE_CHECK_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'apply_patch']);
 const HARNESS_RAW_FALLBACK_RE =
-  /\b(?:foundry(?:\.mjs)?\s+(?:allow|require-receipt)|overrides\.jsonl|CLAUDE_PLUGIN_DATA|FOUNDRY_PLUGIN_DATA|PLUGIN_DATA|CLAUDE_PLUGIN_ROOT|FOUNDRY_PLUGIN_ROOT|PLUGIN_ROOT|ROADMAP\.jsonl)\b|(?:^|[/\\'"\s])(?:\.foundry|\.git[/\\](?:hooks|config|info[/\\]exclude|refs[/\\]replace))(?:$|[/\\'"\s])/i;
+  /\b(?:foundry(?:\.mjs)?\s+(?:allow|require-receipt|task\s+(?:correct|update-status))|overrides\.jsonl|CLAUDE_PLUGIN_DATA|FOUNDRY_PLUGIN_DATA|PLUGIN_DATA|CLAUDE_PLUGIN_ROOT|FOUNDRY_PLUGIN_ROOT|PLUGIN_ROOT|CLAUDECODE|ANTIGRAVITY_AGENT|ANTIGRAVITY_CONVERSATION_ID|CODEX_THREAD_ID|CODEX_SANDBOX|ROADMAP\.jsonl|git\s+(?:replace|update-index|config))\b|(?:^|[/\\'"`\s,(])(?:\.foundry(?=$|[/\\'"`\s,)])|\.foundry\.json(?=$|['"`\s,)])|\.git[/\\](?:hooks|config|info[/\\]exclude|refs[/\\]replace)(?=$|[/\\'"`\s,)]))/i;
 
 // A hook can only refuse a whole tool call, so a block on one part of a chained command stops
 // every part. Say so, or the agent assumes the earlier parts ran.

@@ -13,10 +13,11 @@
   },
   "commentSyntax": {
     ".cs": "slash",
-    ".csproj": "none",
-    ".props": "none",
-    ".targets": "none",
-    ".runsettings": "none",
+    ".csproj": "xml",
+    ".props": "xml",
+    ".targets": "xml",
+    ".config": "xml",
+    ".runsettings": "xml",
     ".sln": "hash"
   },
   "classes": [
@@ -205,7 +206,7 @@
         "<\\s*Threshold\\s*>\\s*(?:\\d|[1-4]\\d)\\s*<",
         "friendlyName\\s*=\\s*\"trx\"\\s+enabled\\s*=\\s*\"[Ff]alse\""
       ],
-      "stripComments": false,
+      "stripComments": true,
       "stripStrings": false,
       "perLine": false,
       "fixtures": {

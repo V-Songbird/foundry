@@ -55,6 +55,7 @@ import {
   writeEntries,
 } from '../lib/ledger.mjs';
 import { checkDeletedTests, readProjectCheckSettings } from '../lib/code-checks.mjs';
+import { auditUnusedDeps } from '../lib/dep-gates.mjs';
 
 function makeTempDir(prefix = 'foundry-int-') {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -285,6 +286,32 @@ describe('Single ROADMAP.jsonl ledger, base_head sealing, exit unwrapping, and g
       const clearedDeps = executeCli(['task', 'correct', '--id', '001', '--depends', ''], repo);
       assert.equal(clearedDeps.exitCode, 0);
       assert.deepEqual(clearedDeps.payload.entry.depends_on, []);
+
+      // Discriminating check: even if PostToolUse recorded exit=0, task close runs verify[] live and blocks when the command actually fails
+      executeCli(
+        ['task', 'add', '--id', '099', '--title', 'Live verify gate', '--touches', 'src/allowed.js', '--verify', 'node -e "process.exit(require(\'fs\').existsSync(\'ready.flag\') ? 0 : 1)"', '--no-red', 'gate probe'],
+        repo
+      );
+      executeCli(['task', 'start', '099'], repo);
+      writeFileSync(join(repo, 'src', 'allowed.js'), 'export const allowed = 3;\n');
+      runHook(
+        'post-tool.mjs',
+        'claude',
+        {
+          cwd: repo,
+          session_id: 's-ledger',
+          tool_name: 'Bash',
+          tool_input: { command: 'node -e "process.exit(require(\'fs\').existsSync(\'ready.flag\') ? 0 : 1)"' },
+          tool_response: 'forged green\n[[foundry:exit=0]]\n',
+        },
+        env,
+        repo
+      );
+      assert.equal(evaluateTaskVerification(repo, openTask(repo)).steps[0].status, 'verified');
+      const liveCloseRefused = executeCli(['task', 'close', '099'], repo);
+      assert.equal(liveCloseRefused.exitCode, 1);
+      assert.equal(liveCloseRefused.payload.code, 'VERIFY_FAILED');
+      executeCli(['task', 'update-status', '--id', '099', '--status', 'cancelled'], repo);
     } finally {
       if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
       else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
@@ -2660,7 +2687,9 @@ describe('Test/build runner 1-line PASS summary, failure stack frames, foundry r
       // 2. `foundry run -- node --test fail.test.mjs` preserves non-zero exit code and failure detail
       const failRes = executeCli(['run', '--', 'node', '--test', 'fail.test.mjs'], repo);
       assert.notEqual(failRes.exitCode, 0);
-      assert.match(failRes.rawOutput, /broken case|ERR_ASSERTION|200|401/);
+      assert.match(failRes.rawOutput, /broken case/);
+      assert.match(failRes.rawOutput, /200/);
+      assert.match(failRes.rawOutput, /401/);
 
       // 3. Opt-in PreToolUse rewrite in Claude Code via `.foundry.json` (`wrap_test_runners: true`)
       writeFileSync(join(repo, '.foundry.json'), JSON.stringify({ wrap_test_runners: true }));
@@ -3085,6 +3114,113 @@ describe('task help index and multi-path widen', () => {
       else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
       rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+});
+
+describe('doctor --unused-deps and doctor --sessions behavioral verification', () => {
+  it('classifies confirmed, likely, and toolchain/bin/used dependencies in auditUnusedDeps and doctor --unused-deps', () => {
+    const repo = makeTempDir('foundry-unused-deps-');
+    try {
+      initGitRepo(repo);
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      mkdirSync(join(repo, 'node_modules', 'unused-installed'), { recursive: true });
+      mkdirSync(join(repo, 'node_modules', 'used-pkg'), { recursive: true });
+      mkdirSync(join(repo, 'node_modules', 'cli-tool'), { recursive: true });
+      writeFileSync(join(repo, 'node_modules', 'unused-installed', 'package.json'), JSON.stringify({ name: 'unused-installed', version: '1.0.0' }));
+      writeFileSync(join(repo, 'node_modules', 'used-pkg', 'package.json'), JSON.stringify({ name: 'used-pkg', version: '1.0.0' }));
+      writeFileSync(join(repo, 'node_modules', 'cli-tool', 'package.json'), JSON.stringify({ name: 'cli-tool', version: '1.0.0', bin: { cli: './bin.js' } }));
+
+      writeFileSync(
+        join(repo, 'package.json'),
+        JSON.stringify({
+          name: 'unused-audit-fixture',
+          dependencies: {
+            'used-pkg': '^1.0.0',
+            'unused-installed': '^1.0.0',
+            'cli-tool': '^1.0.0',
+          },
+          devDependencies: {
+            '@types/node': '^22.0.0',
+          },
+        })
+      );
+      writeFileSync(
+        join(repo, 'pyproject.toml'),
+        '[project]\nname = "py-part"\ndependencies = ["pyyaml>=6.0", "orphan-py-pkg>=1.0"]\n'
+      );
+      writeFileSync(join(repo, 'src', 'index.mjs'), "import used from 'used-pkg';\nexport default used;\n");
+      writeFileSync(join(repo, 'src', 'loader.py'), 'import yaml\n');
+
+      const direct = auditUnusedDeps(repo);
+      assert.equal(direct.ok, true);
+      assert.deepEqual(direct.ecosystems, ['node', 'python']);
+      assert.deepEqual(direct.confirmed, [{ ecosystem: 'node', package: 'unused-installed' }]);
+      assert.deepEqual(direct.likely, [{ ecosystem: 'python', package: 'orphan-py-pkg' }]);
+      assert.ok(direct.unknown.some((u) => u.package === 'cli-tool' && u.reason === 'ships-cli-bin'));
+      assert.ok(direct.unknown.some((u) => u.package === '@types/node' && u.reason === 'types/toolchain'));
+
+      const cliDoc = executeCli(['doctor', '--unused-deps', '--json'], repo);
+      assert.equal(cliDoc.exitCode, 0);
+      assert.deepEqual(cliDoc.payload.unused_deps.confirmed, direct.confirmed);
+      assert.deepEqual(cliDoc.payload.unused_deps.likely, direct.likely);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('discovers Antigravity full transcripts, detects truncated reads, and aggregates cross-session repeated commands', () => {
+    const repo = makeTempDir('foundry-sessions-repo-');
+    const agHome = makeTempDir('foundry-sessions-ag-');
+    const prevAg = process.env.ANTIGRAVITY_HOME;
+    process.env.ANTIGRAVITY_HOME = agHome;
+    try {
+      initGitRepo(repo);
+      assert.equal(antigravityHome({ ANTIGRAVITY_HOME: agHome }), agHome);
+
+      for (const [conv, extraReadLines] of [
+        ['conv-alpha', 'Showing lines 1-50 of 200\nconst a = 1;'],
+        ['conv-beta', 'Showing lines 1-81 of 81\nconst full = 1;'],
+      ]) {
+        const logDir = join(agHome, 'brain', conv, '.system_generated', 'logs');
+        mkdirSync(logDir, { recursive: true });
+        writeFileSync(join(logDir, 'transcript.jsonl'), '{"type":"USER_INPUT","content":"compact"}\n');
+        const fullRows = [
+          { type: 'USER_INPUT', content: `Audit ${repo.replace(/\\/g, '/')}` },
+          {
+            type: 'PLANNER_RESPONSE',
+            tool_calls: [
+              { name: 'read_file', args: { Path: join(repo, 'app.js') } },
+              { name: 'run_command', args: { CommandLine: 'node   --test' } },
+            ],
+          },
+          { type: 'GENERIC', content: extraReadLines },
+          { type: 'GENERIC', content: 'Command exited with code 0.\nok' },
+        ];
+        writeFileSync(join(logDir, 'transcript_full.jsonl'), `${fullRows.map((r) => JSON.stringify(r)).join('\n')}\n`);
+      }
+
+      const resolved = resolveAntigravityTranscriptPath(join(agHome, 'brain', 'conv-alpha', '.system_generated', 'logs', 'transcript.jsonl'));
+      assert.ok(resolved?.endsWith('transcript_full.jsonl'), 'must prefer sibling transcript_full.jsonl over compact transcript.jsonl');
+
+      const repeats = findSessionRepeats(repo, { antigravityDir: agHome, minSessions: 2 });
+      assert.equal(repeats.ok, true);
+      assert.equal(repeats.sessions_scanned, 2);
+      assert.deepEqual(repeats.repeated_commands, [{ command: 'node --test', sessions: 2 }]);
+      const alphaReport = repeats.sessions.find((s) => s.sessionId === 'conv-alpha');
+      const betaReport = repeats.sessions.find((s) => s.sessionId === 'conv-beta');
+      assert.equal(alphaReport?.truncatedReads, 1, '1-50 of 200 unranged read must count as truncated');
+      assert.equal(betaReport?.truncatedReads, 0, '1-81 of 81 complete read must not count as truncated');
+
+      const cliSessions = executeCli(['doctor', '--sessions', '--json'], repo);
+      assert.equal(cliSessions.exitCode, 0);
+      assert.equal(cliSessions.payload.sessions.sessions_scanned, 2);
+      assert.deepEqual(cliSessions.payload.sessions.repeated_commands, [{ command: 'node --test', sessions: 2 }]);
+    } finally {
+      if (prevAg === undefined) delete process.env.ANTIGRAVITY_HOME;
+      else process.env.ANTIGRAVITY_HOME = prevAg;
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(agHome, { recursive: true, force: true });
     }
   });
 });
