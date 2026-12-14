@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { executeCli, parseCliArgs } from '../cli/foundry.mjs';
 import { evaluateStopGate } from '../hooks/stop.mjs';
 import {
@@ -2884,12 +2885,80 @@ describe('receipt worktrees, atomic close --commit, one active task per checkout
 describe('flat proof runner, proof concurrency floor, and duration_ms meters', () => {
   const PROOF_RUNNER = join(FOUNDRY_ROOT, 'lib', 'proof-runner.mjs');
 
-  it('proof-runner loads only node: built-ins, so no child cold-loads the ledger module graph', () => {
+  it('proof-runner loads only node: built-ins and spawns commands directly without verify-runner', () => {
     const source = readFileSync(PROOF_RUNNER, 'utf8');
     const specifiers = [...source.matchAll(/^\s*import\s[^;]*?from\s+['"]([^'"]+)['"]/gm)].map((m) => m[1]);
     assert.ok(specifiers.length > 0);
     assert.deepEqual(specifiers.filter((s) => !s.startsWith('node:')), []);
     assert.doesNotMatch(source, /--one/);
+    assert.doesNotMatch(source, /verify-runner\.mjs/);
+    assert.match(source, /detached:\s*!windows/);
+    assert.match(source, /process\.kill\(-child\.pid,/);
+    assert.match(source, /stdio:\s*['"]ignore['"]/);
+  });
+
+  it('cli/foundry.mjs lazy-loads heavy modules only on commands that need them', () => {
+    const cliSrc = readFileSync(join(FOUNDRY_ROOT, 'cli', 'foundry.mjs'), 'utf8');
+    assert.doesNotMatch(
+      cliSrc,
+      /^import [^;]*from '\.\.\/lib\/(?:ledger|doctor|impact|proof|receipt|seal|compressor|stokes\/sigma)\.mjs'/m
+    );
+    const traceDir = makeTempDir('foundry-cli-lazy-');
+    try {
+      const preloadPath = join(traceDir, 'trace.mjs');
+      writeFileSync(
+        preloadPath,
+        [
+          "import fs from 'node:fs';",
+          "import module from 'node:module';",
+          'const modLog = process.env.FOUNDRY_MOD_LOG;',
+          'module.registerHooks({',
+          '  load(url, ctx, next) {',
+          '    if (modLog) fs.appendFileSync(modLog, url + "\\n");',
+          '    return next(url, ctx);',
+          '  },',
+          '});',
+        ].join('\n')
+      );
+      const preloadUrl = pathToFileURL(preloadPath).href;
+      const runTracedCli = (args, label) => {
+        const modLog = join(traceDir, `${label}.mods.log`);
+        const res = spawnSync(process.execPath, ['--import', preloadUrl, join(FOUNDRY_ROOT, 'cli', 'foundry.mjs'), ...args], {
+          cwd: FOUNDRY_ROOT,
+          env: { ...process.env, FOUNDRY_MOD_LOG: modLog },
+          encoding: 'utf8',
+        });
+        assert.equal(res.status, 0, `${label}: ${res.stderr}`);
+        const mods = new Set(
+          readFileSync(modLog, 'utf8')
+            .split(/\r?\n/)
+            .filter(Boolean)
+            .map((u) => u.replace(/\\/g, '/').split('/').pop())
+        );
+        return { payload: JSON.parse(res.stdout), mods };
+      };
+
+      const helpRun = runTracedCli(['--help', '--json'], 'help');
+      assert.equal(helpRun.payload.ok, true);
+      for (const heavy of ['ledger.mjs', 'doctor.mjs', 'receipt.mjs', 'seal.mjs', 'proof.mjs', 'impact.mjs', 'compressor.mjs', 'sigma.mjs']) {
+        assert.equal(helpRun.mods.has(heavy), false, `--help must not load ${heavy}: ${[...helpRun.mods]}`);
+      }
+
+      const impactRun = runTracedCli(['impact', 'lib/host-adapter.mjs', '--json'], 'impact');
+      assert.equal(impactRun.payload.ok, true);
+      assert.equal(impactRun.mods.has('impact.mjs'), true);
+      assert.equal(impactRun.mods.has('ledger.mjs'), false);
+      assert.equal(impactRun.mods.has('doctor.mjs'), false);
+
+      const cmdRun = runTracedCli(['run', '--json', '--', 'node', '-e', 'process.exit(0)'], 'run');
+      assert.equal(cmdRun.payload.ok, true);
+      assert.equal(cmdRun.mods.has('compressor.mjs'), true);
+      assert.equal(cmdRun.mods.has('ledger.mjs'), false);
+      assert.equal(cmdRun.mods.has('doctor.mjs'), false);
+      assert.equal(cmdRun.mods.has('proof.mjs'), false);
+    } finally {
+      rmSync(traceDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
   });
 
   it('proof-runner runs jobs at once: in order, false at the first failure, null at a timeout, never with NODE_TEST_CONTEXT', () => {

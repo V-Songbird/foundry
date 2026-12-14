@@ -4,11 +4,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { executeCli } from '../cli/foundry.mjs';
-import { checkLiveScope } from '../lib/code-checks.mjs';
+import { AGENT_MARKERS as CODE_CHECK_AGENT_MARKERS, checkLiveScope } from '../lib/code-checks.mjs';
 import { removeSessionSidecars } from '../lib/compressor.mjs';
 import { checkFoundryPackage } from '../lib/doctor-hooks.mjs';
-import { FOUNDRY_CLI, FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
+import { AGENT_MARKERS as HOST_AGENT_MARKERS, FOUNDRY_CLI, FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
 import { closeInFlight, evaluateLoopMeter as evaluateLoopMeterFromLedger, markCloseInFlight, recordVerificationRun as recordVerificationRunFromLedger, treeState } from '../lib/ledger.mjs';
 import {
   clearTaskProof,
@@ -155,6 +156,87 @@ describe('hook ergonomics', () => {
     const at = (needle) => stop.indexOf(needle);
     assert.ok(at("await import('../lib/ledger.mjs')") > at('isAskingUserQuestion(host, event)'), 'ledger loads after the question filter');
     assert.ok(at("await import('../lib/code-checks.mjs')") > at('isAskingUserQuestion(host, event)'), 'code-checks loads after the question filter');
+  });
+
+  it('receipt-format decouples from code-checks and PreCompact lazy-loads compressor, roadmap-reader, ledger, and impact', () => {
+    const receiptFormatSrc = readFileSync(join(FOUNDRY_ROOT, 'lib', 'receipt-format.mjs'), 'utf8');
+    assert.doesNotMatch(receiptFormatSrc, /code-checks\.mjs/);
+    assert.match(receiptFormatSrc, /from '\.\/host-adapter\.mjs'/);
+    assert.deepEqual(HOST_AGENT_MARKERS, CODE_CHECK_AGENT_MARKERS);
+
+    const preCompactSrc = readFileSync(join(FOUNDRY_ROOT, 'hooks', 'pre-compact.mjs'), 'utf8');
+    assert.doesNotMatch(preCompactSrc, /^import [^;]*from '\.\.\/lib\/(?:ledger|impact|compressor|roadmap-reader)\.mjs'/m);
+    assert.match(preCompactSrc, /import\('\.\.\/lib\/ledger\.mjs'\)/);
+    assert.match(preCompactSrc, /import\('\.\.\/lib\/impact\.mjs'\)/);
+
+    const traceDir = makeTempDir('foundry-precompact-trace-');
+    const idleRepo = makeTempDir('foundry-precompact-idle-');
+    try {
+      const preloadPath = join(traceDir, 'trace.mjs');
+      writeFileSync(
+        preloadPath,
+        [
+          "import fs from 'node:fs';",
+          "import module from 'node:module';",
+          'const modLog = process.env.FOUNDRY_MOD_LOG;',
+          'module.registerHooks({',
+          '  load(url, ctx, next) {',
+          '    if (modLog) fs.appendFileSync(modLog, url + "\\n");',
+          '    return next(url, ctx);',
+          '  },',
+          '});',
+        ].join('\n')
+      );
+      const preloadUrl = pathToFileURL(preloadPath).href;
+      const runTraced = (args, stdin, label, extraEnv = {}) => {
+        const modLog = join(traceDir, `${label}.mods.log`);
+        const res = spawnSync(process.execPath, ['--import', preloadUrl, ...args], {
+          cwd: idleRepo,
+          env: { ...process.env, FOUNDRY_MOD_LOG: modLog, ...extraEnv },
+          encoding: 'utf8',
+          input: stdin,
+        });
+        assert.equal(res.status, 0, `${label}: ${res.stderr}`);
+        const mods = readFileSync(modLog, 'utf8')
+          .split(/\r?\n/)
+          .filter(Boolean)
+          .map((u) => u.replace(/\\/g, '/').split('/').pop());
+        return { stdout: res.stdout, mods };
+      };
+
+      const rf = runTraced(['--input-type=module', '-e', `import ${JSON.stringify(pathToFileURL(join(FOUNDRY_ROOT, 'lib', 'receipt-format.mjs')).href)}`], '', 'rf');
+      assert.equal(rf.mods.includes('code-checks.mjs'), false, JSON.stringify(rf.mods));
+      assert.equal(rf.mods.includes('host-adapter.mjs'), true, JSON.stringify(rf.mods));
+
+      const disabled = runTraced([join(FOUNDRY_ROOT, 'hooks', 'pre-compact.mjs'), 'claude'], JSON.stringify({ cwd: idleRepo, session_id: 's-dis' }), 'disabled', {
+        FOUNDRY_DISABLE: '1',
+      });
+      assert.equal(disabled.stdout, '');
+      assert.equal(
+        disabled.mods.some((m) => /^(?:compressor|roadmap-reader|ledger|impact|code-checks)\.mjs$/.test(m)),
+        false,
+        JSON.stringify(disabled.mods)
+      );
+
+      const idle = runTraced([join(FOUNDRY_ROOT, 'hooks', 'pre-compact.mjs'), 'claude'], JSON.stringify({ cwd: idleRepo, session_id: 's-idle' }), 'idle');
+      assert.match(idle.stdout, /\[KERNEL:COMPACT\]/);
+      assert.equal(idle.mods.some((m) => /^(?:ledger|impact|code-checks)\.mjs$/.test(m)), false, JSON.stringify(idle.mods));
+
+      withActiveTask(({ repo, env }) => {
+        const active = runTraced([join(FOUNDRY_ROOT, 'hooks', 'pre-compact.mjs'), 'claude'], JSON.stringify({ cwd: repo, session_id: 's-active' }), 'active', env);
+        assert.match(active.stdout, /Active Foundry task \[001\]: Touch app/);
+        assert.equal(active.mods.includes('ledger.mjs'), true, JSON.stringify(active.mods));
+        const noOutlines = runTraced([join(FOUNDRY_ROOT, 'hooks', 'pre-compact.mjs'), 'claude'], JSON.stringify({ cwd: repo, session_id: 's-no-outlines' }), 'active-no-outlines', {
+          ...env,
+          FOUNDRY_SCOPE_OUTLINES: '0',
+        });
+        assert.match(noOutlines.stdout, /Active Foundry task \[001\]: Touch app/);
+        assert.match(noOutlines.stdout, /Proof: no-red \(fixture\) at close/);
+      });
+    } finally {
+      rmSync(traceDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(idleRepo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
   });
 
   it('checkLiveScope reads the treeState it is handed and reaches the same verdict as its own git calls', () => {

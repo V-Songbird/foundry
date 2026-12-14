@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
-  AGENT_MARKERS,
   ALL_FLAG_NAMES,
   checkLiveScope,
   collectOverridesForAudit,
@@ -25,44 +25,28 @@ import {
   TASK_SCHEMAS,
   untouchedPreexisting,
 } from '../lib/code-checks.mjs';
-import { compressText } from '../lib/compressor.mjs';
-import { computeImpact, computeImpactMap, runDoctor } from '../lib/doctor.mjs';
-import { FOUNDRY_CLI, FOUNDRY_ROOT, foundryIdentity, resolveProjectRoot } from '../lib/host-adapter.mjs';
-import {
-  activeStokesManifestFiles,
-  codedError,
-  configureAcceptanceSeal,
-  configureRepoSeal,
-  configureStokesSeal,
-  evaluateBaselineVerification,
-  evaluateTaskVerification,
-  formatOpenTaskEntry,
-  listRepoSeal,
-  normalizeStokesManifestList,
-  openTask,
-  parsePositiveIntFlag,
-  readEntries,
-  resolveLedgerRoot,
-  resolveTaskTargetRoot,
-  resolveVerifyTimeoutMs,
-  runAdhocCommit,
-  runDiffMutationProof,
-  runTaskCommand,
-  spawnShellBounded,
-  splitVerifySteps,
-  TASK_ALIASES,
-  TASK_HELP,
-  TASK_SUBCOMMANDS,
-  treeState,
-  verifyCommit,
-  verifyCommitRange,
-  verifyRepoSeal,
-  verifyStokesManifests,
-} from '../lib/ledger.mjs';
-import { verifyAcceptanceOracleRed } from '../lib/proof.mjs';
+import { AGENT_MARKERS, FOUNDRY_CLI, FOUNDRY_ROOT, foundryIdentity, resolveLedgerRoot, resolveProjectRoot } from '../lib/host-adapter.mjs';
 import { formatCliOutput, resolveHeartbeatOptions, resolveOutputFormat, startProgressHeartbeat } from '../lib/receipt-format.mjs';
-import { roadmapHasCorruptLines } from '../lib/roadmap-reader.mjs';
-import { SIGMA_SEAL_SCHEMA, stripStokesEnv } from '../lib/stokes/sigma.mjs';
+import { openTask, readEntries, roadmapHasCorruptLines, splitVerifySteps } from '../lib/roadmap-reader.mjs';
+
+const TASK_ALIASES = { get: 'show', finish: 'close', 'next-candidates': 'pick', doctor: 'check' };
+const requireModule = createRequire(import.meta.url);
+let _compressor;
+let _doctor;
+let _impact;
+let _ledger;
+let _proof;
+let _receipt;
+let _seal;
+let _sigma;
+const loadCompressor = () => (_compressor ??= requireModule('../lib/compressor.mjs'));
+const loadDoctor = () => (_doctor ??= requireModule('../lib/doctor.mjs'));
+const loadImpact = () => (_impact ??= requireModule('../lib/impact.mjs'));
+const loadLedger = () => (_ledger ??= requireModule('../lib/ledger.mjs'));
+const loadProof = () => (_proof ??= requireModule('../lib/proof.mjs'));
+const loadReceipt = () => (_receipt ??= requireModule('../lib/receipt.mjs'));
+const loadSeal = () => (_seal ??= requireModule('../lib/seal.mjs'));
+const loadSigma = () => (_sigma ??= requireModule('../lib/stokes/sigma.mjs'));
 
 const GLOBAL_FLAGS = {
   repo: 'repository root (default: from --cwd or the current folder)',
@@ -244,7 +228,7 @@ export function parseCliArgs(argv) {
   const isKnownCmd = Boolean(
     cmd &&
       (cmd === 'help' ||
-        (cmd === 'task' && sub && Object.hasOwn(TASK_HELP, TASK_ALIASES[sub] ?? sub)) ||
+        (cmd === 'task' && sub && Object.hasOwn(TASK_SCHEMAS, TASK_ALIASES[sub] ?? sub)) ||
         (cmd === 'stokes' && sub && Object.hasOwn(STOKES_HELP, sub)) ||
         (cmd !== 'task' && cmd !== 'stokes' && Object.hasOwn(COMMAND_HELP, cmd)))
   );
@@ -376,6 +360,25 @@ class UsageError extends Error {
     super(message);
     this.code = 'USAGE_ERROR';
   }
+}
+
+function codedError(code, message, details = {}) {
+  const err = new Error(message);
+  err.code = code;
+  if (Object.keys(details).length) err.details = details;
+  return err;
+}
+
+function parsePositiveIntFlag(flagName, rawValue) {
+  if (typeof rawValue === 'number' && Number.isSafeInteger(rawValue) && rawValue >= 1) return rawValue;
+  if (typeof rawValue === 'string') {
+    const trimmed = rawValue.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (Number.isSafeInteger(n) && n >= 1) return n;
+    }
+  }
+  throw new UsageError(`${flagName} needs a whole number of at least 1, got ${JSON.stringify(rawValue)}`);
 }
 
 function requireNonEmptyStringFlag(flags, key, label, hint = `<${key}>`) {
@@ -526,6 +529,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
       const target = rest[0];
       if (target === 'task') {
         rejectExtraPositionals(rest, 'foundry help task', 2);
+        const { TASK_HELP, TASK_SUBCOMMANDS } = loadLedger();
         const helpSub = rest[1];
         if (!helpSub) {
           const subcommands = Object.fromEntries(Object.entries(TASK_HELP).map(([name, row]) => [name, row.usage]));
@@ -576,9 +580,10 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
   // A --help taken as the value of a text flag (--notes --help) is that value, not a help request.
   const wantsHelp = flags.help === true || flags.h === true;
   const sub = cmd === 'task' || cmd === 'stokes' ? rest[0] : undefined;
-  const taskRow = cmd === 'task' && sub ? TASK_HELP[TASK_ALIASES[sub] ?? sub] : undefined;
   const stokesRow = cmd === 'stokes' && sub ? STOKES_HELP[sub] : undefined;
   if (cmd === 'task') {
+    const { TASK_HELP, TASK_SUBCOMMANDS } = loadLedger();
+    const taskRow = sub ? TASK_HELP[TASK_ALIASES[sub] ?? sub] : undefined;
     if (!sub) {
       rejectUnknownFlags(flags, 'task', { flags: {} });
       if (wantsHelp) {
@@ -638,7 +643,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
     const started = Date.now();
     let payload;
     try {
-      payload = runTaskCommand(sub, taskFlags, root);
+      payload = loadLedger().runTaskCommand(sub, taskFlags, root);
       if (hb) hb.done(payload?.ok === false ? (payload.code || 'failed') : 'ok');
     } catch (err) {
       if (hb) hb.done(err?.code || 'error');
@@ -704,7 +709,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
     const started = Date.now();
     let payload;
     try {
-      payload = runAdhocCommit(root, {
+      payload = loadReceipt().runAdhocCommit(root, {
         message: typeof flags.message === 'string' ? flags.message : (rest[0] ?? ''),
         verify: typeof flags.verify === 'string' ? flags.verify : null,
         base: typeof flags.base === 'string' && flags.base.trim() ? flags.base.trim() : 'HEAD',
@@ -713,7 +718,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
         mutate: Boolean(flags.mutate),
         inPlace: Boolean(flags['in-place']),
         strict: Boolean(flags.strict),
-        timeoutMs: resolveVerifyTimeoutMs(flags['timeout-ms']),
+        timeoutMs: loadProof().resolveVerifyTimeoutMs(flags['timeout-ms']),
         changedBehaviour: typeof flags['changed-behaviour'] === 'string' ? flags['changed-behaviour'].trim() : '',
         noRed: typeof flags['no-red'] === 'string' ? flags['no-red'].trim() : null,
         dryRun: Boolean(flags['dry-run']),
@@ -826,7 +831,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
     requireNonEmptyStringFlag(flags, 'contract', 'foundry seal', '"<dsl>"');
     requireNonEmptyStringFlag(flags, 'verify', 'foundry seal', '"<cmd>"');
     requireNonEmptyStringFlag(flags, 'base', 'foundry seal', '<ref>');
-    if (flags['timeout-ms'] !== undefined) resolveVerifyTimeoutMs(flags['timeout-ms']);
+    if (flags['timeout-ms'] !== undefined) loadProof().resolveVerifyTimeoutMs(flags['timeout-ms']);
     const modeCount = [flags.list, flags.check, flags.clear, flags.stokes !== undefined, flags.accept !== undefined].filter(Boolean).length;
     if (modeCount > 1) {
       throw new UsageError('foundry seal accepts at most one of --list, --check, --clear, --stokes, or --accept.');
@@ -855,15 +860,15 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
       throw new UsageError('foundry seal --verify/--base/--timeout-ms/--in-place require --accept.');
     }
     if (flags.list) {
-      return { exitCode: 0, format, meta: { cmd }, payload: listRepoSeal(root) };
+      return { exitCode: 0, format, meta: { cmd }, payload: loadSeal().listRepoSeal(root) };
     }
     if (flags.check) {
       const active = openTask(root);
-      const res = verifyRepoSeal(root, { taskId: active?.id ?? null, consumeOverrides: false, directCheck: true });
+      const res = loadSeal().verifyRepoSeal(root, { taskId: active?.id ?? null, consumeOverrides: false, directCheck: true });
       return { exitCode: res.ok ? 0 : 1, format, meta: { cmd }, payload: res };
     }
     if (flags.clear) {
-      return { exitCode: 0, format, meta: { cmd }, payload: configureRepoSeal(root, { clear: true }) };
+      return { exitCode: 0, format, meta: { cmd }, payload: loadSeal().configureRepoSeal(root, { clear: true }) };
     }
     if (flags.stokes !== undefined) {
       rejectExtraPositionals(
@@ -874,6 +879,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
       if (flags.accept !== undefined || flags.clear) {
         throw new UsageError('Cannot combine foundry seal --stokes with --accept or --clear.');
       }
+      const { SIGMA_SEAL_SCHEMA } = loadSigma();
       const active = openTask(root);
       const inlineContract =
         typeof flags.contract === 'string' && flags.contract.trim()
@@ -913,7 +919,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
             ? resolve(effectiveCwd, rawIn)
             : rawIn
           : null;
-      const sealed = configureStokesSeal(root, {
+      const sealed = loadSeal().configureStokesSeal(root, {
         contract: inlineContract,
         inputFile: normalizedIn,
         out: normalizedOut,
@@ -960,6 +966,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
       if (!steps.length) {
         throw new UsageError('foundry seal --accept requires an active task with verify[] or --verify "<cmd>"');
       }
+      const { resolveVerifyTimeoutMs, verifyAcceptanceOracleRed } = loadProof();
       const redCheck = verifyAcceptanceOracleRed(root, {
         files: acceptFiles,
         baseRef,
@@ -970,7 +977,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
       if (!redCheck.ok) {
         return { exitCode: 1, format, meta: { cmd }, payload: redCheck };
       }
-      const sealed = configureAcceptanceSeal(root, {
+      const sealed = loadSeal().configureAcceptanceSeal(root, {
         files: acceptFiles,
         taskId: active?.id ?? null,
         baseHead: redCheck.base_head,
@@ -984,7 +991,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
       .map((s) => s.trim())
       .filter(Boolean);
     const active = openTask(root);
-    return { exitCode: 0, format, meta: { cmd }, payload: configureRepoSeal(root, { globs, taskId: active?.id ?? null }) };
+    return { exitCode: 0, format, meta: { cmd }, payload: loadSeal().configureRepoSeal(root, { globs, taskId: active?.id ?? null }) };
   }
 
   if (cmd === 'stokes') {
@@ -1017,7 +1024,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
             ? resolve(effectiveCwd, rawIn)
             : rawIn
           : null;
-      const sealed = configureStokesSeal(root, {
+      const sealed = loadSeal().configureStokesSeal(root, {
         contract: inlineContract,
         inputFile: normalizedIn,
         out: normalizedOut,
@@ -1035,6 +1042,8 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
       if (flags.manifest === true) {
         throw new UsageError('foundry stokes verify --manifest requires path(s): --manifest <path>[,<path>]');
       }
+      const { activeStokesManifestFiles, verifyRepoSeal } = loadSeal();
+      const { normalizeStokesManifestList, verifyStokesManifests } = loadReceipt();
       const active = openTask(root);
       const explicitManifests = [
         ...(typeof flags.manifest === 'string' ? flags.manifest.split(',') : []),
@@ -1068,7 +1077,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
         }
       }
       const maxSamples = flags.samples !== undefined ? parsePositiveIntFlag('--samples', flags.samples) : 8;
-      const timeoutMs = resolveVerifyTimeoutMs(flags['timeout-ms']);
+      const timeoutMs = loadProof().resolveVerifyTimeoutMs(flags['timeout-ms']);
       const baseRef = typeof flags.base === 'string' && flags.base.trim() ? flags.base.trim() : (active?.base_head || 'HEAD');
       const hb = startProgressHeartbeat(`stokes verify`, { ...hbOpts, useWorker: true });
       const started = Date.now();
@@ -1134,7 +1143,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
     if (flags['link-dir'] !== undefined && (flags['link-dir'] === true || !String(flags['link-dir']).trim())) {
       throw new UsageError('foundry doctor --link-dir requires a directory path: --link-dir <dir>');
     }
-    const payload = runDoctor(root, {
+    const payload = loadDoctor().runDoctor(root, {
       hooks: Boolean(flags.hooks),
       refs: Boolean(flags.refs),
       unusedDeps: Boolean(flags['unused-deps']),
@@ -1202,10 +1211,10 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
     const started = Date.now();
     let payload;
     try {
-      payload = verifyCommit(root, {
+      payload = loadLedger().verifyCommit(root, {
         commit: flags.commit.trim(),
         commands: flags.verify ?? flags.cmd,
-        timeoutMs: resolveVerifyTimeoutMs(flags['timeout-ms']),
+        timeoutMs: loadProof().resolveVerifyTimeoutMs(flags['timeout-ms']),
         stokes: typeof flags.stokes === 'string' ? flags.stokes : null,
         stokesAncestor: flags['stokes-ancestor'] ?? false,
         env: options.env ?? process.env,
@@ -1229,10 +1238,10 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
     const started = Date.now();
     let payload;
     try {
-      payload = verifyCommitRange(root, {
+      payload = loadLedger().verifyCommitRange(root, {
         range: flags.range.trim(),
         commands: flags.verify ?? flags.cmd,
-        timeoutMs: resolveVerifyTimeoutMs(flags['timeout-ms']),
+        timeoutMs: loadProof().resolveVerifyTimeoutMs(flags['timeout-ms']),
         attestSquash: Boolean(flags['attest-squash']),
         stokes: typeof flags.stokes === 'string' ? flags.stokes : null,
         stokesAncestor: flags['stokes-ancestor'] ?? false,
@@ -1253,19 +1262,22 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
     const started = Date.now();
     const ledgerRoot = resolveLedgerRoot(root);
     const requestedId = String(flags.id ?? rest[0] ?? '').trim();
+    const ledger = requestedId ? loadLedger() : null;
     let task;
     if (requestedId) {
       const rawEntry = readEntries(ledgerRoot).find((e) => String(e.id) === requestedId);
       if (!rawEntry) throw codedError('ENTRY_NOT_FOUND', `Entry ${requestedId} not found in ROADMAP.jsonl`, { id: requestedId });
-      task = formatOpenTaskEntry(rawEntry);
+      task = ledger.formatOpenTaskEntry(rawEntry);
     } else {
       task = openTask(root);
     }
 
     let targetRoot = root;
+    let activeLedger = ledger;
     if (task) {
+      activeLedger ??= loadLedger();
       try {
-        targetRoot = resolveTaskTargetRoot(ledgerRoot, task, root);
+        targetRoot = activeLedger.resolveTaskTargetRoot(ledgerRoot, task, root);
       } catch (err) {
         if (err?.code === 'WORKTREE_MISSING') {
           return {
@@ -1285,7 +1297,10 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
     }
 
     const baseRef = String(flags.base || task?.base_head || 'HEAD');
-    const timeoutMs = resolveVerifyTimeoutMs(flags['timeout-ms']);
+    const timeoutMs =
+      flags['timeout-ms'] !== undefined || flags.baseline || flags.mutate || (typeof flags.stokes === 'string' && flags.stokes.trim())
+        ? loadProof().resolveVerifyTimeoutMs(flags['timeout-ms'])
+        : undefined;
     const hb = startProgressHeartbeat(`verify${task ? ` ${task.id}` : ''}`, {
       ...hbOpts,
       useWorker: Boolean(flags.baseline || flags.mutate),
@@ -1299,10 +1314,10 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
     try {
       code = liveCodeChecks({ root: targetRoot, baseRef, taskId: task?.id ?? null });
       scope = task ? checkLiveScope({ root: targetRoot, task }) : { fires: false };
-      verification = task ? evaluateTaskVerification(targetRoot, task) : null;
+      verification = task ? activeLedger.evaluateTaskVerification(targetRoot, task) : null;
       if (flags.baseline) {
         hb.step(`running baseline on ${baseRef.slice(0, 12)}...`);
-        baseline = evaluateBaselineVerification(targetRoot, {
+        baseline = loadProof().evaluateBaselineVerification(targetRoot, {
           baseRef,
           commands: flags.cmd ?? flags.verify ? splitVerifySteps(flags.cmd ?? flags.verify) : (task?.verify ?? []),
           timeoutMs,
@@ -1316,6 +1331,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
           throw new UsageError('foundry verify --mutate requires an active task with verify[] or --verify "<cmd>"');
         }
         hb.step('running diff mutation proof...');
+        const { runDiffMutationProof, treeState } = loadProof();
         const fullState = treeState(targetRoot, baseRef);
         const left = task ? untouchedPreexisting(targetRoot, task) : new Set();
         const changedFiles = left.size ? fullState.changedFiles.filter((rel) => !left.has(rel)) : fullState.changedFiles;
@@ -1330,6 +1346,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
       }
       if (typeof flags.stokes === 'string' && flags.stokes.trim()) {
         hb.step('running Stokes physical verification...');
+        const { normalizeStokesManifestList, verifyStokesManifests } = loadReceipt();
         stokesLive = verifyStokesManifests(targetRoot, {
           manifests: normalizeStokesManifestList(flags.stokes),
           timeoutMs,
@@ -1393,14 +1410,14 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
     const targetCwd = flags.repo && !flags.cwd ? root : effectiveCwd;
     const maxFiles = flags.limit !== undefined ? parsePositiveIntFlag('--limit', flags.limit) : undefined;
     if (flags.map) {
-      const payload = computeImpactMap(root, targets, {
+      const payload = loadImpact().computeImpactMap(root, targets, {
         cwd: targetCwd,
         ...(maxFiles ? { maxFiles } : {}),
       });
       return { exitCode: payload.ok === false ? 1 : 0, format, meta: { cmd }, payload };
     }
     if (!targets.length) throw new UsageError('foundry impact requires <files> (or --map [files|globs])');
-    const payload = computeImpact(root, targets, { cwd: targetCwd });
+    const payload = loadImpact().computeImpact(root, targets, { cwd: targetCwd });
     return { exitCode: payload.ok === false ? 1 : 0, format, meta: { cmd }, payload };
   }
 
@@ -1410,8 +1427,8 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
       rest.length === 1
         ? rest[0]
         : rest.map((arg) => (/\s/.test(arg) && !/^["'].*["']$/.test(arg) ? JSON.stringify(arg) : arg)).join(' ');
-    const timeoutMs = flags['timeout-ms'] === undefined ? null : resolveVerifyTimeoutMs(flags['timeout-ms']);
-    const env = stripStokesEnv(options.env ?? process.env);
+    const timeoutMs = flags['timeout-ms'] === undefined ? null : loadProof().resolveVerifyTimeoutMs(flags['timeout-ms']);
+    const env = loadSigma().stripStokesEnv(options.env ?? process.env);
     delete env.NODE_TEST_CONTEXT;
     const started = Date.now();
     const res =
@@ -1425,7 +1442,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
             maxBuffer: 16 * 1024 * 1024,
             stdio: ['ignore', 'pipe', 'pipe'],
           })
-        : spawnShellBounded(cmdString, effectiveCwd, timeoutMs, env);
+        : loadProof().spawnShellBounded(cmdString, effectiveCwd, timeoutMs, env);
     const durationMs = Date.now() - started;
     const timedOut = res.error?.code === 'ETIMEDOUT';
     const exitCode = typeof res.status === 'number' ? res.status : timedOut ? 124 : 1;
@@ -1437,7 +1454,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
     const combined = parts.join('\n');
     const sessionId =
       process.env.FOUNDRY_SESSION_ID || process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || 'cli-run';
-    const rawOutput = compressText(combined, { command: cmdString, exitCode, sessionId });
+    const rawOutput = loadCompressor().compressText(combined, { command: cmdString, exitCode, sessionId });
     if (flags.json || flags.format !== undefined) {
       return {
         exitCode,

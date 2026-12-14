@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { buildPrecompactSummary } from '../lib/compressor.mjs';
 import {
   detectHost,
   isFoundryDisabled,
@@ -8,11 +7,9 @@ import {
   sessionIdOf,
   settingOff,
 } from '../lib/host-adapter.mjs';
-import { formatScopeOutlineBlock } from '../lib/impact.mjs';
-import { evaluateTaskVerification, openTask } from '../lib/ledger.mjs';
-import { formatActiveTaskContext } from '../lib/roadmap-reader.mjs';
 
-function main() {
+// compressor.mjs, roadmap-reader.mjs, ledger.mjs, and impact.mjs stay off cold paths when disabled or idle.
+async function main() {
   const event = readStdinJson();
   const host = detectHost(process.argv[2], event);
   try {
@@ -22,14 +19,24 @@ function main() {
       return;
     }
 
+    const [{ buildPrecompactSummary }, { formatActiveTaskContext, openTask }] = await Promise.all([
+      import('../lib/compressor.mjs'),
+      import('../lib/roadmap-reader.mjs'),
+    ]);
+
     let activeTaskSummary = '';
     const task = openTask(root);
     if (task) {
+      const needsOutlines = !settingOff('SCOPE_OUTLINES');
+      const [{ evaluateTaskVerification }, impactMod] = await Promise.all([
+        import('../lib/ledger.mjs'),
+        needsOutlines ? import('../lib/impact.mjs') : Promise.resolve(null),
+      ]);
       const evaluated = evaluateTaskVerification(root, task);
       const extra = [];
-      if (!settingOff('SCOPE_OUTLINES')) {
+      if (impactMod) {
         try {
-          extra.push(formatScopeOutlineBlock(root, task.planned_touches));
+          extra.push(impactMod.formatScopeOutlineBlock(root, task.planned_touches));
         } catch {
           /* best-effort scope outline */
         }
@@ -55,4 +62,4 @@ function main() {
   }
 }
 
-main();
+await main();
