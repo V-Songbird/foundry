@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { executeCli } from '../cli/foundry.mjs';
+import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
+import { buildVerifyEnv, spawnShellBounded } from '../lib/proof.mjs';
 
 function withPolyglotRepo(fn) {
   const repo = mkdtempSync(join(tmpdir(), 'foundry-poly-'));
@@ -152,5 +154,136 @@ describe('polyglot 6-ecosystem proof worktree caches and --in-place atomic verif
       assert.equal(readFileSync(join(repo, 'packages', 'pkg-a', 'src', 'calc.mjs'), 'utf8'), 'export const scale = 9;\n');
       assert.equal(readFileSync(join(repo, 'calc.test.mjs'), 'utf8'), realTest);
     });
+  });
+
+  it('propagates per-worktree .venv/node_modules PATH and VIRTUAL_ENV into parallel proof-runner jobs and deduplicates env keys', () => {
+    withPolyglotRepo((repo) => {
+      const win = process.platform === 'win32';
+      const venvBinDir = join(repo, '.venv', win ? 'Scripts' : 'bin');
+      const nmBinDir = join(repo, 'node_modules', '.bin');
+      mkdirSync(venvBinDir, { recursive: true });
+      mkdirSync(nmBinDir, { recursive: true });
+
+      const venvTool = join(venvBinDir, win ? 'foundry-poly-venv.cmd' : 'foundry-poly-venv');
+      const nmTool = join(nmBinDir, win ? 'foundry-poly-nm.cmd' : 'foundry-poly-nm');
+      if (win) {
+        writeFileSync(venvTool, '@echo off\r\nif not defined VIRTUAL_ENV exit /b 21\r\nnode check.mjs\r\n');
+        writeFileSync(nmTool, '@echo off\r\nexit /b 0\r\n');
+      } else {
+        writeFileSync(venvTool, '#!/bin/sh\n[ -n "$VIRTUAL_ENV" ] || exit 21\nexec node check.mjs\n');
+        writeFileSync(nmTool, '#!/bin/sh\nexit 0\n');
+        chmodSync(venvTool, 0o755);
+        chmodSync(nmTool, 0o755);
+      }
+
+      // 1. Unit check: buildVerifyEnv strips NODE_TEST_CONTEXT, prepends local bins, deduplicates Path/PATH, sets VIRTUAL_ENV
+      const built = buildVerifyEnv(repo, {
+        NODE_TEST_CONTEXT: 'nested',
+        Path: `${venvBinDir}${win ? ';' : ':'}/usr/bin`,
+        PATH: `/bin`,
+      });
+      assert.equal(built.NODE_TEST_CONTEXT, undefined);
+      assert.equal(built.VIRTUAL_ENV, join(repo, '.venv'));
+      const pathKeys = Object.keys(built).filter((k) => k.toLowerCase() === 'path');
+      assert.equal(pathKeys.length, 1, 'must collapse duplicate case-variant PATH keys');
+      const parts = built[pathKeys[0]].split(win ? ';' : ':');
+      assert.equal(parts[0], venvBinDir);
+      assert.equal(parts[1], nmBinDir);
+      assert.equal(parts.filter((p) => (win ? p.toLowerCase() === venvBinDir.toLowerCase() : p === venvBinDir)).length, 1);
+
+      // 2. End-to-end parallel task close (FOUNDRY_PROOF_JOBS=2) invoking venv & node_modules/.bin shims by bare name
+      const prevJobs = process.env.FOUNDRY_PROOF_JOBS;
+      process.env.FOUNDRY_PROOF_JOBS = '2';
+      try {
+        executeCli(
+          [
+            'task',
+            'add',
+            '--title',
+            'Parallel env resolution',
+            '--touches',
+            'packages/pkg-a/src/calc.mjs,calc.test.mjs',
+            '--verify',
+            'foundry-poly-nm && foundry-poly-venv',
+          ],
+          repo
+        );
+        executeCli(['task', 'start', '001'], repo);
+        writeFileSync(join(repo, 'packages', 'pkg-a', 'src', 'calc.mjs'), 'export const scale = 11;\n');
+        writeFileSync(
+          join(repo, 'calc.test.mjs'),
+          "import { scale } from './packages/pkg-a/src/calc.mjs';\nif (scale !== 11) process.exit(1);\n"
+        );
+
+        const closed = executeCli(['task', 'close', '001'], repo);
+        assert.equal(closed.exitCode, 0, JSON.stringify(closed.payload));
+        assert.equal(closed.payload.proof.red.result, 'proven');
+      } finally {
+        if (prevJobs === undefined) delete process.env.FOUNDRY_PROOF_JOBS;
+        else process.env.FOUNDRY_PROOF_JOBS = prevJobs;
+      }
+    });
+  });
+
+  it('routes spawnShellBounded through verify-runner on all platforms, kills grandchild trees on timeout, and hardens POSIX process-group cleanup', () => {
+    // 1. Structural contract: spawnShellBounded never falls back to bare spawnSync on POSIX,
+    //    and proof-runner / verify-runner isolate and reap detached POSIX process groups with node: built-ins only.
+    const proofSrc = readFileSync(join(FOUNDRY_ROOT, 'lib', 'proof.mjs'), 'utf8');
+    const proofRunnerSrc = readFileSync(join(FOUNDRY_ROOT, 'lib', 'proof-runner.mjs'), 'utf8');
+    const verifyRunnerSrc = readFileSync(join(FOUNDRY_ROOT, 'lib', 'verify-runner.mjs'), 'utf8');
+
+    assert.doesNotMatch(proofSrc, /process\.platform\s*===\s*['"]win32['"]\s*\?\s*spawnVerifyOnWindows/);
+    assert.match(proofRunnerSrc, /detached:\s*!windows/);
+    assert.match(proofRunnerSrc, /process\.kill\(-child\.pid,/);
+    assert.match(verifyRunnerSrc, /detached:\s*!windows/);
+    assert.match(verifyRunnerSrc, /process\.kill\(-child\.pid,\s*['"]SIGKILL['"]\)/);
+    assert.match(verifyRunnerSrc, /if\s*\(finished\)\s*return;/);
+
+    for (const [name, src] of [
+      ['proof-runner.mjs', proofRunnerSrc],
+      ['verify-runner.mjs', verifyRunnerSrc],
+    ]) {
+      const specs = [...src.matchAll(/^\s*import\s[^;]*?from\s+['"]([^'"]+)['"]/gm)].map((m) => m[1]);
+      assert.deepEqual(
+        specs.filter((s) => !s.startsWith('node:')),
+        [],
+        `${name} must import only node: built-ins`
+      );
+    }
+
+    // 2. Live grandchild process-tree kill on timeout via spawnShellBounded
+    const dir = mkdtempSync(join(tmpdir(), 'foundry-pgkill-'));
+    let grandchildPid = 0;
+    try {
+      writeFileSync(
+        join(dir, 'grandchild.mjs'),
+        "import { writeFileSync } from 'node:fs';\nwriteFileSync('grandchild.pid', String(process.pid));\nsetTimeout(() => {}, 30000);\n"
+      );
+      writeFileSync(
+        join(dir, 'parent.mjs'),
+        "import { spawn } from 'node:child_process';\nspawn(process.execPath, ['grandchild.mjs'], { stdio: 'inherit' });\nsetTimeout(() => {}, 30000);\n"
+      );
+      const res = spawnShellBounded('node parent.mjs', dir, 1500);
+      assert.equal(res.error?.code, 'ETIMEDOUT');
+      grandchildPid = Number(readFileSync(join(dir, 'grandchild.pid'), 'utf8').trim());
+      assert.ok(Number.isSafeInteger(grandchildPid) && grandchildPid > 0);
+      let alive = true;
+      for (const until = Date.now() + 3000; alive && Date.now() < until; ) {
+        try {
+          process.kill(grandchildPid, 0);
+          execFileSync(process.execPath, ['-e', 'setTimeout(() => {}, 150)']);
+        } catch {
+          alive = false;
+        }
+      }
+      assert.equal(alive, false, 'timed-out grandchild process must be killed, not orphaned');
+    } finally {
+      try {
+        if (grandchildPid) process.kill(grandchildPid);
+      } catch {
+        /* already exited */
+      }
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
+    }
   });
 });

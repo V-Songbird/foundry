@@ -377,4 +377,72 @@ describe('diff-scoped deterministic micro-mutation engine (lib/mutator.mjs & --m
       }
     }
   });
+
+  it('fails closed in task close --mutate with MUTATION_PROOF_INCONCLUSIVE when mutation control fails or all mutants time out', () => {
+    // 1. Mutation worktree control failure (unavailable / control-failed) fails closed on task close --mutate
+    withTempRepo((repo) => {
+      writeFileSync(
+        join(repo, 'check.mjs'),
+        "if (process.cwd().includes('foundry-mutatewt-')) process.exit(1);\nawait import('./mod.test.mjs');\n"
+      );
+      execFileSync('git', ['add', 'check.mjs'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'fail only in mutatewt'], { cwd: repo });
+
+      executeCli(
+        ['task', 'add', '--title', 'Add w export', '--touches', 'mod.js,mod.test.mjs', '--verify', 'node check.mjs', '--start'],
+        repo
+      );
+      writeFileSync(join(repo, 'mod.js'), 'export const v = 1;\nexport const w = 2;\n');
+      writeFileSync(
+        join(repo, 'mod.test.mjs'),
+        "const m = await import('./mod.js');\nif (m.v !== 1 || m.w !== 2) process.exit(1);\n"
+      );
+
+      const refusedControl = executeCli(['task', 'close', '001', '--mutate'], repo);
+      assert.equal(refusedControl.exitCode, 1, JSON.stringify(refusedControl.payload));
+      assert.equal(refusedControl.payload.ok, false);
+      assert.equal(refusedControl.payload.code, 'MUTATION_PROOF_INCONCLUSIVE');
+      assert.equal(refusedControl.payload.mutation_result, 'unavailable');
+      assert.equal(refusedControl.payload.mutation.reason, 'control-failed');
+      assert.equal(refusedControl.payload.mutation.inconclusive, true);
+      assert.equal(executeCli(['task', 'show', '001'], repo).payload.entry.status, 'in_progress');
+
+      // Retrying with --in-place runs in canonical cwd -> succeeds as proven
+      const okInPlace = executeCli(['task', 'close', '001', '--mutate', '--in-place'], repo);
+      assert.equal(okInPlace.exitCode, 0, JSON.stringify(okInPlace.payload));
+      assert.equal(okInPlace.payload.proof.mutation.result, 'proven');
+    });
+
+    // 2. All mutants timing out fails closed on task close --mutate with MUTATION_PROOF_INCONCLUSIVE (timed-out)
+    withTempRepo((repo) => {
+      executeCli(
+        ['task', 'add', '--title', 'Add guarded runner', '--touches', 'mod.js,mod.test.mjs', '--verify', 'node check.mjs', '--start'],
+        repo
+      );
+      writeFileSync(
+        join(repo, 'mod.js'),
+        [
+          'export const v = 1;',
+          'export function run(ok) {',
+          '  if (ok === true) return;',
+          '  for (;;) {}',
+          '}',
+        ].join('\n') + '\n'
+      );
+      writeFileSync(
+        join(repo, 'mod.test.mjs'),
+        "const m = await import('./mod.js');\nif (m.v !== 1 || typeof m.run !== 'function') process.exit(1);\nm.run(true);\n"
+      );
+
+      const refusedTimeout = executeCli(['task', 'close', '001', '--mutate', '--timeout-ms', '2500'], repo);
+      assert.equal(refusedTimeout.exitCode, 1, JSON.stringify(refusedTimeout.payload));
+      assert.equal(refusedTimeout.payload.ok, false);
+      assert.equal(refusedTimeout.payload.code, 'MUTATION_PROOF_INCONCLUSIVE');
+      assert.equal(refusedTimeout.payload.mutation_result, 'timed-out');
+      assert.equal(refusedTimeout.payload.mutation.inconclusive, true);
+      assert.equal(refusedTimeout.payload.mutation.hollow, false);
+      assert.ok(refusedTimeout.payload.mutation.timed_out >= 1);
+      assert.equal(executeCli(['task', 'show', '001'], repo).payload.entry.status, 'in_progress');
+    });
+  });
 });

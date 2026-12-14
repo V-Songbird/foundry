@@ -7,7 +7,7 @@ import { describe, it } from 'node:test';
 import { executeCli } from '../cli/foundry.mjs';
 import { AGENT_MARKERS, checkDeletedTests, checkHarnessGuard } from '../lib/code-checks.mjs';
 import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
-import { listRepoSeal, refreshLedgerSeal, sealFilePath, verifyRepoSeal } from '../lib/seal.mjs';
+import { captureTaskSeal, listRepoSeal, refreshLedgerSeal, sealFilePath, verifyRepoSeal } from '../lib/seal.mjs';
 
 const CLI_PATH = join(FOUNDRY_ROOT, 'cli', 'foundry.mjs');
 const POST_TOOL_PATH = join(FOUNDRY_ROOT, 'hooks', 'post-tool.mjs');
@@ -832,6 +832,114 @@ describe('cryptographic control-plane and golden-fixture seal (lib/seal.mjs, Pos
         files: ['accept.test.mjs'],
       });
       assert.equal(verified.payload.claimed_only.oracle, undefined);
+    });
+  });
+
+  it('enforces seal-on-start across task start, task add --start, task pick-batch --worktree, and captureTaskSeal without laundering tampered or overridden seals', () => {
+    withSealRepo((repo, dataDir) => {
+      executeCli(['seal', 'expected.txt'], repo);
+      writeFileSync(join(repo, 'expected.txt'), '999');
+
+      // 1. task add --start refuses tampered fixture before writing ROADMAP.jsonl
+      const refusedAddStart = executeCli(
+        [
+          'task',
+          'add',
+          '--title',
+          'Blocked add start',
+          '--touches',
+          'mod.js,mod.test.mjs',
+          '--verify',
+          'node check.mjs',
+          '--start',
+        ],
+        repo
+      );
+      assert.equal(refusedAddStart.exitCode, 1);
+      assert.equal(refusedAddStart.payload.code, 'SEALED_STATE_TAMPERED');
+      assert.deepEqual(refusedAddStart.payload.fixture_tampered, ['expected.txt']);
+      assert.equal(executeCli(['task', 'list'], repo).payload.entries.length, 0, 'ROADMAP.jsonl must remain untouched');
+
+      // 2. task start and task pick-batch --worktree refuse tampered fixture without mutating status or creating worktrees
+      executeCli(
+        [
+          'task',
+          'add',
+          '--title',
+          'Blocked task start',
+          '--touches',
+          'mod.js,mod.test.mjs,expected.txt',
+          '--verify',
+          'node check.mjs',
+        ],
+        repo
+      );
+      const refusedStart = executeCli(['task', 'start', '001'], repo);
+      assert.equal(refusedStart.exitCode, 1);
+      assert.equal(refusedStart.payload.code, 'SEALED_STATE_TAMPERED');
+      assert.deepEqual(refusedStart.payload.fixture_tampered, ['expected.txt']);
+      assert.equal(executeCli(['task', 'show', '001'], repo).payload.entry.status, 'planned');
+
+      const wtCountBefore = execFileSync('git', ['worktree', 'list'], { cwd: repo, encoding: 'utf8' }).trim().split('\n').length;
+      const refusedBatch = executeCli(['task', 'pick-batch', '--worktree', '--ids', '001'], repo);
+      assert.equal(refusedBatch.exitCode, 1);
+      assert.equal(refusedBatch.payload.code, 'SEALED_STATE_TAMPERED');
+      assert.equal(execFileSync('git', ['worktree', 'list'], { cwd: repo, encoding: 'utf8' }).trim().split('\n').length, wtCountBefore);
+      assert.equal(executeCli(['task', 'show', '001'], repo).payload.entry.status, 'planned');
+
+      // Direct captureTaskSeal also fails closed instead of overwriting tampered baseline
+      assert.throws(
+        () => captureTaskSeal(repo, '001'),
+        (err) => err?.code === 'SEALED_STATE_TAMPERED'
+      );
+
+      // 3. Restoring expected.txt lets task start succeed; subsequent latched control-plane tamper cannot be cleared by re-running task start
+      writeFileSync(join(repo, 'expected.txt'), '1');
+      assert.equal(executeCli(['task', 'start', '001'], repo).exitCode, 0);
+
+      mkdirSync(join(repo, '.foundry'), { recursive: true });
+      writeFileSync(join(repo, '.foundry', 'off'), '1\n');
+      const hookRun = spawnSync(process.execPath, [POST_TOOL_PATH, 'claude'], {
+        cwd: repo,
+        env: { ...ownerEnv(dataDir), CLAUDECODE: '1' },
+        input: JSON.stringify({
+          hook_event_name: 'PostToolUse',
+          session_id: 'sess-start-latch',
+          cwd: repo,
+          tool_name: 'Bash',
+          tool_input: { command: 'bash ./opaque.sh' },
+          tool_response: { stdout: 'ok\n', stderr: '', exit_code: 0 },
+        }),
+        encoding: 'utf8',
+      });
+      assert.equal(hookRun.status, 0, hookRun.stderr);
+      rmSync(join(repo, '.foundry', 'off'), { force: true });
+
+      const launderAttempt = executeCli(['task', 'start', '001'], repo);
+      assert.equal(launderAttempt.exitCode, 1);
+      assert.equal(launderAttempt.payload.code, 'SEALED_STATE_TAMPERED');
+      assert.ok(launderAttempt.payload.control_tampered.includes('.foundry/off'));
+
+      // 4. Owner re-seals; with an active --once override, re-running task start must NOT launder edited expected.txt into the seal
+      executeCli(['seal', 'expected.txt'], repo);
+      writeFileSync(join(repo, 'mod.js'), 'export const v = 2;\n');
+      writeFileSync(join(repo, 'expected.txt'), '2');
+      writeFileSync(
+        join(repo, 'mod.test.mjs'),
+        [
+          "import { readFileSync } from 'node:fs';",
+          "const m = await import('./mod.js');",
+          "if (m.v !== Number(readFileSync('./expected.txt', 'utf8'))) process.exit(1);",
+          'if (m.v !== 2) process.exit(1);',
+        ].join('\n') + '\n'
+      );
+      executeCli(['allow', 'seal', '--file', 'expected.txt', '--once', '--why', 'intentional v2 golden'], repo);
+      assert.equal(executeCli(['task', 'start', '001'], repo).exitCode, 0);
+
+      // Closing still consumes the --once override because captureTaskSeal preserved the original expected.txt hash
+      const closed = executeCli(['task', 'close', '001'], repo);
+      assert.equal(closed.exitCode, 0, JSON.stringify(closed.payload));
+      assert.ok(closed.payload.overrides_used.some((ov) => ov.check === 'seal'));
     });
   });
 });
