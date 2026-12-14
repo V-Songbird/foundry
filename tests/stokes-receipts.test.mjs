@@ -916,4 +916,219 @@ describe('Task lifecycle (--stokes across add|correct|widen|close) and text|md|j
       assert.equal(corruptKeyVerify.payload.code, 'STOKES_KEY_CORRUPT');
     });
   });
+
+  it('rejects forged provenance metadata on commit verification via caller STOKES_SIGMA_HMAC_KEY', () => {
+    withStokesRepo((repo, dataDir) => {
+      const callerKey = 'f'.repeat(64);
+      const envWithKey = ownerEnv(dataDir, { STOKES_SIGMA_HMAC_KEY: callerKey });
+
+      // Seal as agent-write-once with callerKey
+      const sealed = executeCli(
+        ['stokes', 'seal', '--contract', JSON.stringify(GOOD_CONTRACT), '--out', 'stokes/calc.seal.json'],
+        repo,
+        { env: envWithKey }
+      );
+      assert.equal(sealed.exitCode, 0, JSON.stringify(sealed.payload));
+      assert.equal(sealed.payload.provenance, 'agent-write-once');
+
+      // Attacker edits manifest JSON on disk to forge provenance from agent-write-once -> owner-sealed
+      const manifestPath = join(repo, 'stokes', 'calc.seal.json');
+      const forged = JSON.parse(readFileSync(manifestPath, 'utf8'));
+      forged.seal.provenance = 'owner-sealed';
+      writeFileSync(manifestPath, `${JSON.stringify(forged, null, 2)}\n`);
+
+      const baseSha = git(repo, 'rev-parse', 'HEAD');
+      execFileSync('git', ['add', 'stokes/calc.seal.json'], { cwd: repo });
+      const msg = [
+        'feat: forged provenance upgrade in commit',
+        '',
+        'Foundry-Task: adhoc',
+        `Foundry-Base: ${baseSha}`,
+        'Foundry-Verify: node check.mjs',
+        'Foundry-Red: proven',
+        'Foundry-Frozen: unchanged',
+        'Foundry-Overrides: 0',
+        'Foundry-Widened: 0',
+        'Foundry-Stokes: stokes/calc.seal.json',
+        `Foundry-Stokes-Digest: ${'1'.repeat(64)}`,
+        `Foundry-Stokes-Token: v1;state=proven;law=${'1'.repeat(16)};proof=${'2'.repeat(16)};provenance=owner-sealed`,
+      ].join('\n');
+      execFileSync('git', ['commit', '-q', '-m', msg], { cwd: repo });
+
+      const verified = executeCli(['verify', '--commit', 'HEAD', '--verify', 'node check.mjs'], repo, { env: envWithKey });
+      assert.equal(verified.exitCode, 1);
+      assert.equal(verified.payload.code, 'NO_STOKES_TRUST');
+      assert.equal(verified.payload.hmac_code, 'HMAC_MISMATCH');
+    });
+  });
+
+  it('renders full Stokes diagnostics (laws.results counterexamples, holonomy.results defects, ablation hunks, seal metadata) and full CLI diagnostics (run failures, seal/allow/impact, doctor drift)', () => {
+    // 1. Real Stokes failure payload shape (`laws.results`, `holonomy.results`, `ablation.hunks`, `errors`)
+    const stokesFailure = {
+      ok: false,
+      code: 'LAW_VIOLATED',
+      file: 'stokes/pricing.seal.json',
+      proof_state: 'failed',
+      provenance: 'owner-sealed',
+      error: 'Law "mono" falsified on probe {"x":49}',
+      fix: 'Fix threshold branch at x=50',
+      results: [
+        {
+          path: 'stokes/pricing.seal.json',
+          ok: false,
+          proof_state: 'failed',
+          laws_passed: 0,
+          laws_total: 1,
+          holonomy_passed: 0,
+          holonomy_total: 1,
+          error: 'Law "mono" falsified',
+          laws: {
+            passed: 0,
+            total: 1,
+            results: [
+              {
+                id: 'mono',
+                kind: 'monotonic',
+                ok: false,
+                code: 'LAW_VIOLATED',
+                error: 'Law "mono" (monotonic) falsified on probe {"x":49}',
+                counterexample: { x: 49 },
+              },
+            ],
+          },
+          holonomy: {
+            passed: 0,
+            loops_checked: 1,
+            results: [
+              {
+                id: 'roundtrip',
+                kind: 'loop',
+                ok: false,
+                code: 'HOLONOMY_DEFECT',
+                defect: 3,
+                error: 'Loop "roundtrip" failed to close',
+              },
+            ],
+          },
+          ablation: {
+            ok: false,
+            result: 'insensitive',
+            code: 'HOLLOW_STOKES_CONTRACT',
+            sensitive: 0,
+            evaluated: 1,
+            error: '0/1 diff hunks sensitive',
+            hunks: [{ file: 'src/pricing.mjs', start_line: 14, sensitive: false }],
+          },
+        },
+      ],
+    };
+
+    for (const fmt of ['text', 'md']) {
+      const out = formatCliOutput(stokesFailure, fmt);
+      assert.match(out, /mono/);
+      assert.match(out, /counterexample=\{"x":49\}/);
+      assert.match(out, /roundtrip/);
+      assert.match(out, /defect=3/);
+      assert.match(out, /HOLLOW_STOKES_CONTRACT/);
+      assert.match(out, /src\/pricing\.mjs:14 \(insensitive\)/);
+      assert.match(out, /Fix threshold branch at x=50/);
+    }
+
+    // 2. Live verify with failing Stokes renders nested Stokes failures (not just 1-line summary)
+    const liveVerifyStokesFail = {
+      ok: false,
+      base_ref: 'a'.repeat(40),
+      code_checks: { ok: true, findings: [] },
+      scope: { fires: false },
+      stokes: stokesFailure,
+      active_overrides: [],
+      active_task: null,
+    };
+    const lvText = formatCliOutput(liveVerifyStokesFail, 'text');
+    const lvMd = formatCliOutput(liveVerifyStokesFail, 'md');
+    assert.match(lvText, /counterexample=\{"x":49\}/);
+    assert.match(lvText, /defect=3/);
+    assert.match(lvMd, /counterexample=\{"x":49\}/);
+    assert.match(lvMd, /src\/pricing\.mjs:14 \(insensitive\)/);
+
+    // 3. Stokes seal payload renders metadata_hmac & sealed_pre_code
+    const sealPayload = {
+      ok: true,
+      sigma_id: 'pricing.law',
+      path: 'stokes/pricing.seal.json',
+      provenance: 'owner-sealed',
+      alg: 'hmac-sha256',
+      sigma_sha256: '1'.repeat(64),
+      file_sha256: '2'.repeat(64),
+      metadata_hmac: '3'.repeat(64),
+      sealed_pre_code: '4'.repeat(64),
+      resolved_sources: ['src/pricing.mjs'],
+    };
+    assert.match(formatCliOutput(sealPayload, 'text'), /Metadata HMAC:\s+333333333333/);
+    assert.match(formatCliOutput(sealPayload, 'md'), /\| Metadata HMAC \| 333333333333 \|/);
+
+    // 4. Failing `foundry run` preserves full output and safe Markdown fences instead of dropping output in formatError
+    const failedRun = {
+      ok: false,
+      exit_code: 2,
+      timed_out: false,
+      duration_ms: 42,
+      command: 'node failing.mjs',
+      output: 'ERROR_SENTINEL_LINE\n```js\nthrow new Error("boom")\n```',
+    };
+    const runText = formatCliOutput(failedRun, 'text');
+    const runMd = formatCliOutput(failedRun, 'md');
+    assert.match(runText, /\[FAIL\] node failing\.mjs \(exit 2/);
+    assert.match(runText, /ERROR_SENTINEL_LINE/);
+    assert.match(runMd, /### Foundry Run — FAIL \(exit 2\)/);
+    assert.match(runMd, /````text\nERROR_SENTINEL_LINE[\s\S]*```js[\s\S]*\n````/);
+
+    // 5. Non-truncating CLI formatters for seal --list, allow --list, impact, impact --map, and doctor drifted_files
+    const sealList = {
+      ok: true,
+      enabled: true,
+      control_targets: 8,
+      globs: ['expected.txt', 'tests/fixtures/**'],
+      fixtures: ['expected.txt', 'tests/fixtures/a.json'],
+      acceptance_oracles: ['tests/accept.test.mjs'],
+      stokes_seals: ['stokes/pricing.seal.json'],
+    };
+    assert.match(formatCliOutput(sealList, 'text'), /Stokes seals:\s+stokes\/pricing\.seal\.json/);
+    assert.match(formatCliOutput(sealList, 'md'), /\| Acceptance oracles \| tests\/accept\.test\.mjs \|/);
+
+    const allowList = {
+      ok: true,
+      overrides: [
+        { check: 'deleted-test', task_id: '042', scope_files: ['tests/a.test.mjs'], why: 'consolidating duplicate cases' },
+      ],
+    };
+    assert.match(formatCliOutput(allowList, 'text'), /deleted-test \(tests\/a\.test\.mjs\) \[task:042\]: consolidating duplicate cases/);
+    assert.match(formatCliOutput(allowList, 'md'), /\| `deleted-test` \| `tests\/a\.test\.mjs` \| task:042 \| consolidating duplicate cases \|/);
+
+    const impactPayload = {
+      ok: true,
+      target: 'lib/stokes/sigma.mjs',
+      targets: ['lib/stokes/sigma.mjs'],
+      exported_symbols: ['sealSigma', 'verifySigmaSeal', 'hmacSealMetadata'],
+      direct_callers: ['lib/seal.mjs', 'lib/receipt.mjs'],
+      related_tests: ['tests/seal.test.mjs'],
+    };
+    assert.match(formatCliOutput(impactPayload, 'text'), /Direct callers:\s+lib\/seal\.mjs, lib\/receipt\.mjs/);
+    assert.match(formatCliOutput(impactPayload, 'md'), /\| Related tests \| tests\/seal\.test\.mjs \|/);
+
+    const doctorDrift = {
+      ok: false,
+      hosts: {
+        claude: {
+          detected: true,
+          foundry_v2_active: true,
+          foundry_version: '2.4.0',
+          parity: false,
+          drifted_files: ['lib/stokes/sigma.mjs', 'lib/receipt-format.mjs'],
+        },
+      },
+    };
+    assert.match(formatCliOutput(doctorDrift, 'text'), /drifted: lib\/stokes\/sigma\.mjs, lib\/receipt-format\.mjs/);
+    assert.match(formatCliOutput(doctorDrift, 'md'), /\*\*Drifted \(claude\):\*\* `lib\/stokes\/sigma\.mjs`, `lib\/receipt-format\.mjs`/);
+  });
 });

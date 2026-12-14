@@ -24,7 +24,7 @@ import {
   verifyRepoSeal,
 } from '../lib/seal.mjs';
 import { computeCodeDigest } from '../lib/stokes/sandbox.mjs';
-import { verifySigmaSeal } from '../lib/stokes/sigma.mjs';
+import { hmacSealMetadata, hmacSigma, sealSigma, verifySigmaSeal } from '../lib/stokes/sigma.mjs';
 
 const CLI_PATH = join(FOUNDRY_ROOT, 'cli', 'foundry.mjs');
 const PRE_TOOL_PATH = join(FOUNDRY_ROOT, 'hooks', 'pre-tool.mjs');
@@ -1007,6 +1007,7 @@ describe('cryptographic control-plane and golden-fixture seal (lib/seal.mjs, Pos
       assert.equal(cryptoVerified.ok, true, JSON.stringify(cryptoVerified));
       assert.equal(cryptoVerified.provenance, 'agent-write-once');
       assert.equal(cryptoVerified.sealed_pre_code, preCodeBefore);
+      assert.match(cryptoVerified.metadata_hmac, /^[0-9a-f]{64}$/);
 
       // Tamper manifest on disk -> PostToolUse catches drift on all 3 hosts without ROADMAP.jsonl or loading lib/ledger.mjs
       writeFileSync(join(repo, 'stokes', 'math.seal.json'), `${manifestDisk}\n// drift\n`);
@@ -1089,6 +1090,56 @@ describe('cryptographic control-plane and golden-fixture seal (lib/seal.mjs, Pos
       sealData.stokes_seals = { 'stokes/math.seal.json': { sigma_id: 'broken' } };
       writeFileSync(sealFilePath(repo), JSON.stringify(sealData));
       assert.equal(verifyRepoSeal(repo).corrupt, true);
+    });
+  });
+
+  it('authenticates Stokes seal metadata under HMAC so provenance, sealed_pre_code, timestamps, key_id, and sources cannot be forged', () => {
+    withSealRepo((repo) => {
+      const key = 'e'.repeat(64);
+      const sigmaDsl = [
+        'sigma v1 meta-auth-law',
+        'target node mod.js',
+        'domain x: int(1..10)',
+        'sensor out: stdout',
+        'law mono [monotonic]: run(x + 1) >= run(x)',
+      ].join('\n');
+
+      const sealed = sealSigma(sigmaDsl, {
+        key,
+        keyId: 'key-1234',
+        provenance: 'agent-write-once',
+        repoRoot: repo,
+        sealedPreCode: 'a'.repeat(64),
+        createdAt: '2026-12-14T00:00:00.000Z',
+      });
+      assert.equal(sealed.ok, true);
+      assert.equal(sealed.digest, hmacSigma(sealed.manifest.sigma, key));
+      assert.equal(sealed.metadata_hmac, hmacSealMetadata(sealed.manifest, key));
+      assert.equal(sealed.manifest.seal.metadata_hmac, sealed.metadata_hmac);
+
+      // Untampered manifest verifies both with repoRoot and in keyless-source mode (repoRoot: null)
+      assert.equal(verifySigmaSeal(sealed.manifest, { key, requireHmac: true, repoRoot: repo }).ok, true);
+      assert.equal(verifySigmaSeal(sealed.manifest, { key, requireHmac: true, repoRoot: null, requireSources: false }).ok, true);
+
+      // Every single metadata forgery / stripping / injection vector must fail closed with HMAC_MISMATCH
+      const mutations = [
+        ['provenance-upgrade', (m) => { m.seal.provenance = 'owner-sealed'; }],
+        ['sealed-pre-code-tamper', (m) => { m.seal.sealed_pre_code = 'b'.repeat(64); }],
+        ['sealed-pre-code-strip', (m) => { delete m.seal.sealed_pre_code; }],
+        ['sealed-at-tamper', (m) => { m.seal.sealed_at = '2020-01-01T00:00:00.000Z'; }],
+        ['key-id-tamper', (m) => { m.seal.key_id = 'forged-key'; }],
+        ['resolved-sources-tamper', (m) => { m.seal.resolved_sources = ['mod.js', 'evil.js']; }],
+        ['extra-field-inject', (m) => { m.seal.forged_note = 'injected'; }],
+        ['metadata-hmac-strip', (m) => { delete m.seal.metadata_hmac; }],
+        ['metadata-hmac-corrupt', (m) => { m.seal.metadata_hmac = '0'.repeat(64); }],
+      ];
+      for (const [label, mutate] of mutations) {
+        const tampered = structuredClone(sealed.manifest);
+        mutate(tampered);
+        const res = verifySigmaSeal(tampered, { key, requireHmac: true, repoRoot: null, requireSources: false });
+        assert.equal(res.ok, false, `expected HMAC failure on ${label}`);
+        assert.equal(res.code, 'HMAC_MISMATCH', `expected HMAC_MISMATCH on ${label}, got ${res.code}`);
+      }
     });
   });
 

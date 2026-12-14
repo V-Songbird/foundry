@@ -14,6 +14,7 @@ import {
 } from 'node:fs';
 import http from 'node:http';
 import { createRequire } from 'node:module';
+import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { describe, test } from 'node:test';
@@ -38,11 +39,15 @@ import {
   execInAblationSandbox,
   extractConcolicConstants,
   extractRepoConcolicProbes,
+  formatSigmaCompact,
   generateDomainProbes,
+  installRuntimeHook,
   isUnsafeRegexPattern,
   killProcessTree,
   parseProofToken,
+  parseSigmaCompact,
   readCdpSensor,
+  readHttpSensor,
   readPngSensor,
   readRegexSensor,
   readSqliteSensor,
@@ -52,8 +57,10 @@ import {
   STOKES_HMAC_ENV_KEY,
   STOKES_WORKTREE_PREFIX,
   validateReadOnlySql,
+  validateSigma,
   verifyStokesContract,
 } from '../lib/stokes/index.mjs';
+import { isStrictLoopbackHost } from '../lib/stokes/runtime-hook.mjs';
 import { runStokesSync, STOKES_RUNNER_PATH } from '../lib/stokes/runner.mjs';
 
 const requireBuiltin = createRequire(import.meta.url);
@@ -1226,5 +1233,268 @@ describe('Dual law_code_digest + proof_token emission and --no-warnings sync chi
       assert.equal(detRes.ok, false);
       assert.equal(detRes.code, 'LAW_VIOLATED');
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 8. Runtime Loopback SSRF Hardening & Bounded Loopback HTTP Sensor
+// ---------------------------------------------------------------------------
+
+describe('Runtime loopback SSRF hardening and bounded loopback HTTP sensor', () => {
+  function startLoopbackTestServer() {
+    return new Promise((resolveServer, rejectServer) => {
+      const server = http.createServer((req, res) => {
+        const u = new URL(req.url, 'http://127.0.0.1');
+        if (u.pathname === '/json') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, metrics: { total: 42 }, auth: req.headers.authorization || null }));
+          return;
+        }
+        if (u.pathname === '/num') {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end('123.5\n');
+          return;
+        }
+        if (u.pathname === '/echo') {
+          const chunks = [];
+          req.on('data', (c) => chunks.push(c));
+          req.on('end', () => {
+            res.writeHead(201, { 'content-type': 'application/json' });
+            res.end(JSON.stringify({ method: req.method, body: Buffer.concat(chunks).toString('utf8') }));
+          });
+          return;
+        }
+        if (u.pathname === '/redir-loopback') {
+          res.writeHead(302, { location: '/json' });
+          res.end();
+          return;
+        }
+        if (u.pathname === '/redir-evil') {
+          res.writeHead(302, { location: 'http://127.evil.com/exfil' });
+          res.end();
+          return;
+        }
+        if (u.pathname === '/redir-external') {
+          res.writeHead(302, { location: 'https://example.com/secret' });
+          res.end();
+          return;
+        }
+        if (u.pathname === '/redir-loop') {
+          res.writeHead(302, { location: '/redir-loop' });
+          res.end();
+          return;
+        }
+        if (u.pathname === '/large') {
+          res.writeHead(200, { 'content-type': 'text/plain' });
+          res.end('A'.repeat(2048));
+          return;
+        }
+        if (u.pathname === '/slow') {
+          setTimeout(() => {
+            if (!res.writableEnded) {
+              res.writeHead(200, { 'content-type': 'text/plain' });
+              res.end('late');
+            }
+          }, 500).unref();
+          return;
+        }
+        res.writeHead(404, { 'content-type': 'text/plain' });
+        res.end('not found');
+      });
+      server.on('error', rejectServer);
+      server.listen(0, '127.0.0.1', () => {
+        const { port } = server.address();
+        resolveServer({
+          port,
+          baseUrl: `http://127.0.0.1:${port}`,
+          close: () => new Promise((done) => server.close(() => done())),
+        });
+      });
+    });
+  }
+
+  test('runtime-hook blocks 127.evil.com, 2-arg host override, custom DNS lookup SSRF, and external fetch redirects while permitting strict loopback', async () => {
+    for (const good of ['localhost', '127.0.0.1', '127.255.0.1', '::1', '[::1]', '::ffff:127.0.0.1', '::ffff:7f00:1']) {
+      assert.equal(isStrictLoopbackHost(good), true, `expected strict loopback for ${good}`);
+    }
+    for (const bad of ['127.evil.com', '127.0.0.1.attacker.com', '127.999.0.1', 'localhost.evil.com', '0.0.0.0', '::', '169.254.169.254', '']) {
+      assert.equal(isStrictLoopbackHost(bad), false, `expected rejection for ${bad}`);
+    }
+
+    const srv = await startLoopbackTestServer();
+    const hook = installRuntimeHook({ allowNet: false, allowLoopback: true });
+    try {
+      // 1. Spoofed 127.evil.com blocked across fetch, http.request, and net.Socket.prototype.connect
+      await assert.rejects(() => fetch('http://127.evil.com/'), { code: 'ERR_STOKES_NET_BLOCKED' });
+      await assert.rejects(() => fetch('http://127.0.0.1.attacker.com/'), { code: 'ERR_STOKES_NET_BLOCKED' });
+      assert.throws(() => http.request('http://127.evil.com/'), { code: 'ERR_STOKES_NET_BLOCKED' });
+      assert.throws(() => http.request({ host: '127.evil.com:80', path: '/' }), { code: 'ERR_STOKES_NET_BLOCKED' });
+      assert.throws(() => http.request('not-a-valid-url'), { code: 'ERR_STOKES_NET_BLOCKED' });
+      assert.throws(
+        () => http.request(`${srv.baseUrl}/json`, { hostname: '127.evil.com' }),
+        { code: 'ERR_STOKES_NET_BLOCKED' }
+      );
+      assert.throws(
+        () => {
+          const s = new net.Socket();
+          s.connect({ host: '127.evil.com', port: 80 });
+        },
+        { code: 'ERR_STOKES_NET_BLOCKED' }
+      );
+
+      // 2. Custom lookup SSRF (resolving localhost -> 169.254.169.254) fails closed
+      await assert.rejects(
+        () =>
+          new Promise((res, rej) => {
+            const req = http.request(
+              {
+                hostname: 'localhost',
+                port: srv.port,
+                path: '/json',
+                lookup: (_h, _o, cb) => cb(null, '169.254.169.254', 4),
+              },
+              (r) => res(r.statusCode)
+            );
+            req.on('error', rej);
+            req.end();
+          }),
+        { code: 'ERR_STOKES_NET_BLOCKED' }
+      );
+
+      // 3. Loopback -> external / 127.evil.com fetch redirect SSRF fails closed
+      await assert.rejects(() => fetch(`${srv.baseUrl}/redir-evil`), { code: 'ERR_STOKES_NET_BLOCKED' });
+      await assert.rejects(() => fetch(`${srv.baseUrl}/redir-external`), { code: 'ERR_STOKES_NET_BLOCKED' });
+
+      // 4. Legitimate loopback fetch, loopback->loopback redirect, and http.request with host:port succeed
+      const okFetch = await fetch(`${srv.baseUrl}/redir-loopback`);
+      assert.equal(okFetch.status, 200);
+      assert.equal((await okFetch.json()).metrics.total, 42);
+
+      const okHttp = await new Promise((res, rej) => {
+        const req = http.get({ host: '127.0.0.1', port: srv.port, path: '/num' }, (r) => {
+          let buf = '';
+          r.on('data', (d) => { buf += d; });
+          r.on('end', () => res({ status: r.statusCode, text: buf.trim() }));
+        });
+        req.on('error', rej);
+      });
+      assert.equal(okHttp.status, 200);
+      assert.equal(okHttp.text, '123.5');
+    } finally {
+      hook.uninstall();
+      await srv.close();
+    }
+  });
+
+  test('readHttpSensor, evaluateSensors, and Sigma DSL enforce strict loopback, redirect/byte/timeout caps, and end-to-end contract evaluation', async () => {
+    const srv = await startLoopbackTestServer();
+    try {
+      // 1. JSON + query extraction, plain numeric parsing, POST body, and loopback redirect
+      const jsonRes = await readHttpSensor({ url: `${srv.baseUrl}/json`, query: '$.metrics.total', expect_status: 200 });
+      assert.equal(jsonRes.ok, true, JSON.stringify(jsonRes));
+      assert.equal(jsonRes.kind, 'http');
+      assert.equal(jsonRes.status, 200);
+      assert.equal(jsonRes.value, 42);
+      assert.match(jsonRes.sha256, /^[0-9a-f]{64}$/);
+
+      const numRes = await readHttpSensor(`${srv.baseUrl}/num`);
+      assert.equal(numRes.ok, true);
+      assert.equal(numRes.value, 123.5);
+
+      const postRes = await readHttpSensor({
+        url: `${srv.baseUrl}/echo`,
+        method: 'POST',
+        body: { ping: 7 },
+        expect_status: [200, 201],
+        query: '$.method',
+      });
+      assert.equal(postRes.ok, true, JSON.stringify(postRes));
+      assert.equal(postRes.status, 201);
+      assert.equal(postRes.value, 'POST');
+
+      const redirOk = await readHttpSensor({ url: `${srv.baseUrl}/redir-loopback`, query: '$.metrics.total' });
+      assert.equal(redirOk.ok, true, JSON.stringify(redirOk));
+      assert.equal(redirOk.redirects, 1);
+      assert.equal(redirOk.value, 42);
+
+      // 2. Fail-closed SSRF, escalation, scheme, redirect-loop, status, body-cap, missing-path, and timeout checks
+      assert.equal((await readHttpSensor('https://example.com/')).code, 'HTTP_URL_BLOCKED');
+      assert.equal((await readHttpSensor('http://127.evil.com/')).code, 'HTTP_URL_BLOCKED');
+      assert.equal((await readHttpSensor('file:///etc/passwd')).code, 'HTTP_INVALID_URL');
+      assert.equal((await readHttpSensor({ url: `${srv.baseUrl}/json`, allow_net: true })).code, 'FORBIDDEN_SENSOR_OPTION');
+      assert.equal((await readHttpSensor(`${srv.baseUrl}/redir-evil`)).code, 'HTTP_URL_BLOCKED');
+      assert.equal((await readHttpSensor(`${srv.baseUrl}/redir-external`)).code, 'HTTP_URL_BLOCKED');
+      assert.equal((await readHttpSensor({ url: `${srv.baseUrl}/redir-loop`, max_redirects: 2 })).code, 'HTTP_TOO_MANY_REDIRECTS');
+      assert.equal((await readHttpSensor({ url: `${srv.baseUrl}/large`, max_bytes: 128 })).code, 'HTTP_BODY_TOO_LARGE');
+      assert.equal((await readHttpSensor({ url: `${srv.baseUrl}/slow`, timeout_ms: 120 })).code, 'HTTP_TIMEOUT');
+      assert.equal((await readHttpSensor({ url: `${srv.baseUrl}/json`, expect_status: 201 })).code, 'HTTP_UNEXPECTED_STATUS');
+      assert.equal((await readHttpSensor({ url: `${srv.baseUrl}/json`, query: '$.missing.key' })).code, 'OBSERVABLE_MISSING');
+
+      // 3. Compact DSL round-trip and Sigma validation policy for HTTP sensors
+      const dsl = [
+        'sigma v1 http-contract',
+        'target node app.mjs',
+        'domain x: int(1..5)',
+        `sensor api: http("${srv.baseUrl}/json", "$.metrics.total")`,
+        `sensor post_ep: http("POST", "${srv.baseUrl}/echo", "$.method")`,
+        'law check_api [invariant]: obs(x).api == 42 && run(x) >= 0',
+      ].join('\n');
+      const parsed = parseSigmaCompact(dsl);
+      assert.equal(parsed.ok, true, JSON.stringify(parsed));
+      const formatted = formatSigmaCompact(parsed.sigma);
+      const reparsed = parseSigmaCompact(formatted);
+      assert.equal(reparsed.ok, true, JSON.stringify(reparsed));
+      assert.deepEqual(reparsed.sigma.sensors, parsed.sigma.sensors);
+
+      // Sigma validator rejects non-loopback HTTP sensor when allow_net is false and rejects allow_net inside sensor spec
+      const badHostSigma = validateSigma({
+        id: 'bad-http-host',
+        target: { cmd: ['node', 'app.mjs'], allow_net: false },
+        domain: { x: 'int(1..3)' },
+        sensors: { api: { kind: 'http', url: 'http://127.evil.com/leak' } },
+        laws: [{ id: 'l1', kind: 'invariant', expr: 'obs(x).api == 1' }],
+      });
+      assert.equal(badHostSigma.ok, false);
+      assert.equal(badHostSigma.code, 'HTTP_URL_BLOCKED');
+
+      const badEscalation = validateSigma({
+        id: 'bad-http-esc',
+        target: { cmd: ['node', 'app.mjs'], allow_net: false },
+        domain: { x: 'int(1..3)' },
+        sensors: { api: { kind: 'http', url: `${srv.baseUrl}/json`, allow_net: true } },
+        laws: [{ id: 'l1', kind: 'invariant', expr: 'obs(x).api == 1' }],
+      });
+      assert.equal(badEscalation.ok, false);
+      assert.equal(badEscalation.code, 'FORBIDDEN_SENSOR_OPTION');
+
+      // 4. End-to-end evaluateSensors + verifyStokesContract with loopback HTTP sensor
+      await withTempDir(async (repo) => {
+        writeFileSync(join(repo, 'app.mjs'), 'console.log(Number(process.argv[2] ?? 0) * 2);\n');
+        const evalRes = await evaluateSensors(
+          { api: { kind: 'http', url: `${srv.baseUrl}/json`, query: '$.metrics.total' } },
+          { workDir: repo, allowNet: false }
+        );
+        assert.equal(evalRes.ok, true, JSON.stringify(evalRes));
+        assert.equal(evalRes.values.api, 42);
+
+        const contractRes = await verifyStokesContract(
+          {
+            id: 'http.loopback.e2e',
+            target: { cmd: ['node', 'app.mjs'], sources: ['app.mjs'] },
+            domain: { x: 'int(1..4)' },
+            sensors: {
+              out: { kind: 'stdout' },
+              api: { kind: 'http', url: `${srv.baseUrl}/json`, query: '$.metrics.total' },
+            },
+            laws: [{ id: 'comb', kind: 'invariant', expr: 'obs(x).api == 42 && obs(x).out == x * 2' }],
+          },
+          { repoRoot: repo, maxSamples: 3 }
+        );
+        assert.equal(contractRes.ok, true, JSON.stringify(contractRes));
+        assert.equal(contractRes.proof_state, 'proven');
+      });
+    } finally {
+      await srv.close();
+    }
   });
 });
