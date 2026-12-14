@@ -8,13 +8,16 @@ import { compressText } from '../lib/compressor.mjs';
 import { computeImpact, computeImpactMap, runDoctor } from '../lib/doctor.mjs';
 import { FOUNDRY_CLI, FOUNDRY_ROOT, foundryIdentity, resolveProjectRoot } from '../lib/host-adapter.mjs';
 import {
+  activeStokesManifestFiles,
   codedError,
   configureAcceptanceSeal,
   configureRepoSeal,
+  configureStokesSeal,
   evaluateBaselineVerification,
   evaluateTaskVerification,
   formatOpenTaskEntry,
   listRepoSeal,
+  normalizeStokesManifestList,
   openTask,
   parsePositiveIntFlag,
   readEntries,
@@ -33,10 +36,12 @@ import {
   verifyCommit,
   verifyCommitRange,
   verifyRepoSeal,
+  verifyStokesManifests,
 } from '../lib/ledger.mjs';
 import { verifyAcceptanceOracleRed } from '../lib/proof.mjs';
 import { formatCliOutput, resolveHeartbeatOptions, resolveOutputFormat, startProgressHeartbeat } from '../lib/receipt-format.mjs';
 import { roadmapHasCorruptLines } from '../lib/roadmap-reader.mjs';
+import { SIGMA_SEAL_SCHEMA, stripStokesEnv } from '../lib/stokes/sigma.mjs';
 
 const GLOBAL_FLAGS = {
   repo: 'repository root (default: from --cwd or the current folder)',
@@ -58,17 +63,44 @@ export const GLOBAL_FLAG_SCHEMA = {
   h: { type: 'boolean' },
 };
 
+const STOKES_HELP = {
+  seal: {
+    usage: 'stokes seal [<contract-file>] --out <manifest> [--file <path>] [--contract "<dsl>"] [--no-hmac]',
+    about: 'Seal a Stokes verification contract as agent-write-once under all 5 write-once guards.',
+    flags: {
+      out: 'output manifest path inside the repository (required)',
+      file: 'contract file path inside the repository (or positional)',
+      contract: 'inline Sigma Compact DSL or JSON contract',
+      'no-hmac': 'seal with SHA-256 only instead of per-repo HMAC-SHA256',
+    },
+  },
+  verify: {
+    usage: 'stokes verify [<manifest>] [--manifest <path>] [--ablate] [--base <ref>] [--samples <n>] [--timeout-ms <ms>] [--require-hmac]',
+    about: 'Verify one or more Stokes contracts or sealed manifests in an isolated CoW sandbox.',
+    flags: {
+      manifest: 'manifest or contract file path(s), comma-separated (or positional)',
+      ablate: 'also run checkout-free diff hunk ablation in foundry-stokeswt-*/wt',
+      base: 'with --ablate: base ref (default: active task base_head or HEAD)',
+      samples: 'max concolic probe samples per law (default: 8)',
+      'timeout-ms': 'timeout per target execution',
+      'require-hmac': 'require an HMAC-SHA256 sealed manifest',
+    },
+  },
+};
+const STOKES_SUBCOMMANDS = Object.keys(STOKES_HELP).join('|');
+
 // One row per command: what --help prints and which flags the CLI accepts.
 const COMMAND_HELP = {
   task: { usage: 'task <subcommand> [flags]', about: 'Read and change the ROADMAP.jsonl ledger; task --help lists every subcommand.', flags: {} },
   commit: {
-    usage: 'commit -m "<msg>" [--verify "<cmd>"] [--base <ref>] [--files <a,b>] [--mutate] [--in-place] [--strict] [--timeout-ms <ms>] [--changed-behaviour "<why>"] [--no-red "<why>"] [--dry-run]',
-    about: 'Ticketless verified commit without ROADMAP.jsonl; runs live code checks, verify[], and red/frozen proofs.',
+    usage: 'commit -m "<msg>" [--verify "<cmd>"] [--base <ref>] [--files <a,b>] [--stokes <m>] [--mutate] [--in-place] [--strict] [--timeout-ms <ms>] [--changed-behaviour "<why>"] [--no-red "<why>"] [--dry-run]',
+    about: 'Ticketless verified commit without ROADMAP.jsonl; runs live code checks, verify[], red/frozen, and Stokes proofs.',
     flags: {
       message: 'commit message (or -m "<msg>")',
       verify: 'verification command(s) (default: .foundry.json default_verify)',
       base: 'base ref to prove against (default: HEAD)',
       files: 'limit staged and proven files, comma-separated',
+      stokes: 'sealed Stokes manifest path(s) to verify, comma-separated',
       mutate: 'also run diff micro-mutation proof (refuses hollow oracles)',
       'in-place': 'run red, frozen, and mutation proofs atomically at the canonical directory',
       strict: 'require mutation proof, zero waivers, zero overrides, and full edited-test coverage',
@@ -94,18 +126,29 @@ const COMMAND_HELP = {
   },
   'require-receipt': { usage: 'require-receipt [on|off]', about: 'Read the require-receipt switch; on|off is human-only.', flags: {} },
   seal: {
-    usage: 'seal [<globs...>] [--accept <test-file>] [--verify "<cmd>"] [--base <ref>] [--timeout-ms <ms>] [--in-place] [--list] [--check] [--clear]',
-    about: 'Seal control-plane files, golden-fixture globs, or owner acceptance oracles, or check seal integrity. Human-only except --list and --check.',
+    usage: 'seal [<globs...>] [--accept <test-file>] [--stokes [<contract>] --out <manifest>] [--verify "<cmd>"] [--base <ref>] [--timeout-ms <ms>] [--in-place] [--list] [--check] [--clear]',
+    about: 'Seal control-plane files, golden-fixture globs, owner acceptance oracles, or owner-sealed Stokes contracts, or check seal integrity. Human-only except --list and --check.',
     flags: {
       globs: 'fixture or snapshot globs, comma-separated (or positional)',
       accept: 'seal an owner-authored acceptance test after verifying it fails on base_head (KF11)',
+      stokes: 'seal a Stokes contract as owner-sealed (human-only; file path or flag with --contract)',
+      out: 'with --stokes: output manifest path inside the repository',
+      contract: 'with --stokes: inline Sigma Compact DSL or JSON contract',
       verify: 'with --accept: command(s) to prove the acceptance test fails on base_head',
       base: 'with --accept: base ref to prove against (default: active task base_head or HEAD)',
       'timeout-ms': 'with --accept: timeout per command',
       'in-place': 'with --accept: run the base_head red check atomically in place',
-      list: 'list configured fixture globs, acceptance oracles, and active task seal summary',
-      check: 'verify sealed control-plane, acceptance-oracle, and fixture hashes now',
+      list: 'list configured fixture globs, acceptance oracles, Stokes seals, and active task seal summary',
+      check: 'verify sealed control-plane, acceptance-oracle, Stokes-manifest, and fixture hashes now',
       clear: 'clear configured seal state',
+    },
+  },
+  stokes: {
+    usage: 'stokes <seal|verify> [flags]',
+    about: 'Seal (agent-write-once) or verify physical Stokes differential contracts; stokes --help lists subcommands.',
+    flags: {
+      ...STOKES_HELP.seal.flags,
+      ...STOKES_HELP.verify.flags,
     },
   },
   doctor: {
@@ -125,7 +168,7 @@ const COMMAND_HELP = {
     },
   },
   verify: {
-    usage: 'verify [<id>] [--mutate] [--in-place] [--baseline [--refresh]] | verify --commit <sha> [--verify "<cmd>"] | verify --range <a..b> [--verify "<cmd>"] [--attest-squash]',
+    usage: 'verify [<id>] [--mutate] [--stokes <m>] [--in-place] [--baseline [--refresh]] | verify --commit <sha> [--verify "<cmd>"] [--stokes <m> | --stokes-ancestor] | verify --range <a..b> [--verify "<cmd>"] [--attest-squash] [--stokes <m> | --stokes-ancestor]',
     about: 'Live code and scope checks for the active task, a baseline run, a commit receipt check, or a branch range proof.',
     flags: {
       id: 'entry id (default: active task)',
@@ -136,6 +179,8 @@ const COMMAND_HELP = {
       'in-place': 'with --baseline or --mutate: run atomically at the canonical directory',
       cmd: 'command(s) instead of verify[]',
       verify: 'same as --cmd',
+      stokes: 'trusted Stokes manifest path(s) to verify, comma-separated',
+      'stokes-ancestor': 'with --commit/--range: trust Foundry-Stokes manifests unchanged from base',
       commit: 'check the receipt of this commit',
       range: 'check every receipt across <base..head> (or <base...head>)',
       'attest-squash': 'with --range: emit squash-surviving Foundry-Squash-* trailers',
@@ -176,6 +221,7 @@ export const COMMAND_SCHEMAS = {
     verify: { type: 'text', join: ' && ' },
     base: { type: 'string' },
     files: { type: 'string', join: ',' },
+    stokes: { type: 'string', join: ',' },
     mutate: { type: 'boolean' },
     'in-place': { type: 'boolean' },
     strict: { type: 'boolean' },
@@ -198,6 +244,9 @@ export const COMMAND_SCHEMAS = {
   seal: {
     globs: { type: 'string', join: ',' },
     accept: { type: 'string', join: ',' },
+    stokes: { type: 'optional-string' },
+    out: { type: 'string' },
+    contract: { type: 'text' },
     verify: { type: 'text', join: ' && ' },
     base: { type: 'string' },
     'timeout-ms': { type: 'string' },
@@ -205,6 +254,18 @@ export const COMMAND_SCHEMAS = {
     list: { type: 'boolean' },
     check: { type: 'boolean' },
     clear: { type: 'boolean' },
+  },
+  stokes: {
+    out: { type: 'string' },
+    file: { type: 'string' },
+    contract: { type: 'text' },
+    'no-hmac': { type: 'boolean' },
+    manifest: { type: 'string', join: ',' },
+    ablate: { type: 'boolean' },
+    base: { type: 'string' },
+    samples: { type: 'string' },
+    'timeout-ms': { type: 'string' },
+    'require-hmac': { type: 'boolean' },
   },
   doctor: {
     hooks: { type: 'boolean' },
@@ -227,6 +288,8 @@ export const COMMAND_SCHEMAS = {
     'in-place': { type: 'boolean' },
     cmd: { type: 'text', join: ' && ' },
     verify: { type: 'text', join: ' && ' },
+    stokes: { type: 'string', join: ',' },
+    'stokes-ancestor': { type: 'boolean' },
     commit: { type: 'string' },
     range: { type: 'string' },
     'attest-squash': { type: 'boolean' },
@@ -249,6 +312,7 @@ export const TASK_SCHEMAS = {
     title: { type: 'text' },
     touches: { type: 'string', join: ',' },
     verify: { type: 'text', join: ' && ' },
+    stokes: { type: 'string', join: ',' },
     wave: { type: 'string' },
     depends: { type: 'string', join: ',' },
     priority: { type: 'string' },
@@ -291,6 +355,7 @@ export const TASK_SCHEMAS = {
   start: { id: { type: 'string' } },
   widen: {
     add: { type: 'string', join: ',', multiPositional: true },
+    stokes: { type: 'string', join: ',' },
     why: { type: 'text' },
     id: { type: 'string' },
   },
@@ -302,6 +367,7 @@ export const TASK_SCHEMAS = {
     id: { type: 'string' },
     'timeout-ms': { type: 'string' },
     mutate: { type: 'boolean' },
+    stokes: { type: 'string', join: ',' },
     'in-place': { type: 'boolean' },
     commit: { type: 'optional-string' },
     notes: { type: 'text' },
@@ -319,6 +385,7 @@ export const TASK_SCHEMAS = {
     title: { type: 'text' },
     touches: { type: 'string', join: ',' },
     verify: { type: 'text', join: ' && ' },
+    stokes: { type: 'string', join: ',' },
     wave: { type: 'string' },
     priority: { type: 'string' },
     summary: { type: 'text' },
@@ -402,7 +469,7 @@ function resolveCommandPath(argv) {
     }
     if (!cmd) {
       cmd = arg;
-      if (cmd !== 'task') break;
+      if (cmd !== 'task' && cmd !== 'stokes') break;
     } else if (!sub) {
       sub = arg;
       break;
@@ -575,6 +642,16 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
         if (!row) throw new UsageError(`Unknown task subcommand '${helpSub}'. Use ${TASK_SUBCOMMANDS}; task <subcommand> --help lists its flags.`);
         return { ...helpRow(`task ${helpSub}`, row, TASK_ALIASES[helpSub] ? { alias_of: TASK_ALIASES[helpSub] } : {}), format };
       }
+      if (target === 'stokes') {
+        const helpSub = rest[1];
+        if (!helpSub) {
+          const subcommands = Object.fromEntries(Object.entries(STOKES_HELP).map(([name, row]) => [name, row.usage]));
+          return { ...helpRow('stokes', COMMAND_HELP.stokes, { subcommands, more: 'foundry stokes <subcommand> --help lists its flags' }), format };
+        }
+        const row = STOKES_HELP[helpSub];
+        if (!row) throw new UsageError(`Unknown stokes subcommand '${helpSub}'. Use ${STOKES_SUBCOMMANDS}; stokes <subcommand> --help lists its flags.`);
+        return { ...helpRow(`stokes ${helpSub}`, row), format };
+      }
       if (!Object.hasOwn(COMMAND_HELP, target)) {
         throw new UsageError(`Unknown command '${target}'. Expected ${Object.keys(COMMAND_HELP).join('|')}.`);
       }
@@ -602,8 +679,9 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
 
   // A --help taken as the value of a text flag (--notes --help) is that value, not a help request.
   const wantsHelp = flags.help === true || flags.h === true;
-  const sub = cmd === 'task' ? rest[0] : undefined;
-  const taskRow = sub ? TASK_HELP[TASK_ALIASES[sub] ?? sub] : undefined;
+  const sub = cmd === 'task' || cmd === 'stokes' ? rest[0] : undefined;
+  const taskRow = cmd === 'task' && sub ? TASK_HELP[TASK_ALIASES[sub] ?? sub] : undefined;
+  const stokesRow = cmd === 'stokes' && sub ? STOKES_HELP[sub] : undefined;
   if (wantsHelp && cmd === 'task') {
     if (!sub) {
       const subcommands = Object.fromEntries(Object.entries(TASK_HELP).map(([name, row]) => [name, row.usage]));
@@ -612,9 +690,18 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
     if (!taskRow) throw new UsageError(`Unknown task subcommand '${sub}'. Use ${TASK_SUBCOMMANDS}; task <subcommand> --help lists its flags.`);
     return { ...helpRow(`task ${sub}`, taskRow, TASK_ALIASES[sub] ? { alias_of: TASK_ALIASES[sub] } : {}), format };
   }
+  if (wantsHelp && cmd === 'stokes') {
+    if (!sub) {
+      const subcommands = Object.fromEntries(Object.entries(STOKES_HELP).map(([name, row]) => [name, row.usage]));
+      return { ...helpRow('stokes', COMMAND_HELP.stokes, { subcommands, more: 'foundry stokes <subcommand> --help lists its flags' }), format };
+    }
+    if (!stokesRow) throw new UsageError(`Unknown stokes subcommand '${sub}'. Use ${STOKES_SUBCOMMANDS}; stokes <subcommand> --help lists its flags.`);
+    return { ...helpRow(`stokes ${sub}`, stokesRow), format };
+  }
   if (wantsHelp && COMMAND_HELP[cmd] && !(cmd === 'run' && rest.length)) return { ...helpRow(cmd, COMMAND_HELP[cmd]), format };
   if (taskRow) rejectUnknownFlags(flags, `task ${sub}`, taskRow);
-  else if (cmd !== 'task' && COMMAND_HELP[cmd]) rejectUnknownFlags(flags, cmd, COMMAND_HELP[cmd]);
+  else if (stokesRow) rejectUnknownFlags(flags, `stokes ${sub}`, stokesRow);
+  else if (cmd !== 'task' && cmd !== 'stokes' && COMMAND_HELP[cmd]) rejectUnknownFlags(flags, cmd, COMMAND_HELP[cmd]);
 
   if (flags.cwd !== undefined && (typeof flags.cwd !== 'string' || !flags.cwd.trim())) {
     throw new UsageError('Flag --cwd requires a directory path.');
@@ -629,7 +716,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
 
   if (cmd === 'task') {
     if (!sub) throw new UsageError(`foundry task requires a subcommand: ${TASK_SUBCOMMANDS}; task --help lists their usage.`);
-    const taskFlags = { ...flags, _: rest.slice(1) };
+    const taskFlags = { ...flags, _: rest.slice(1), _env: options.env ?? process.env };
     const canonicalSub = TASK_ALIASES[sub] ?? sub;
     const isClose = canonicalSub === 'close';
     const closeTarget = isClose ? (flags.id ?? rest[1] ?? openTask(root)?.id ?? '') : '';
@@ -694,6 +781,9 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
     if (flags['changed-behaviour'] !== undefined && (flags['changed-behaviour'] === true || !String(flags['changed-behaviour']).trim())) {
       throw new UsageError('foundry commit --changed-behaviour requires a reason: --changed-behaviour "<why>"');
     }
+    if (flags.stokes !== undefined && (typeof flags.stokes !== 'string' || !flags.stokes.trim())) {
+      throw new UsageError('foundry commit --stokes requires manifest path(s): --stokes <path>[,<path>]');
+    }
     const hb = startProgressHeartbeat(flags['dry-run'] ? 'commit --dry-run' : 'commit', { ...hbOpts, useWorker: true });
     const started = Date.now();
     let payload;
@@ -703,6 +793,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
         verify: typeof flags.verify === 'string' ? flags.verify : null,
         base: typeof flags.base === 'string' && flags.base.trim() ? flags.base.trim() : 'HEAD',
         files: typeof flags.files === 'string' ? flags.files : null,
+        stokes: typeof flags.stokes === 'string' ? flags.stokes : null,
         mutate: Boolean(flags.mutate),
         inPlace: Boolean(flags['in-place']),
         strict: Boolean(flags.strict),
@@ -710,6 +801,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
         changedBehaviour: typeof flags['changed-behaviour'] === 'string' ? flags['changed-behaviour'].trim() : '',
         noRed: typeof flags['no-red'] === 'string' ? flags['no-red'].trim() : null,
         dryRun: Boolean(flags['dry-run']),
+        env: options.env ?? process.env,
       });
       hb.done(payload?.ok ? 'ok' : (payload?.code || 'failed'));
     } catch (err) {
@@ -804,6 +896,60 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
     if (flags.clear) {
       return { exitCode: 0, format, meta: { cmd }, payload: configureRepoSeal(root, { clear: true }) };
     }
+    if (flags.stokes !== undefined) {
+      if (flags.accept !== undefined || flags.clear) {
+        throw new UsageError('Cannot combine foundry seal --stokes with --accept or --clear.');
+      }
+      const active = openTask(root);
+      const inlineContract =
+        typeof flags.contract === 'string' && flags.contract.trim()
+          ? flags.contract
+          : flags.payload?.contract ?? flags.payload?.sigma ?? null;
+      const rawIn =
+        typeof flags.stokes === 'string' && flags.stokes.trim()
+          ? flags.stokes.trim()
+          : rest[0]
+            ? String(rest[0]).trim()
+            : null;
+      if (inlineContract === null && !rawIn) {
+        throw new UsageError('foundry seal --stokes requires <contract-file>, --contract "<dsl>", or --input <json> (with --out <manifest>).');
+      }
+      let outPath = typeof flags.out === 'string' && flags.out.trim() ? flags.out.trim() : null;
+      if (!outPath && rawIn) {
+        const absCandidate = isAbsolute(rawIn) ? resolve(rawIn) : resolve(effectiveCwd, rawIn);
+        const absIn = existsSync(absCandidate) ? absCandidate : resolve(root, rawIn);
+        if (existsSync(absIn)) {
+          try {
+            const parsed = JSON.parse(readFileSync(absIn, 'utf8'));
+            if (parsed && typeof parsed === 'object' && parsed.schema === SIGMA_SEAL_SCHEMA) {
+              outPath = normalizeOverrideFile(rawIn, root, effectiveCwd) || rawIn;
+            }
+          } catch {
+            /* not a sealed JSON manifest; require explicit --out */
+          }
+        }
+      }
+      if (!outPath) {
+        throw new UsageError('foundry seal --stokes requires --out <manifest-path> inside the repository.');
+      }
+      const normalizedOut = normalizeOverrideFile(outPath, root, effectiveCwd) || outPath;
+      const normalizedIn =
+        inlineContract === null && rawIn
+          ? existsSync(resolve(effectiveCwd, rawIn))
+            ? resolve(effectiveCwd, rawIn)
+            : rawIn
+          : null;
+      const sealed = configureStokesSeal(root, {
+        contract: inlineContract,
+        inputFile: normalizedIn,
+        out: normalizedOut,
+        provenance: 'owner-sealed',
+        taskId: active?.id ?? null,
+        env: options.env ?? process.env,
+        useHmac: true,
+      });
+      return { exitCode: 0, format, meta: { cmd, sub: 'stokes' }, payload: sealed };
+    }
     if (flags.accept !== undefined) {
       if (flags.accept === true || !String(flags.accept).trim()) {
         throw new UsageError('foundry seal --accept requires <test-file>: --accept <path>');
@@ -866,6 +1012,135 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
     return { exitCode: 0, format, meta: { cmd }, payload: configureRepoSeal(root, { globs, taskId: active?.id ?? null }) };
   }
 
+  if (cmd === 'stokes') {
+    if (!sub) {
+      throw new UsageError(`foundry stokes requires a subcommand: ${STOKES_SUBCOMMANDS}; stokes --help lists their usage.`);
+    }
+    if (sub === 'seal') {
+      if (flags.out === undefined || typeof flags.out !== 'string' || !flags.out.trim()) {
+        throw new UsageError('foundry stokes seal requires --out <manifest-path> inside the repository.');
+      }
+      const active = openTask(root);
+      const inlineContract =
+        typeof flags.contract === 'string' && flags.contract.trim()
+          ? flags.contract
+          : flags.payload?.contract ?? flags.payload?.sigma ?? null;
+      const rawIn =
+        typeof flags.file === 'string' && flags.file.trim()
+          ? flags.file.trim()
+          : rest[1]
+            ? String(rest[1]).trim()
+            : null;
+      if (inlineContract === null && !rawIn) {
+        throw new UsageError('foundry stokes seal requires <contract-file>, --file <path>, --contract "<dsl>", or --input <json>.');
+      }
+      const normalizedOut = normalizeOverrideFile(flags.out.trim(), root, effectiveCwd) || flags.out.trim();
+      const normalizedIn =
+        inlineContract === null && rawIn
+          ? existsSync(resolve(effectiveCwd, rawIn))
+            ? resolve(effectiveCwd, rawIn)
+            : rawIn
+          : null;
+      const sealed = configureStokesSeal(root, {
+        contract: inlineContract,
+        inputFile: normalizedIn,
+        out: normalizedOut,
+        provenance: 'agent-write-once',
+        taskId: active?.id ?? null,
+        env: options.env ?? process.env,
+        useHmac: !flags['no-hmac'],
+      });
+      return { exitCode: 0, format, meta: { cmd, sub }, payload: sealed };
+    }
+    if (sub === 'verify') {
+      if (flags.manifest === true) {
+        throw new UsageError('foundry stokes verify --manifest requires path(s): --manifest <path>[,<path>]');
+      }
+      const active = openTask(root);
+      const explicitManifests = [
+        ...(typeof flags.manifest === 'string' ? flags.manifest.split(',') : []),
+        ...rest.slice(1).flatMap((r) => String(r).split(',')),
+      ]
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const activeSealed = activeStokesManifestFiles(root);
+      const manifests = normalizeStokesManifestList(
+        explicitManifests.length
+          ? explicitManifests.map((m) => normalizeOverrideFile(m, root, effectiveCwd) || m)
+          : activeSealed
+      );
+      if (!manifests.length) {
+        return {
+          exitCode: 1,
+          format,
+          meta: { cmd, sub },
+          payload: {
+            ok: false,
+            code: 'STOKES_MANIFEST_MISSING',
+            error: 'No Stokes manifest specified and no active sealed Stokes manifests exist in this repository.',
+            fix: 'Pass a manifest path (foundry stokes verify <manifest>) or seal one first with foundry stokes seal.',
+          },
+        };
+      }
+      if (manifests.some((m) => activeSealed.includes(m))) {
+        const sealCheck = verifyRepoSeal(root, { taskId: active?.id ?? null, consumeOverrides: false });
+        if (!sealCheck.ok) {
+          return { exitCode: 1, format, meta: { cmd, sub }, payload: sealCheck };
+        }
+      }
+      const maxSamples = flags.samples !== undefined ? parsePositiveIntFlag('--samples', flags.samples) : 8;
+      const timeoutMs = resolveVerifyTimeoutMs(flags['timeout-ms']);
+      const baseRef = typeof flags.base === 'string' && flags.base.trim() ? flags.base.trim() : (active?.base_head || 'HEAD');
+      const hb = startProgressHeartbeat(`stokes verify`, { ...hbOpts, useWorker: true });
+      const started = Date.now();
+      let payload;
+      try {
+        const res = verifyStokesManifests(root, {
+          manifests,
+          timeoutMs,
+          env: options.env ?? process.env,
+          allowRepoKey: true,
+          requireSeal: false,
+          requireHmac: Boolean(flags['require-hmac']),
+          allowExternal: true,
+          ablate: Boolean(flags.ablate),
+          baseRef,
+          maxSamples,
+        });
+        const single = res.raw_results?.length === 1 ? res.raw_results[0] : null;
+        payload = res.ok
+          ? {
+              ok: true,
+              manifests: res.stokes.manifests,
+              ...(single?.sigma_id ? { sigma_id: single.sigma_id } : {}),
+              ...(single?.sigma_sha256 ? { sigma_sha256: single.sigma_sha256 } : {}),
+              proof_state: res.proof_state,
+              provenance: res.provenance,
+              law_code_digest: res.law_code_digest,
+              proof_token: res.proof_token,
+              proof_token_digest: res.proof_token_digest,
+              laws_passed: res.stokes.laws_passed,
+              laws_total: res.stokes.laws_total,
+              holonomy_passed: res.stokes.holonomy_passed,
+              holonomy_total: res.stokes.holonomy_total,
+              ...(single?.ablation ? { ablation: single.ablation } : {}),
+              ...(single?.concolic ? { concolic: single.concolic } : {}),
+              stokes_results: res.stokes.results,
+            }
+          : res;
+        hb.done(payload?.ok ? 'proven' : (payload?.code || 'failed'));
+      } catch (err) {
+        hb.done(err?.code || 'error');
+        throw err;
+      } finally {
+        hb.stop();
+      }
+      payload.duration_ms = Date.now() - started;
+      return { exitCode: payload.ok ? 0 : 1, format, meta: { cmd, sub }, payload };
+    }
+    throw new UsageError(`Unknown stokes subcommand '${sub}'. Use ${STOKES_SUBCOMMANDS}; stokes --help lists their usage.`);
+  }
+
   if (cmd === 'doctor') {
     if (flags['link-dir'] !== undefined && (flags['link-dir'] === true || !String(flags['link-dir']).trim())) {
       throw new UsageError('foundry doctor --link-dir requires a directory path: --link-dir <dir>');
@@ -900,6 +1175,12 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
     if (flags.cmd !== undefined && (typeof flags.cmd !== 'string' || !flags.cmd.trim())) {
       throw new UsageError('Flag --cmd requires a command: --cmd "<cmd>"');
     }
+    if (flags.stokes !== undefined && (typeof flags.stokes !== 'string' || !flags.stokes.trim())) {
+      throw new UsageError('Flag --stokes requires manifest path(s): --stokes <path>[,<path>]');
+    }
+    if (flags['stokes-ancestor'] && flags.commit === undefined && flags.range === undefined) {
+      throw new UsageError('Flag --stokes-ancestor requires --commit <sha> or --range <base..head>.');
+    }
     if (flags.commit !== undefined || flags.range !== undefined) {
       const mode = flags.commit !== undefined ? 'commit' : 'range';
       for (const incompatible of ['baseline', 'refresh', 'mutate', 'in-place', 'id', 'base']) {
@@ -922,6 +1203,9 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
         commit: flags.commit.trim(),
         commands: flags.verify ?? flags.cmd,
         timeoutMs: resolveVerifyTimeoutMs(flags['timeout-ms']),
+        stokes: typeof flags.stokes === 'string' ? flags.stokes : null,
+        stokesAncestor: Boolean(flags['stokes-ancestor']),
+        env: options.env ?? process.env,
       });
       hb.done(payload?.ok ? 'match' : (payload?.code || 'mismatch'));
     } catch (err) {
@@ -947,6 +1231,9 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
         commands: flags.verify ?? flags.cmd,
         timeoutMs: resolveVerifyTimeoutMs(flags['timeout-ms']),
         attestSquash: Boolean(flags['attest-squash']),
+        stokes: typeof flags.stokes === 'string' ? flags.stokes : null,
+        stokesAncestor: Boolean(flags['stokes-ancestor']),
+        env: options.env ?? process.env,
       });
       hb.done(payload?.ok ? 'ok' : (payload?.code || 'failed'));
     } catch (err) {
@@ -1005,6 +1292,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
     let verification;
     let baseline = null;
     let mutation = null;
+    let stokesLive = null;
     try {
       code = liveCodeChecks({ root: targetRoot, baseRef, taskId: task?.id ?? null });
       scope = task ? checkLiveScope({ root: targetRoot, task }) : { fires: false };
@@ -1037,9 +1325,20 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
           inPlace: Boolean(flags['in-place']),
         });
       }
+      if (typeof flags.stokes === 'string' && flags.stokes.trim()) {
+        hb.step('running Stokes physical verification...');
+        stokesLive = verifyStokesManifests(targetRoot, {
+          manifests: normalizeStokesManifestList(flags.stokes),
+          timeoutMs,
+          env: options.env ?? process.env,
+          allowRepoKey: true,
+          requireSeal: true,
+        });
+      }
       const baseOrLiveOk = baseline ? baseline.available && baseline.all_passed : code.ok && !scope.fires;
-      const ok = baseOrLiveOk && !mutation?.hollow;
-      hb.done(ok ? 'ok' : (mutation?.hollow ? 'HOLLOW_TEST_ORACLE' : 'failed'));
+      const stokesOk = !stokesLive || Boolean(stokesLive.ok);
+      const ok = baseOrLiveOk && !mutation?.hollow && stokesOk;
+      hb.done(ok ? 'ok' : (mutation?.hollow ? 'HOLLOW_TEST_ORACLE' : !stokesOk ? (stokesLive.code || 'STOKES_VERIFY_FAILED') : 'failed'));
       const activeOverrides = collectOverridesForAudit(targetRoot, { taskId: task?.id ?? null, includeConsumed: false });
       return {
         exitCode: ok ? 0 : 1,
@@ -1048,9 +1347,11 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
         payload: {
           ok,
           ...(mutation?.hollow ? { code: 'HOLLOW_TEST_ORACLE', error: mutation.error } : {}),
+          ...(!mutation?.hollow && !stokesOk ? { code: stokesLive.code || 'STOKES_VERIFY_FAILED', error: stokesLive.error } : {}),
           base_ref: baseRef,
           ...(baseline ? { base_head_tree_sha: baseline.base_head_tree_sha, timeout_ms: timeoutMs, baseline } : {}),
           ...(mutation ? { mutation } : {}),
+          ...(stokesLive ? { stokes: stokesLive.stokes ?? stokesLive } : {}),
           code_checks: code,
           scope,
           active_overrides: activeOverrides,
@@ -1102,7 +1403,8 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
         ? rest[0]
         : rest.map((arg) => (/\s/.test(arg) && !/^["'].*["']$/.test(arg) ? JSON.stringify(arg) : arg)).join(' ');
     const timeoutMs = flags['timeout-ms'] === undefined ? null : resolveVerifyTimeoutMs(flags['timeout-ms']);
-    const { NODE_TEST_CONTEXT: _nested, ...env } = process.env;
+    const env = stripStokesEnv(options.env ?? process.env);
+    delete env.NODE_TEST_CONTEXT;
     const started = Date.now();
     const res =
       timeoutMs === null
