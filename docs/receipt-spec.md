@@ -126,18 +126,18 @@ Compute lowercase hex `SHA-256` over `JSON.stringify(receipt)` of the canonical 
 
 ### Single commit (`foundry verify --commit <sha> --verify "<cmd>"`)
 
-1. Resolve `<sha>^{commit}` and parse all `Foundry-*` trailers via `git show -s --format=%(trailers:only,unfold) <sha>`. Any duplicate trailer key adds `duplicate-<key>` to `mismatches`.
-2. **Squash receipt path** (no `Foundry-Base`, has `Foundry-Squash-Base`):
+1. Resolve `<sha>^{commit}` (rejecting empty or `-`-prefixed refs) and parse all `Foundry-*` trailers via `git show -s --format=%(trailers:only,unfold) <sha>`. Any duplicate trailer key adds `duplicate-<key>` to `mismatches`. Commits that mix standard receipt trailers with `Foundry-Squash-*` trailers fail closed with `NO_RECEIPT`.
+2. **Squash receipt path** (any `Foundry-Squash-*` trailer and no standard receipt trailers):
    - Require `Foundry-Squash-Base`, `Foundry-Squash-Tree`, `Foundry-Squash-Diff`, and `Foundry-Squash-Chain` (otherwise `NO_RECEIPT`).
-   - Verify `Foundry-Squash-Base` is a 40-hex ancestor commit of `<sha>` (otherwise `BAD_BASE`).
+   - Verify `Foundry-Squash-Base` is a strict 40-hex ancestor commit of `<sha>` (`base !== sha`, otherwise `BAD_BASE`).
    - Require caller `--verify` commands (otherwise `NO_COMMANDS`); compare normalized string to `Foundry-Squash-Verify` (`verify-commands`).
    - Recompute `tree`, `diff`, and `chain` digests directly from Git (`tree`, `diff`, `chain`).
    - Check out `<sha>` into a temporary detached worktree and execute the caller's `--verify` commands (`verify`).
 3. **Standard receipt path**:
-   - Require `Foundry-Base`, `Foundry-Red`, and `Foundry-Frozen` (otherwise `NO_RECEIPT`).
-   - Verify `Foundry-Base` is a 40-hex ancestor commit of `<sha>` (otherwise `BAD_BASE`).
+   - Require `Foundry-Base`, `Foundry-Verify`, `Foundry-Red`, and `Foundry-Frozen` (otherwise `NO_RECEIPT`).
+   - Verify `Foundry-Base` is a strict 40-hex ancestor commit of `<sha>` (`base !== sha`, otherwise `BAD_BASE`).
    - Resolve commands from `--verify` (or local `ROADMAP.jsonl` entry if present; otherwise `NO_COMMANDS`). Compare normalized string to `Foundry-Verify` (`verify-commands`).
-   - Check out `<sha>` into a temporary detached worktree and re-run `verify[]`, red proof (unless `Foundry-Red` is `none-declared`), frozen proof, and diff micro-mutation proof (if `Foundry-Mutation` is present). Any inconclusive red result (`timed-out`, `base-fails`, `unavailable`) counts as a `red` mismatch.
+   - Check out `<sha>` into a temporary detached worktree and re-run `verify[]`, red proof (unless `Foundry-Red` is `none-declared`), frozen proof, and diff micro-mutation proof (if `Foundry-Mutation` is present). Any inconclusive red result (`timed-out`, `base-fails`, `unavailable`) counts as a `red` mismatch, and any inconclusive mutation result (`timed-out`, `unavailable`) counts as a `mutation` mismatch.
    - If `Foundry-Oracle: owner-sealed (<files>)` is present, verify every named file existed in `Foundry-Base` with an identical Git blob SHA in `<sha>` (`checked.oracle`); otherwise report it honestly under `claimed_only.oracle`.
    - Recompute `Foundry-Tree` (`<sha>^{tree}`) and `Foundry-Diff` (`computeTreeDiffDigest(base, tree)`).
    - If a matching local ledger entry exists, also check `Foundry-Proof`, `Foundry-Base`, and file-level `tree_digest`; otherwise report `proof` and `base` under `claimed_only`.
@@ -145,26 +145,26 @@ Compute lowercase hex `SHA-256` over `JSON.stringify(receipt)` of the canonical 
 
 ### Branch range (`foundry verify --range <base..head>` or `<base...head>`)
 
-1. Resolve `rangeBase` (`<base>` for `..`, `git merge-base <base> <head>` for `...`) and `rangeHead`, verifying ancestry (`INVALID_RANGE` on failure) and non-empty `git rev-list --reverse <rangeBase>..<rangeHead>` (`EMPTY_RANGE` if empty).
+1. Reject malformed or option-prefixed range specs (`USAGE_ERROR`). Resolve `rangeBase` (`<base>` for `..`, `git merge-base <base> <head>` for `...`) and `rangeHead`, verifying a common merge-base, ancestry, and successful `git rev-list --reverse <rangeBase>..<rangeHead>` (`INVALID_RANGE` on failure; `EMPTY_RANGE` if empty).
 2. Inspect every commit in chronological order:
-   - Unreceipted commits (including `Foundry-Task: <id> (unverified)` checkpoints) are recorded as `receipted: false`.
-   - Receipted commits are verified with `verifyCommit`; when valid, every commit in `<recBase>..<sha>` is marked covered.
+   - Plain commits and unverified checkpoints carrying only `Foundry-Task: <id> (unverified)` are recorded as `receipted: false`.
+   - Any commit carrying partial or complete standard receipt trailers (other than `Foundry-Task` alone) or any `Foundry-Squash-*` trailer is recorded as `receipted: true` and verified with `verifyCommit` (so truncated or tampered receipts fail closed instead of appearing unreceipted); when valid, every commit in `<recBase>..<sha>` is marked covered.
 3. Walk backwards from `rangeHead` through valid receipts (`cursor = rec.base`) until reaching `rangeBase` or an ancestor of `rangeBase`.
-4. `chain_continuous` is `true` if and only if the backward chain reached `rangeBase`, `uncovered_commits` is empty, and `failed_receipts` is empty. Otherwise the command exits `1` with `RECEIPT_MISMATCH` or `INCOMPLETE_PROOF_CHAIN`.
-5. When `--attest-squash` is set and `ok === true`, emit the `squash_trailers` array for the squash commit message.
+4. `chain_continuous` is `true` if and only if the backward chain reached `rangeBase`, `uncovered_commits` is empty, and `failed_receipts` is empty. Otherwise the command exits `1` with `NO_COMMANDS` (when every failed receipt lacked verification commands), `RECEIPT_MISMATCH`, or `INCOMPLETE_PROOF_CHAIN`.
+5. When `--attest-squash` is set and `ok === true`, emit the `squash_trailers` array with deduplicated task IDs and normalized verification steps for the squash commit message.
 
 ## Machine-readable error codes
 
 | Code | Trigger |
 | --- | --- |
-| `NO_RECEIPT` | Commit has no `Foundry-Base`/`Foundry-Red`/`Foundry-Frozen` or incomplete `Foundry-Squash-*` trailers. |
-| `BAD_BASE` | `Foundry-Base` or `Foundry-Squash-Base` is malformed or not an ancestor of the commit. |
+| `NO_RECEIPT` | Commit has no `Foundry-Base`/`Foundry-Verify`/`Foundry-Red`/`Foundry-Frozen`, incomplete `Foundry-Squash-*` trailers, or conflicting standard and squash trailers. |
+| `BAD_BASE` | `Foundry-Base` or `Foundry-Squash-Base` is malformed, equals the commit itself, or is not an ancestor of the commit. |
 | `NO_COMMANDS` | No `--verify` flag supplied and no matching local `ROADMAP.jsonl` entry exists. |
-| `INVALID_RANGE` | Range refs cannot be resolved or `<base>` is not an ancestor of `<head>`. |
+| `INVALID_RANGE` | Range refs cannot be resolved, share no merge-base, `<base>` is not an ancestor of `<head>`, or Git cannot enumerate the range. |
 | `EMPTY_RANGE` | Range contains zero commits. |
 | `RECEIPT_MISMATCH` | One or more receipted commits in `--range` failed verification. |
 | `INCOMPLETE_PROOF_CHAIN` | Commits in `--range` are not continuously covered by valid receipts back to `<base>`. |
 
 ## CI integration
 
-See [docs/ci/foundry-pr-check.yml](ci/foundry-pr-check.yml) for a ready-to-use GitHub Actions workflow that verifies pull request receipts in audit-summary mode by default and supports opt-in strict blocking (`strict: true`) plus squash-trailer generation (`attest_squash: true`).
+See [docs/ci/foundry-pr-check.yml](ci/foundry-pr-check.yml) for a ready-to-use GitHub Actions workflow that verifies pull request receipts in audit-summary mode by default and supports opt-in strict blocking (`strict: true`) plus squash-trailer generation (`attest_squash: true`). Both audit and strict modes fail closed on CLI invocation, empty/unparseable output, `INVALID_RANGE`, `USAGE_ERROR`, and `NO_COMMANDS` errors, while audit mode allows unreceipted commits and command-only (`verify-commands`) mismatches.

@@ -7,9 +7,10 @@ import { describe, it } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { executeCli } from '../cli/foundry.mjs';
 import { AGENT_MARKERS, checkPreCommitGate, setReceiptRequired } from '../lib/code-checks.mjs';
-import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
+import { FOUNDRY_CLI, FOUNDRY_ROOT, runnableFix } from '../lib/host-adapter.mjs';
 import { captureInPlaceSnapshots, evaluateBaselineVerification, proveChange, readBaselineCache } from '../lib/proof.mjs';
 import { runAdhocCommit, verifyCommit, verifyCommitRange } from '../lib/receipt.mjs';
+import { formatCliOutput } from '../lib/receipt-format.mjs';
 
 const CLI_PATH = join(FOUNDRY_ROOT, 'cli', 'foundry.mjs');
 const PROOF_URL = pathToFileURL(join(FOUNDRY_ROOT, 'lib', 'proof.mjs')).href;
@@ -312,6 +313,111 @@ describe('lib/proof.mjs and lib/receipt.mjs isolation & ticketless foundry commi
         assert.equal(lstatSync(linkPath).isSymbolicLink(), true);
         assert.equal(readlinkSync(linkPath), join(repo, 'mod.js'));
       }
+    });
+  });
+
+  it('expands foundry commit in runnableFix, enforces CLI help and flag validation contracts, and allows agent pure --help', () => {
+    // 1. runnableFix expands `foundry commit` alongside the other top-level commands
+    assert.equal(
+      runnableFix('Use foundry commit -m "fix" --verify "node --test"'),
+      `Use ${FOUNDRY_CLI} commit -m "fix" --verify "node --test"`
+    );
+
+    // 2. `foundry help <command>` and `foundry help task <subcommand>` resolve targeted help and fail on unknown names
+    const helpCommit = executeCli(['help', 'commit'], tmpdir());
+    assert.equal(helpCommit.exitCode, 0);
+    assert.equal(helpCommit.payload.command, 'commit');
+    assert.ok(helpCommit.payload.flags.strict);
+
+    const helpTaskIndex = executeCli(['help', 'task'], tmpdir());
+    assert.equal(helpTaskIndex.exitCode, 0);
+    assert.equal(helpTaskIndex.payload.command, 'task');
+    assert.ok(helpTaskIndex.payload.subcommands.close);
+    assert.equal(helpTaskIndex.payload.aliases.get, 'show');
+    assert.match(formatCliOutput(helpTaskIndex.payload, 'text'), /Aliases:.*get -> show/);
+    assert.match(formatCliOutput(helpTaskIndex.payload, 'md'), /\*\*Aliases:\*\*.*`get` -> `show`/);
+
+    const helpAlias = executeCli(['help', 'task', 'get'], tmpdir());
+    assert.equal(helpAlias.exitCode, 0);
+    assert.equal(helpAlias.payload.alias_of, 'show');
+    assert.match(formatCliOutput(helpAlias.payload, 'text'), /Alias of: foundry task show/);
+    assert.match(formatCliOutput(helpAlias.payload, 'md'), /\*\*Alias of:\*\* `foundry task show`/);
+
+    const helpVerify = executeCli(['verify', '--help'], tmpdir());
+    assert.match(helpVerify.payload.usage, /--range <a\.\.b> \[--verify "<cmd>"\] \[--attest-squash\]/);
+
+    assert.throws(() => executeCli(['help', 'bogus'], tmpdir()), (err) => err?.code === 'USAGE_ERROR');
+    assert.throws(() => executeCli(['help', 'task', 'bogus'], tmpdir()), (err) => err?.code === 'USAGE_ERROR');
+
+    // 3. Missing flag values and mutually exclusive verify flags fail closed with USAGE_ERROR
+    withTicketlessRepo((repo, dataDir) => {
+      for (const badArgs of [
+        ['commit', '-m', '--verify', 'node check.mjs'],
+        ['commit', '-m', 'msg', '--files'],
+        ['commit', '-m', 'msg', '--verify'],
+        ['commit', '-m', 'msg', '--base'],
+        ['task', 'status', '--repo'],
+        ['task', 'status', '--cwd'],
+        ['task', 'add', '--input'],
+        ['verify', '--commit', 'HEAD', '--range', 'HEAD~1..HEAD'],
+        ['verify', '--attest-squash'],
+        ['verify', '--commit', 'HEAD', '--mutate'],
+        ['verify', '--range', 'HEAD~1..HEAD', '--baseline'],
+        ['verify', '--commit', '   '],
+        ['verify', '--commit', 'HEAD', '--verify'],
+      ]) {
+        assert.throws(
+          () => executeCli(badArgs, repo),
+          (err) => err?.code === 'USAGE_ERROR',
+          `expected USAGE_ERROR for: ${badArgs.join(' ')}`
+        );
+      }
+
+      // 4. Formatter preserves claimed_verify on NO_COMMANDS errors and claimed_only on verify --commit
+      const errText = formatCliOutput(
+        { ok: false, code: 'NO_COMMANDS', error: 'Pass --verify', claimed_verify: 'node check.mjs' },
+        'text'
+      );
+      assert.match(errText, /Claimed verify \(untrusted\): node check\.mjs/);
+      const commitMd = formatCliOutput(
+        {
+          ok: true,
+          match: true,
+          commit: 'a'.repeat(40),
+          base: 'b'.repeat(40),
+          task: 'adhoc',
+          commands_from: 'caller',
+          checked: { tree: true, diff: true },
+          claimed_only: { base: 'b'.repeat(40), red: 'none-declared (docs)' },
+          mismatches: [],
+        },
+        'md'
+      );
+      assert.match(commitMd, /\| Claimed only \(red\) \| none-declared \(docs\) \|/);
+
+      // 5. Agent shell permits read-only pure --help on human-only commands while blocking writes even with --help
+      const agentEnv = { ...ownerEnv(dataDir), CLAUDECODE: '1' };
+      for (const helpArgs of [
+        ['seal', '--help'],
+        ['allow', '--help'],
+        ['task', 'correct', '--help'],
+        ['task', 'update-status', '--help'],
+      ]) {
+        const res = spawnSync(process.execPath, [CLI_PATH, ...helpArgs, '--repo', repo], {
+          env: agentEnv,
+          encoding: 'utf8',
+          windowsHide: true,
+        });
+        assert.equal(res.status, 0, `${helpArgs.join(' ')} failed: ${res.stdout}${res.stderr}`);
+        assert.equal(JSON.parse(res.stdout.trim()).ok, true);
+      }
+      const writeWithHelp = spawnSync(
+        process.execPath,
+        [CLI_PATH, 'allow', 'deleted-test', '--why', 'bypass attempt', '--help', '--repo', repo],
+        { env: agentEnv, encoding: 'utf8', windowsHide: true }
+      );
+      assert.equal(writeWithHelp.status, 1);
+      assert.equal(JSON.parse(writeWithHelp.stdout.trim()).code, 'HUMAN_ONLY');
     });
   });
 });

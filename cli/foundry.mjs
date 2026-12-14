@@ -125,7 +125,7 @@ const COMMAND_HELP = {
     },
   },
   verify: {
-    usage: 'verify [<id>] [--mutate] [--in-place] [--baseline [--refresh]] | verify --commit <sha> [--verify "<cmd>"] | verify --range <a..b> [--attest-squash]',
+    usage: 'verify [<id>] [--mutate] [--in-place] [--baseline [--refresh]] | verify --commit <sha> [--verify "<cmd>"] | verify --range <a..b> [--verify "<cmd>"] [--attest-squash]',
     about: 'Live code and scope checks for the active task, a baseline run, a commit receipt check, or a branch range proof.',
     flags: {
       id: 'entry id (default: active task)',
@@ -488,7 +488,7 @@ export function parseCliArgs(argv) {
     if (arg === '-m') {
       const next = argv[i + 1];
       const spec = specFor('message');
-      if (next !== undefined && next !== '--' && !isHelpToken(next)) {
+      if (next !== undefined && next !== '--' && !isHelpToken(next) && (!next.startsWith('--') || !isFlagName(next))) {
         set('message', argv[++i], spec);
       } else {
         flags.message = true;
@@ -502,6 +502,9 @@ export function parseCliArgs(argv) {
     flags._.push(arg);
   }
 
+  if (flags.input === true || flags.payload === true) {
+    throw new UsageError('Flag --input requires a JSON payload.');
+  }
   const rawJson = flags.input ?? flags.payload;
   if (typeof rawJson === 'string') {
     try {
@@ -559,6 +562,24 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
 
   if (!cmd || cmd === 'help') {
     rejectUnknownFlags(flags, cmd ?? '', { flags: GLOBAL_FLAGS });
+    if (cmd === 'help' && rest.length > 0) {
+      const target = rest[0];
+      if (target === 'task') {
+        const helpSub = rest[1];
+        if (!helpSub) {
+          const subcommands = Object.fromEntries(Object.entries(TASK_HELP).map(([name, row]) => [name, row.usage]));
+          return { ...helpRow('task', COMMAND_HELP.task, { subcommands, aliases: TASK_ALIASES, more: 'foundry task <subcommand> --help lists its flags' }), format };
+        }
+        const canonical = TASK_ALIASES[helpSub] ?? helpSub;
+        const row = TASK_HELP[canonical];
+        if (!row) throw new UsageError(`Unknown task subcommand '${helpSub}'. Use ${TASK_SUBCOMMANDS}; task <subcommand> --help lists its flags.`);
+        return { ...helpRow(`task ${helpSub}`, row, TASK_ALIASES[helpSub] ? { alias_of: TASK_ALIASES[helpSub] } : {}), format };
+      }
+      if (!Object.hasOwn(COMMAND_HELP, target)) {
+        throw new UsageError(`Unknown command '${target}'. Expected ${Object.keys(COMMAND_HELP).join('|')}.`);
+      }
+      return { ...helpRow(target, COMMAND_HELP[target]), format };
+    }
     let pkgVersion = '2.0.0';
     try {
       pkgVersion = JSON.parse(readFileSync(join(FOUNDRY_ROOT, 'plugin.json'), 'utf8'))?.version || pkgVersion;
@@ -572,7 +593,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
         ok: true,
         name: 'foundry',
         version: pkgVersion,
-        commands: ['task', 'commit', 'allow', 'require-receipt', 'seal', 'doctor', 'verify', 'impact', 'run'],
+        commands: Object.keys(COMMAND_HELP),
         help: Object.fromEntries(Object.entries(COMMAND_HELP).map(([name, row]) => [name, { ...row, usage: `foundry ${row.usage}` }])),
         global_flags: GLOBAL_FLAGS,
       },
@@ -595,6 +616,12 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
   if (taskRow) rejectUnknownFlags(flags, `task ${sub}`, taskRow);
   else if (cmd !== 'task' && COMMAND_HELP[cmd]) rejectUnknownFlags(flags, cmd, COMMAND_HELP[cmd]);
 
+  if (flags.cwd !== undefined && (typeof flags.cwd !== 'string' || !flags.cwd.trim())) {
+    throw new UsageError('Flag --cwd requires a directory path.');
+  }
+  if (flags.repo !== undefined && (typeof flags.repo !== 'string' || !flags.repo.trim())) {
+    throw new UsageError('Flag --repo requires a directory path.');
+  }
   const effectiveCwd = flags.cwd ? resolve(defaultCwd, String(flags.cwd)) : resolve(defaultCwd);
   const root = flags.repo
     ? resolve(defaultCwd, String(flags.repo))
@@ -651,6 +678,15 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
           fix: `Run foundry task close ${active.id} --commit "<msg>" (or foundry task checkpoint --commit "<msg>" for an unverified mid-task commit).`,
         },
       };
+    }
+    if (flags.verify !== undefined && (typeof flags.verify !== 'string' || !flags.verify.trim())) {
+      throw new UsageError('foundry commit --verify requires a command: --verify "<cmd>"');
+    }
+    if (flags.files !== undefined && (typeof flags.files !== 'string' || !flags.files.trim())) {
+      throw new UsageError('foundry commit --files requires one or more paths or globs: --files <a,b>');
+    }
+    if (flags.base !== undefined && (typeof flags.base !== 'string' || !flags.base.trim())) {
+      throw new UsageError('foundry commit --base requires a commit ref: --base <ref>');
     }
     if (flags['no-red'] !== undefined && (flags['no-red'] === true || !String(flags['no-red']).trim())) {
       throw new UsageError('foundry commit --no-red requires a reason: --no-red "<why>"');
@@ -783,6 +819,8 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
         if (!existsSync(join(root, rel))) {
           return {
             exitCode: 1,
+            format,
+            meta: { cmd },
             payload: {
               ok: false,
               code: 'ACCEPTANCE_FILE_MISSING',
@@ -849,16 +887,39 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
     return { exitCode: payload.ok === false ? 1 : 0, payload, format, meta: { cmd } };
   }
 
+  if (cmd === 'verify') {
+    if (flags.commit !== undefined && flags.range !== undefined) {
+      throw new UsageError('Cannot combine --commit with --range.');
+    }
+    if (flags['attest-squash'] && flags.range === undefined) {
+      throw new UsageError('Flag --attest-squash requires --range <base..head>.');
+    }
+    if (flags.verify !== undefined && (typeof flags.verify !== 'string' || !flags.verify.trim())) {
+      throw new UsageError('Flag --verify requires a command: --verify "<cmd>"');
+    }
+    if (flags.cmd !== undefined && (typeof flags.cmd !== 'string' || !flags.cmd.trim())) {
+      throw new UsageError('Flag --cmd requires a command: --cmd "<cmd>"');
+    }
+    if (flags.commit !== undefined || flags.range !== undefined) {
+      const mode = flags.commit !== undefined ? 'commit' : 'range';
+      for (const incompatible of ['baseline', 'refresh', 'mutate', 'in-place', 'id', 'base']) {
+        if (flags[incompatible] !== undefined) {
+          throw new UsageError(`Cannot combine --${incompatible} with --${mode}.`);
+        }
+      }
+    }
+  }
+
   if (cmd === 'verify' && flags.commit !== undefined) {
-    if (typeof flags.commit !== 'string' || flags.commit.startsWith('-')) {
+    if (typeof flags.commit !== 'string' || !flags.commit.trim() || flags.commit.trim().startsWith('-')) {
       throw new UsageError('foundry verify --commit requires a commit: --commit <sha> [--verify "<cmd>"]');
     }
-    const hb = startProgressHeartbeat(`verify --commit ${flags.commit.slice(0, 12)}`, { ...hbOpts, useWorker: true });
+    const hb = startProgressHeartbeat(`verify --commit ${flags.commit.trim().slice(0, 12)}`, { ...hbOpts, useWorker: true });
     const started = Date.now();
     let payload;
     try {
       payload = verifyCommit(root, {
-        commit: flags.commit,
+        commit: flags.commit.trim(),
         commands: flags.verify ?? flags.cmd,
         timeoutMs: resolveVerifyTimeoutMs(flags['timeout-ms']),
       });
@@ -874,15 +935,15 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
   }
 
   if (cmd === 'verify' && flags.range !== undefined) {
-    if (typeof flags.range !== 'string' || !flags.range.includes('..') || flags.range.startsWith('-')) {
-      throw new UsageError('foundry verify --range requires a commit range: --range <base..head> [--attest-squash]');
+    if (typeof flags.range !== 'string' || !flags.range.trim() || !flags.range.includes('..') || flags.range.trim().startsWith('-')) {
+      throw new UsageError('foundry verify --range requires a commit range: --range <base..head> [--verify "<cmd>"] [--attest-squash]');
     }
-    const hb = startProgressHeartbeat(`verify --range ${flags.range}`, { ...hbOpts, useWorker: true });
+    const hb = startProgressHeartbeat(`verify --range ${flags.range.trim()}`, { ...hbOpts, useWorker: true });
     const started = Date.now();
     let payload;
     try {
       payload = verifyCommitRange(root, {
-        range: flags.range,
+        range: flags.range.trim(),
         commands: flags.verify ?? flags.cmd,
         timeoutMs: resolveVerifyTimeoutMs(flags['timeout-ms']),
         attestSquash: Boolean(flags['attest-squash']),
@@ -1078,18 +1139,29 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
     return { exitCode, rawOutput, payload: null, format: 'raw' };
   }
 
-  throw new UsageError(`Unknown command '${cmd}'. Expected task|commit|allow|require-receipt|seal|doctor|verify|impact|run.`);
+  throw new UsageError(`Unknown command '${cmd}'. Expected ${Object.keys(COMMAND_HELP).join('|')}.`);
 }
 
 // Each host sets an agent marker in the shells its agent runs, not in the owner's terminal. The harness
 // guard reads command text and misses a CLI path held in a variable; this check sees the process.
+const READ_ONLY_HELP_KEYS = new Set(['_', 'help', 'h', 'json', 'format', 'repo', 'cwd']);
+
+function isPureHelpQuery(flags, expectedPositionals) {
+  if (flags.help !== true && flags.h !== true) return false;
+  if (flags._.length !== expectedPositionals) return false;
+  return Object.keys(flags).every((k) => READ_ONLY_HELP_KEYS.has(k));
+}
+
 function humanOnlyWrite(argv) {
   const flags = parseCliArgs(argv);
   const [cmd, sub] = flags._;
-  if (cmd === 'allow') return !flags.list;
+  if (cmd === 'allow') return !flags.list && !isPureHelpQuery(flags, 1);
   if (cmd === 'require-receipt') return sub !== undefined;
-  if (cmd === 'seal') return !flags.list && !flags.check;
-  return cmd === 'task' && (sub === 'correct' || sub === 'update-status');
+  if (cmd === 'seal') return !flags.list && !flags.check && !isPureHelpQuery(flags, 1);
+  if (cmd === 'task' && (sub === 'correct' || sub === 'update-status')) {
+    return !isPureHelpQuery(flags, 2);
+  }
+  return false;
 }
 
 function main() {

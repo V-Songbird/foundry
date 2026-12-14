@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { executeCli } from '../cli/foundry.mjs';
+import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
+import { formatCliOutput } from '../lib/receipt-format.mjs';
 
 function withRangeRepo(fn) {
   const repo = mkdtempSync(join(tmpdir(), 'foundry-range-'));
@@ -208,6 +210,200 @@ describe('tree-bound commit receipts (Foundry-Tree / Foundry-Diff) and squash-su
       assert.equal(tamperedSquash.payload.checked.tree, false);
       assert.equal(tamperedSquash.payload.checked.diff, false);
       assert.equal(tamperedSquash.payload.checked.chain, false);
+    });
+  });
+
+  it('fails closed on truncated or mixed receipts, self-base trailers, malformed ranges, and NO_COMMANDS, and deduplicates squash attestations', () => {
+    withRangeRepo((repo) => {
+      const mainBase = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+      writeFileSync(join(repo, 'step1.mjs'), "import { a } from './mod.js'; if (a < 1) process.exit(1);\n");
+      writeFileSync(join(repo, 'step2.mjs'), "import { a, b } from './mod.js'; if (a < 1 || b < 1) process.exit(1);\n");
+      writeFileSync(join(repo, 'step3.mjs'), "import { b } from './mod.js'; if (b < 1) process.exit(1);\n");
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'add multi-step checks'], { cwd: repo });
+      const baseAfterSteps = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+
+      execFileSync('git', ['checkout', '-q', '-b', 'tighten'], { cwd: repo });
+
+      // Task 001 and 002 share `node step2.mjs` to test squash verify deduplication
+      executeCli(
+        ['task', 'add', '--title', 'Step one', '--touches', 'mod.js,mod.test.mjs', '--verify', 'node check.mjs && node step1.mjs && node step2.mjs'],
+        repo
+      );
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'mod.js'), 'export const a = 5;\nexport const b = 1;\n');
+      writeFileSync(join(repo, 'mod.test.mjs'), "const m = await import('./mod.js');\nif (m.a !== 5) process.exit(1);\n");
+      assert.equal(executeCli(['task', 'close', '001', '--commit', 'feat: step one'], repo).exitCode, 0);
+
+      executeCli(
+        ['task', 'add', '--title', 'Step two', '--touches', 'mod.js,mod.test.mjs', '--verify', 'node check.mjs && node step2.mjs && node step3.mjs'],
+        repo
+      );
+      executeCli(['task', 'start', '002'], repo);
+      writeFileSync(join(repo, 'mod.js'), 'export const a = 5;\nexport const b = 6;\n');
+      writeFileSync(join(repo, 'mod.test.mjs'), "const m = await import('./mod.js');\nif (m.a !== 5 || m.b !== 6) process.exit(1);\n");
+      assert.equal(
+        executeCli(['task', 'close', '002', '--changed-behaviour', 'assert b=6', '--commit', 'feat: step two'], repo).exitCode,
+        0
+      );
+
+      // 1. --attest-squash deduplicates overlapping verify steps across the chain
+      const attested = executeCli(['verify', '--range', `${baseAfterSteps}..HEAD`, '--attest-squash'], repo);
+      assert.equal(attested.exitCode, 0, JSON.stringify(attested.payload));
+      assert.ok(
+        attested.payload.squash_trailers.includes(
+          'Foundry-Squash-Verify: node check.mjs && node step1.mjs && node step2.mjs && node step3.mjs'
+        ),
+        JSON.stringify(attested.payload.squash_trailers)
+      );
+
+      // 2. Range formatter renders commit breakdown in text and md
+      const rangeMd = formatCliOutput(attested.payload, 'md');
+      assert.match(rangeMd, /\| Commit \| Receipted \| Status \| Task \| Mismatches \|/);
+      assert.match(rangeMd, /\| `001` \|/);
+      const rangeText = formatCliOutput(attested.payload, 'text');
+      assert.match(rangeText, /Commit breakdown:/);
+      assert.match(rangeText, /task=002/);
+
+      // 3. Removing ROADMAP.jsonl and omitting --verify returns top-level NO_COMMANDS and preserves commit task ids
+      rmSync(join(repo, 'ROADMAP.jsonl'), { force: true });
+      const noCmds = executeCli(['verify', '--range', `${baseAfterSteps}..HEAD`], repo);
+      assert.equal(noCmds.exitCode, 1);
+      assert.equal(noCmds.payload.code, 'NO_COMMANDS');
+      assert.equal(noCmds.payload.commits[0].task, '001');
+      assert.equal(noCmds.payload.commits[1].task, '002');
+
+      // 4. Stripping Foundry-Frozen or Foundry-Verify from a receipted commit fails closed as RECEIPT_MISMATCH (never unreceipted)
+      const tipMsg = execFileSync('git', ['log', '-1', '--format=%B'], { cwd: repo, encoding: 'utf8' });
+      for (const strippedTrailer of ['Foundry-Frozen', 'Foundry-Verify']) {
+        const truncated = tipMsg.replace(new RegExp(`^${strippedTrailer}: .*$`, 'm'), '').trim();
+        execFileSync('git', ['commit', '-q', '--amend', '-m', truncated], { cwd: repo });
+        const commitRes = executeCli(['verify', '--commit', 'HEAD', '--verify', 'node check.mjs && node step2.mjs && node step3.mjs'], repo);
+        assert.equal(commitRes.exitCode, 1);
+        assert.equal(commitRes.payload.code, 'NO_RECEIPT', strippedTrailer);
+        const rangeRes = executeCli(['verify', '--range', `${baseAfterSteps}..HEAD`, '--verify', 'node check.mjs && node step2.mjs && node step3.mjs'], repo);
+        assert.equal(rangeRes.exitCode, 1);
+        assert.equal(rangeRes.payload.code, 'RECEIPT_MISMATCH', strippedTrailer);
+        assert.equal(rangeRes.payload.commits.at(-1).receipted, true, strippedTrailer);
+        assert.equal(rangeRes.payload.commits.at(-1).code, 'NO_RECEIPT', strippedTrailer);
+      }
+
+      // 5. Mixing standard and squash trailers fails closed with NO_RECEIPT
+      const mixedMsg = `${tipMsg.trim()}\nFoundry-Squash-Base: ${baseAfterSteps}\n`;
+      execFileSync('git', ['commit', '-q', '--amend', '-m', mixedMsg], { cwd: repo });
+      const mixedRes = executeCli(['verify', '--commit', 'HEAD', '--verify', 'node check.mjs'], repo);
+      assert.equal(mixedRes.exitCode, 1);
+      assert.equal(mixedRes.payload.code, 'NO_RECEIPT');
+      assert.match(mixedRes.payload.error, /Conflicting/);
+
+      // 6. Truncated squash receipt missing Foundry-Squash-Base still enters squash error path
+      execFileSync('git', ['commit', '-q', '--amend', '-m', `feat: bad squash\n\nFoundry-Squash-Tree: ${'a'.repeat(40)}\n`], { cwd: repo });
+      const badSquash = executeCli(['verify', '--commit', 'HEAD', '--verify', 'node check.mjs'], repo);
+      assert.equal(badSquash.exitCode, 1);
+      assert.equal(badSquash.payload.code, 'NO_RECEIPT');
+      assert.match(badSquash.payload.error, /Incomplete Foundry-Squash/);
+
+      // 7. Malformed ranges fail with USAGE_ERROR, and orphan/disjoint 3-dot range fails with INVALID_RANGE
+      assert.throws(() => executeCli(['verify', '--range', `${mainBase}..${baseAfterSteps}..HEAD`], repo), (err) => err?.code === 'USAGE_ERROR');
+      assert.throws(() => executeCli(['verify', '--range', `${mainBase}..--all`], repo), (err) => err?.code === 'USAGE_ERROR');
+      execFileSync('git', ['checkout', '-q', '--orphan', 'orphan-branch'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '--allow-empty', '-m', 'orphan root'], { cwd: repo });
+      const disjoint = executeCli(['verify', '--range', 'main...orphan-branch', '--verify', 'node check.mjs'], repo);
+      assert.equal(disjoint.exitCode, 1);
+      assert.equal(disjoint.payload.code, 'INVALID_RANGE');
+      assert.match(disjoint.payload.error, /merge-base/i);
+    });
+  });
+
+  it('executes the embedded docs/ci/foundry-pr-check.yml script and fails closed on workflow, CLI, and integrity errors', () => {
+    const workflowSrc = readFileSync(join(FOUNDRY_ROOT, 'docs', 'ci', 'foundry-pr-check.yml'), 'utf8');
+    const match = /node - <<'EOF'\r?\n([\s\S]*?)\r?\n\s*EOF/.exec(workflowSrc);
+    assert.ok(match, 'expected embedded node script in docs/ci/foundry-pr-check.yml');
+    const script = match[1];
+    const cliPath = join(FOUNDRY_ROOT, 'cli', 'foundry.mjs');
+
+    withRangeRepo((repo) => {
+      const mainBase = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+      execFileSync('git', ['checkout', '-q', '-b', 'pr-branch'], { cwd: repo });
+      writeFileSync(join(repo, 'mod.js'), 'export const a = 42;\nexport const b = 1;\n');
+      writeFileSync(join(repo, 'mod.test.mjs'), "const m = await import('./mod.js');\nif (m.a !== 42) process.exit(1);\n");
+      const committed = executeCli(['commit', '-m', 'feat: set a to 42', '--verify', 'node check.mjs'], repo);
+      assert.equal(committed.exitCode, 0, JSON.stringify(committed.payload));
+      const headSha = committed.payload.commit.head;
+
+      const runPrScript = (envOverrides) => {
+        const summaryFile = join(repo, `.gh-summary-${Math.random().toString(36).slice(2)}.md`);
+        const res = spawnSync(process.execPath, ['-'], {
+          cwd: repo,
+          input: script,
+          encoding: 'utf8',
+          windowsHide: true,
+          env: {
+            ...process.env,
+            FOUNDRY_CLI: cliPath,
+            BASE_SHA: mainBase,
+            HEAD_SHA: headSha,
+            VERIFY_CMD: 'node check.mjs',
+            STRICT_MODE: 'false',
+            ATTEST_SQUASH: 'false',
+            TIMEOUT_MS: '30000',
+            GITHUB_STEP_SUMMARY: summaryFile,
+            ...envOverrides,
+          },
+        });
+        const summary = (() => {
+          try {
+            return readFileSync(summaryFile, 'utf8');
+          } catch {
+            return '';
+          }
+        })();
+        rmSync(summaryFile, { force: true });
+        return { ...res, summary };
+      };
+
+      // 1. Valid continuous range with ATTEST_SQUASH=true passes and writes squash trailers to summary
+      const pass = runPrScript({ ATTEST_SQUASH: 'true', STRICT_MODE: 'true' });
+      assert.equal(pass.status, 0, pass.stdout + pass.stderr);
+      assert.match(pass.summary, /Foundry-Squash-Chain:/);
+
+      // 2. Audit mode allows verify-commands-only mismatch (different command that still proves red/frozen/tree/diff)
+      const cmdOnlyAudit = runPrScript({ VERIFY_CMD: 'node check.mjs && node -e 0', STRICT_MODE: 'false' });
+      assert.equal(cmdOnlyAudit.status, 0, cmdOnlyAudit.stdout + cmdOnlyAudit.stderr);
+      const cmdOnlyStrict = runPrScript({ VERIFY_CMD: 'node check.mjs && node -e 0', STRICT_MODE: 'true' });
+      assert.equal(cmdOnlyStrict.status, 1);
+
+      // 3. Audit mode fails closed on INVALID_RANGE, USAGE_ERROR, empty VERIFY_CMD, and missing/crashed CLI
+      const badRange = runPrScript({ BASE_SHA: 'deadbeef'.repeat(5), STRICT_MODE: 'false' });
+      assert.equal(badRange.status, 1);
+      assert.match(badRange.summary, /Error \(`INVALID_RANGE`\)/);
+
+      const badTimeout = runPrScript({ TIMEOUT_MS: 'not-a-number', STRICT_MODE: 'false' });
+      assert.notEqual(badTimeout.status, 0);
+      assert.match(badTimeout.summary, /Error \(`USAGE_ERROR`\)/);
+
+      const emptyCmd = runPrScript({ VERIFY_CMD: '   ', STRICT_MODE: 'false' });
+      assert.equal(emptyCmd.status, 1);
+      assert.match(emptyCmd.summary, /MISSING_VERIFY_COMMAND/);
+
+      const missingCli = runPrScript({ FOUNDRY_CLI: join(repo, 'does-not-exist.mjs'), STRICT_MODE: 'false' });
+      assert.notEqual(missingCli.status, 0);
+      assert.match(missingCli.summary, /EMPTY_CLI_OUTPUT/);
+
+      // 4. EMPTY_RANGE (BASE_SHA === HEAD_SHA) passes in audit mode and fails in strict mode
+      const emptyAudit = runPrScript({ BASE_SHA: headSha, HEAD_SHA: headSha, STRICT_MODE: 'false' });
+      assert.equal(emptyAudit.status, 0, emptyAudit.stdout + emptyAudit.stderr);
+      assert.match(emptyAudit.summary, /EMPTY_RANGE/);
+      const emptyStrict = runPrScript({ BASE_SHA: headSha, HEAD_SHA: headSha, STRICT_MODE: 'true' });
+      assert.equal(emptyStrict.status, 1);
+
+      // 5. Truncated receipt fails closed even in audit mode
+      const origMsg = execFileSync('git', ['log', '-1', '--format=%B'], { cwd: repo, encoding: 'utf8' });
+      execFileSync('git', ['commit', '-q', '--amend', '-m', origMsg.replace(/^Foundry-Frozen: .*$/m, '').trim()], { cwd: repo });
+      const truncatedHead = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+      const truncatedAudit = runPrScript({ HEAD_SHA: truncatedHead, STRICT_MODE: 'false' });
+      assert.equal(truncatedAudit.status, 1);
+      assert.match(truncatedAudit.stderr, /integrity failure/i);
     });
   });
 });
