@@ -5,14 +5,15 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { executeCli, parseCliArgs } from '../cli/foundry.mjs';
-import { PRIORITY_WEIGHT, splitVerifySteps, VALID_STATUSES } from '../lib/ledger.mjs';
+import { COMMAND_SCHEMAS, executeCli, GLOBAL_FLAG_SCHEMA, parseCliArgs, TASK_SCHEMAS } from '../cli/foundry.mjs';
+import { PRIORITY_WEIGHT, splitVerifySteps, TASK_HELP, VALID_STATUSES } from '../lib/ledger.mjs';
 import { AGENT_MARKERS, allCatalogues, checkDeletedTests, checkHarnessGuard, checkPreCommitGate, checkScope, checkSource, readOverrides, specsForCatalogue } from '../lib/code-checks.mjs';
 import { collapseTemplates } from '../lib/compressor.mjs';
 import { FOUNDRY_ROOT, RULESET, SUBAGENT_RULESET } from '../lib/host-adapter.mjs';
 import { checkDepGuard, checkImportGuard } from '../lib/dep-gates.mjs';
 import { evaluateStopGate } from '../hooks/stop.mjs';
-import { checkFoundryPackage, computePackagedTreeDigest, inspectInstalledHosts } from '../lib/doctor-hooks.mjs';
+import { checkFoundryPackage, computePackagedTreeDigest, hostSyncCommand, inspectInstalledHosts, installFoundryLinkShim } from '../lib/doctor-hooks.mjs';
+import { formatCliOutput, resolveOutputFormat } from '../lib/receipt-format.mjs';
 
 // task --help is an index of usages; each subcommand's own --help carries its flags.
 const taskHelpRows = (dir) =>
@@ -985,7 +986,6 @@ describe('field report: reading the overrides into a file is still a read', () =
         'foundry allow --list > ../.foundry/over*',
         'foundry allow --list > out.{txt,json}',
         'foundry allow --list > >(tee out.txt)',
-        'foundry allow --list > .fou"ndry"/list.json',
         'foundry allow --list > .foundr\\y/list.json',
         'foundry allow --list > out.txt 2> $HOME/.foundry/err.txt',
         'foundry allow --list >& ~/.foundry/list.json',
@@ -997,6 +997,8 @@ describe('field report: reading the overrides into a file is still a read', () =
       ]) {
         assert.equal(guard(repo, command)?.code, 'AGENT_OVERRIDE_BLOCKED', command);
       }
+      // Shell dequoting resolves `.fou"ndry"/list.json` to repo-local `.foundry/list.json` (blocked as HARNESS_STATE_PROTECTED).
+      assert.equal(guard(repo, 'foundry allow --list > .fou"ndry"/list.json')?.code, 'HARNESS_STATE_PROTECTED');
       for (const command of [
         'foundry allow --list > $env:USERPROFILE\\.foundry\\list.json',
         'foundry allow --list > "$HOME\\.foundry\\list.json"',
@@ -1613,9 +1615,9 @@ describe('field report: the CLI parses what it is given and answers with machine
     });
   });
 
-  it('SKILL.md names every subcommand and only flags the CLI accepts, under 2 KB', () => {
+  it('SKILL.md names every subcommand and only flags the CLI accepts, under 1750 bytes', () => {
     const skill = readFileSync(new URL('../skills/foundry/SKILL.md', import.meta.url), 'utf8');
-    assert.ok(Buffer.byteLength(skill) < 2048, `${Buffer.byteLength(skill)} bytes`);
+    assert.ok(Buffer.byteLength(skill) < 1750, `${Buffer.byteLength(skill)} bytes`);
     const top = executeCli(['--help'], tmpdir()).payload;
     const task = taskHelpRows(tmpdir());
     const global = new Set(Object.keys(top.global_flags));
@@ -1640,12 +1642,13 @@ describe('field report: the CLI parses what it is given and answers with machine
     assert.ok(runLine.includes('--timeout-ms') && runLine.includes('--json'), runLine);
   });
 
-  it('SKILL.md carries the [SKILL:FOUNDRY] kernel and openai.yaml allows implicit invocation', () => {
+  it('SKILL.md states core workflow rules cleanly without internal kernel tags and openai.yaml allows implicit invocation', () => {
     const skill = readFileSync(new URL('../skills/foundry/SKILL.md', import.meta.url), 'utf8');
-    const kernel = skill.slice(skill.indexOf('[SKILL:FOUNDRY]'), skill.indexOf('```', skill.indexOf('[SKILL:FOUNDRY]')));
-    assert.ok(kernel.startsWith('[SKILL:FOUNDRY]'), 'kernel block missing');
-    for (const rule of ['task widen', 'task checkpoint', 'never pre-run', '--changed-behaviour', '--no-red is fixed at task add', 'HUMAN_ONLY']) {
-      assert.ok(kernel.includes(rule), `kernel misses ${rule}`);
+    assert.doesNotMatch(skill, /\[(?:SKILL|KERNEL):/, 'public SKILL.md must not expose internal kernel tags');
+    const rulesLine = skill.split(/\r?\n/).find((l) => l.startsWith('Rules:'));
+    assert.ok(rulesLine, 'SKILL.md missing Rules: workflow summary line');
+    for (const rule of ['task widen', 'task checkpoint', 'never pre-run', '--changed-behaviour', '`--no-red` is fixed at `task add`', 'HUMAN_ONLY']) {
+      assert.ok(rulesLine.includes(rule), `SKILL.md Rules line misses ${rule}`);
     }
     for (const sub of ['list', 'search']) {
       const line = skill.split('\n').find((l) => l.includes(`foundry task ${sub}`) && l.includes(`task ${sub} `));
@@ -1890,5 +1893,239 @@ describe('audit regressions: commit-tree proofs, corrupt ledger recovery, proveC
         rmSync(fakeHome, { recursive: true, force: true });
       }
     });
+  });
+});
+
+describe('CLI flag schemas, --format text|md|json, stderr heartbeats, and doctor --link', () => {
+  const CLI = fileURLToPath(new URL('../cli/foundry.mjs', import.meta.url));
+
+  it('has 1:1 per-command flag schema parity with --help and disambiguates overlapping flags per command', () => {
+    const top = executeCli(['--help'], tmpdir()).payload;
+    assert.deepEqual(Object.keys(COMMAND_SCHEMAS).sort(), Object.keys(top.help).sort());
+    for (const [cmd, row] of Object.entries(top.help)) {
+      assert.deepEqual(Object.keys(COMMAND_SCHEMAS[cmd]).sort(), Object.keys(row.flags).sort(), `schema mismatch for ${cmd}`);
+    }
+    assert.deepEqual(Object.keys(TASK_SCHEMAS).sort(), Object.keys(TASK_HELP).sort());
+    for (const [sub, row] of Object.entries(TASK_HELP)) {
+      assert.deepEqual(Object.keys(TASK_SCHEMAS[sub]).sort(), Object.keys(row.flags).sort(), `schema mismatch for task ${sub}`);
+    }
+    for (const key of Object.keys(top.global_flags)) {
+      assert.ok(Object.hasOwn(GLOBAL_FLAG_SCHEMA, key), `missing global schema for --${key}`);
+    }
+
+    // Per-command disambiguation: --summary is boolean on task list, text on task add
+    const listFlags = parseCliArgs(['task', 'list', '--summary', 'extra']);
+    assert.equal(listFlags.summary, true);
+    assert.deepEqual(listFlags._, ['task', 'list', 'extra']);
+
+    const addFlags = parseCliArgs(['task', 'add', '--title', 'T', '--summary', '--not-a-flag']);
+    assert.equal(addFlags.summary, '--not-a-flag');
+
+    // Per-command disambiguation: --check is boolean on seal, string on allow
+    const sealFlags = parseCliArgs(['seal', '--check', 'extra']);
+    assert.equal(sealFlags.check, true);
+    assert.deepEqual(sealFlags._, ['seal', 'extra']);
+
+    const allowFlags = parseCliArgs(['allow', '--check', 'deleted-test', '--why', 'owner ok']);
+    assert.equal(allowFlags.check, 'deleted-test');
+
+    // Optional-string --commit on task close does not swallow a following known flag
+    const closeFlags = parseCliArgs(['task', 'close', '001', '--commit', '--timeout-ms', '5000']);
+    assert.equal(closeFlags.commit, true);
+    assert.equal(closeFlags['timeout-ms'], '5000');
+
+    // Invalid boolean value fails closed with USAGE_ERROR
+    assert.throws(
+      () => parseCliArgs(['doctor', '--hooks=banana']),
+      (err) => err?.code === 'USAGE_ERROR' && /does not take value/.test(err.message)
+    );
+  });
+
+  it('resolves --format text|md|json with TTY/agent defaults and renders receipts in text and md', () => {
+    const cleanEnv = {};
+    const agentEnv = { CLAUDECODE: '1' };
+    assert.equal(resolveOutputFormat({ flags: {}, stdoutIsTTY: true, env: cleanEnv }), 'text');
+    assert.equal(resolveOutputFormat({ flags: {}, stdoutIsTTY: false, env: cleanEnv }), 'json');
+    assert.equal(resolveOutputFormat({ flags: {}, stdoutIsTTY: true, env: agentEnv }), 'json');
+    assert.equal(resolveOutputFormat({ flags: { json: true }, stdoutIsTTY: true, env: cleanEnv }), 'json');
+    assert.equal(resolveOutputFormat({ flags: { format: 'md' }, stdoutIsTTY: false, env: agentEnv }), 'md');
+    assert.equal(resolveOutputFormat({ flags: { format: 'text' }, stdoutIsTTY: false, env: agentEnv }), 'text');
+
+    for (const bad of [{ format: true }, { format: 'yaml' }, { json: true, format: 'md' }]) {
+      assert.throws(() => resolveOutputFormat({ flags: bad, stdoutIsTTY: true, env: cleanEnv }), (err) => err?.code === 'USAGE_ERROR');
+    }
+
+    withRepo((repo, dataDir) => {
+      const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+      executeCli(['task', 'add', '--title', 'Format test', '--touches', 'src/a.js', '--verify', 'node -e 0', '--no-red', 'format fixture'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'src', 'a.js'), 'export const a = 42;\n');
+
+      // Subprocess --format text and --format md on task status and task close
+      const stText = spawnSync(process.execPath, [CLI, 'task', 'status', '--repo', repo, '--format', 'text'], { env, encoding: 'utf8', windowsHide: true });
+      assert.equal(stText.status, 0, stText.stderr);
+      assert.match(stText.stdout, /Foundry Task Status/);
+      assert.match(stText.stdout, /001/);
+
+      const closed = spawnSync(process.execPath, [CLI, 'task', 'close', '001', '--repo', repo, '--commit', 'feat: bump a', '--format', 'md'], {
+        env,
+        encoding: 'utf8',
+        windowsHide: true,
+      });
+      assert.equal(closed.status, 0, closed.stdout + closed.stderr);
+      assert.match(closed.stdout, /^### Foundry Proof Receipt — Task 001/m);
+      assert.match(closed.stdout, /\| Red proof \|/);
+      assert.match(closed.stdout, /\| Frozen tests \|/);
+
+      // Verify --commit rendered in text format
+      const verText = spawnSync(process.execPath, [CLI, 'verify', '--commit', 'HEAD', '--repo', repo, '--format', 'text'], {
+        env,
+        encoding: 'utf8',
+        windowsHide: true,
+      });
+      assert.equal(verText.status, 0, verText.stdout + verText.stderr);
+      assert.match(verText.stdout, /^\[PASS\] Commit Receipt Verification/m);
+      assert.match(verText.stdout, /Result:\s+MATCH/);
+
+      // Invalid --format exits 2 with USAGE_ERROR JSON
+      const badFmt = spawnSync(process.execPath, [CLI, 'task', 'status', '--repo', repo, '--format', 'xml'], {
+        env,
+        encoding: 'utf8',
+        windowsHide: true,
+      });
+      assert.equal(badFmt.status, 2);
+      assert.equal(JSON.parse(badFmt.stdout.trim()).code, 'USAGE_ERROR');
+
+      // Direct formatter handles error payloads cleanly in text & md
+      const errMd = formatCliOutput({ ok: false, code: 'OUT_OF_SCOPE', error: 'Outside scope', outside: ['other/b.js'], fix: 'Widen' }, 'md');
+      assert.match(errMd, /### Foundry Error — `OUT_OF_SCOPE`/);
+      assert.match(errMd, /`other\/b\.js`/);
+    });
+  });
+
+  it('emits concise stderr progress heartbeats during task close and verify while keeping stdout pure JSON', () => {
+    withRepo((repo, dataDir) => {
+      const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir, FOUNDRY_HEARTBEAT_MS: '100' };
+      executeCli(
+        [
+          'task',
+          'add',
+          '--title',
+          'Slow verify',
+          '--touches',
+          'src/a.js',
+          '--verify',
+          'node -e "setTimeout(() => {}, 800)"',
+          '--no-red',
+          'heartbeat timing fixture',
+        ],
+        repo
+      );
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'src', 'a.js'), 'export const a = 7;\n');
+
+      const res = spawnSync(process.execPath, [CLI, 'task', 'close', '001', '--repo', repo], {
+        env,
+        encoding: 'utf8',
+        windowsHide: true,
+      });
+      assert.equal(res.status, 0, res.stdout + res.stderr);
+      // stdout must remain strict single-line JSON
+      const parsed = JSON.parse(res.stdout.trim());
+      assert.equal(parsed.ok, true);
+      assert.equal(res.stdout.trim().split('\n').length, 1);
+      // stderr carries start, at least one periodic running heartbeat, and completion line
+      assert.match(res.stderr, /\[foundry\] task close 001\.\.\./);
+      assert.match(res.stderr, /\[foundry\] task close 001: running \(\d+\.\ds\)\.\.\./);
+      assert.match(res.stderr, /\[foundry\] task close 001: ok \(\d+\.\ds\)/);
+
+      // FOUNDRY_PROGRESS=0 suppresses heartbeats cleanly
+      const quiet = spawnSync(process.execPath, [CLI, 'verify', '--repo', repo], {
+        env: { ...env, FOUNDRY_PROGRESS: '0' },
+        encoding: 'utf8',
+        windowsHide: true,
+      });
+      assert.equal(quiet.status, 0, quiet.stderr);
+      assert.equal(quiet.stderr, '');
+      assert.equal(JSON.parse(quiet.stdout.trim()).ok, true);
+    });
+  });
+
+  it('provides per-host cache sync commands and installs opt-in doctor --link PATH shims safely', () => {
+    const base = mkdtempSync(join(tmpdir(), 'foundry-link-'));
+    try {
+      const home = join(base, 'home');
+      const binDir = join(base, 'bin');
+      mkdirSync(join(home, '.claude', 'plugins', 'cache', 'foundry', 'foundry', '2.0.0'), { recursive: true });
+      mkdirSync(join(home, '.codex', 'plugins', 'cache', 'foundry', 'foundry', '2.0.0'), { recursive: true });
+      mkdirSync(join(home, '.gemini', 'config', 'plugins', 'foundry'), { recursive: true });
+      for (const dir of [
+        join(home, '.claude', 'plugins', 'cache', 'foundry', 'foundry', '2.0.0'),
+        join(home, '.codex', 'plugins', 'cache', 'foundry', 'foundry', '2.0.0'),
+        join(home, '.gemini', 'config', 'plugins', 'foundry'),
+      ]) {
+        writeFileSync(join(dir, 'plugin.json'), JSON.stringify({ name: 'foundry', version: '2.0.0' }));
+      }
+
+      // Per-host sync commands populated for all drifted hosts
+      const hostInfo = inspectInstalledHosts(home, FOUNDRY_ROOT);
+      assert.equal(hostInfo.cache_parity.exact_parity, false);
+      assert.equal(hostInfo.cache_parity.sync_commands.claude, hostSyncCommand('claude', FOUNDRY_ROOT));
+      assert.equal(hostInfo.cache_parity.sync_commands.codex, hostSyncCommand('codex', FOUNDRY_ROOT));
+      assert.equal(hostInfo.cache_parity.sync_commands.antigravity, hostSyncCommand('antigravity', FOUNDRY_ROOT));
+      assert.match(hostInfo.hosts.claude.sync_command, /claude plugin install foundry@foundry/);
+      assert.match(hostInfo.hosts.codex.sync_command, /codex plugin add foundry@foundry/);
+      assert.match(hostInfo.hosts.antigravity.sync_command, /agy plugin install/);
+
+      // Dry-run previews shim without creating files
+      const dry = installFoundryLinkShim({ pkgRoot: FOUNDRY_ROOT, home, linkDir: binDir, dryRun: true, env: { PATH: '' }, platform: 'linux' });
+      assert.equal(dry.ok, true);
+      assert.equal(dry.dry_run, true);
+      assert.equal(dry.on_path, false);
+      assert.match(dry.path_hint, /export PATH=/);
+      assert.equal(existsSync(join(binDir, 'foundry')), false);
+
+      // Real install via CLI `doctor --link --link-dir` creates runnable shim and is idempotent
+      const cliLink = executeCli(['doctor', '--link', '--link-dir', binDir], FOUNDRY_ROOT, { home });
+      assert.equal(cliLink.exitCode, 0, JSON.stringify(cliLink.payload));
+      assert.equal(cliLink.payload.link.ok, true);
+      assert.equal(existsSync(join(binDir, 'foundry')), true);
+      if (process.platform === 'win32') {
+        assert.equal(existsSync(join(binDir, 'foundry.cmd')), true);
+        const invoked = spawnSync(process.env.ComSpec || 'cmd.exe', ['/c', join(binDir, 'foundry.cmd'), '--help'], {
+          encoding: 'utf8',
+          windowsHide: true,
+        });
+        assert.equal(invoked.status, 0, invoked.stderr);
+        assert.equal(JSON.parse(invoked.stdout.trim()).name, 'foundry');
+      } else {
+        const invoked = spawnSync(join(binDir, 'foundry'), ['--help'], { encoding: 'utf8' });
+        assert.equal(invoked.status, 0, invoked.stderr);
+        assert.equal(JSON.parse(invoked.stdout.trim()).name, 'foundry');
+      }
+      // Re-running over our managed shim succeeds
+      assert.equal(executeCli(['doctor', '--link', '--link-dir', binDir], FOUNDRY_ROOT, { home }).exitCode, 0);
+
+      // Unrelated existing binary or custom wrapper without SHIM_MARKER causes fail-closed SHIM_CONFLICT
+      const conflictDir = join(base, 'conflict-bin');
+      mkdirSync(conflictDir, { recursive: true });
+      const foreignName = process.platform === 'win32' ? 'foundry.cmd' : 'foundry';
+      const customWrapper = '@echo custom wrapper referencing cli/foundry.mjs\n';
+      writeFileSync(join(conflictDir, foreignName), customWrapper);
+      const conflict = executeCli(['doctor', '--link', '--link-dir', conflictDir], FOUNDRY_ROOT, { home });
+      assert.equal(conflict.exitCode, 1);
+      assert.equal(conflict.payload.link.code, 'SHIM_CONFLICT');
+      assert.equal(readFileSync(join(conflictDir, foreignName), 'utf8'), customWrapper);
+
+      // Failed doctor --link formats as error in text/md (never as installed)
+      const conflictText = formatCliOutput(conflict.payload, 'text');
+      assert.match(conflictText, /\[FAIL\] PATH shim \(SHIM_CONFLICT\)/);
+      assert.doesNotMatch(conflictText, /PATH shim \(installed\)/);
+      const conflictMd = formatCliOutput(conflict.payload, 'md');
+      assert.match(conflictMd, /PATH Shim Error \(`SHIM_CONFLICT`\)/);
+      assert.doesNotMatch(conflictMd, /PATH Shim \(installed\)/);
+    } finally {
+      rmSync(base, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
   });
 });

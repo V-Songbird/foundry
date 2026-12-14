@@ -35,15 +35,28 @@ import {
   verifyRepoSeal,
 } from '../lib/ledger.mjs';
 import { verifyAcceptanceOracleRed } from '../lib/proof.mjs';
+import { formatCliOutput, resolveHeartbeatOptions, resolveOutputFormat, startProgressHeartbeat } from '../lib/receipt-format.mjs';
 import { roadmapHasCorruptLines } from '../lib/roadmap-reader.mjs';
 
 const GLOBAL_FLAGS = {
   repo: 'repository root (default: from --cwd or the current folder)',
   cwd: 'working folder',
-  json: 'JSON output (always on)',
+  json: 'JSON output (shorthand for --format json)',
+  format: 'output format: text|md|json (default: text on human TTY, json otherwise)',
   input: 'JSON payload for task add|correct|annotate|update-status|update-deps',
 };
 const ACCEPTED_ANYWHERE = new Set([...Object.keys(GLOBAL_FLAGS), 'payload', 'help', 'h']);
+
+export const GLOBAL_FLAG_SCHEMA = {
+  repo: { type: 'string' },
+  cwd: { type: 'string' },
+  json: { type: 'boolean' },
+  format: { type: 'string' },
+  input: { type: 'string' },
+  payload: { type: 'string' },
+  help: { type: 'boolean' },
+  h: { type: 'boolean' },
+};
 
 // One row per command: what --help prints and which flags the CLI accepts.
 const COMMAND_HELP = {
@@ -96,8 +109,8 @@ const COMMAND_HELP = {
     },
   },
   doctor: {
-    usage: 'doctor [--hooks] [--strict-parity] [--refs] [--unused-deps] [--sessions] [--release [--online]]',
-    about: 'Diagnostics.',
+    usage: 'doctor [--hooks] [--strict-parity] [--refs] [--unused-deps] [--sessions] [--release [--online]] [--link [--link-dir <dir>] [--dry-run]]',
+    about: 'Diagnostics, per-host cache parity sync commands, and opt-in PATH shim installer.',
     flags: {
       hooks: 'hook wiring and version parity',
       'strict-parity': 'with --hooks: also the installed copies',
@@ -106,6 +119,9 @@ const COMMAND_HELP = {
       sessions: 'commands repeated across Antigravity sessions',
       release: 'release readiness',
       online: 'with --release: also check the remote',
+      link: 'install opt-in foundry PATH shim and report per-host cache sync commands',
+      'link-dir': 'with --link: target bin directory for the shim (default: ~/.local/bin)',
+      'dry-run': 'with --link: preview shim paths and sync commands without writing files',
     },
   },
   verify: {
@@ -153,65 +169,269 @@ function rejectUnknownFlags(flags, command, row) {
   throw new UsageError(`Unknown flag ${unknown.map((k) => `--${k}`).join(', ')} for ${name}. Its flags: ${known}; ${name} --help explains them.`);
 }
 
-const BOOLEAN_FLAGS = new Set([
-  'json',
-  'hooks',
-  'refs',
-  'unused-deps',
-  'sessions',
-  'release',
-  'online',
-  'strict-parity',
-  'stats',
-  'compact',
-  'no-run', // removed flag; still parsed as value-less so it cannot swallow the task id
-  'list',
-  'clear',
-  'revoke',
-  'once',
-  'permanent',
-  'map',
-  'baseline',
-  'refresh',
-  'mutate',
-  'in-place',
-  'attest-squash',
-  'worktree',
-  'start',
-  'strict',
-  'dry-run',
-  'help',
-  'h',
-]);
+export const COMMAND_SCHEMAS = {
+  task: {},
+  commit: {
+    message: { type: 'text', short: 'm' },
+    verify: { type: 'text', join: ' && ' },
+    base: { type: 'string' },
+    files: { type: 'string', join: ',' },
+    mutate: { type: 'boolean' },
+    'in-place': { type: 'boolean' },
+    strict: { type: 'boolean' },
+    'timeout-ms': { type: 'string' },
+    'changed-behaviour': { type: 'string' },
+    'no-red': { type: 'string' },
+    'dry-run': { type: 'boolean' },
+  },
+  allow: {
+    why: { type: 'text' },
+    file: { type: 'string' },
+    task: { type: 'string' },
+    once: { type: 'boolean' },
+    permanent: { type: 'boolean' },
+    list: { type: 'boolean' },
+    revoke: { type: 'boolean' },
+    check: { type: 'string' },
+  },
+  'require-receipt': {},
+  seal: {
+    globs: { type: 'string', join: ',' },
+    accept: { type: 'string', join: ',' },
+    verify: { type: 'text', join: ' && ' },
+    base: { type: 'string' },
+    'timeout-ms': { type: 'string' },
+    'in-place': { type: 'boolean' },
+    list: { type: 'boolean' },
+    check: { type: 'boolean' },
+    clear: { type: 'boolean' },
+  },
+  doctor: {
+    hooks: { type: 'boolean' },
+    'strict-parity': { type: 'boolean' },
+    refs: { type: 'boolean' },
+    'unused-deps': { type: 'boolean' },
+    sessions: { type: 'boolean' },
+    release: { type: 'boolean' },
+    online: { type: 'boolean' },
+    link: { type: 'boolean' },
+    'link-dir': { type: 'string' },
+    'dry-run': { type: 'boolean' },
+  },
+  verify: {
+    id: { type: 'string' },
+    base: { type: 'string' },
+    baseline: { type: 'boolean' },
+    refresh: { type: 'boolean' },
+    mutate: { type: 'boolean' },
+    'in-place': { type: 'boolean' },
+    cmd: { type: 'text', join: ' && ' },
+    verify: { type: 'text', join: ' && ' },
+    commit: { type: 'string' },
+    range: { type: 'string' },
+    'attest-squash': { type: 'boolean' },
+    'timeout-ms': { type: 'string' },
+  },
+  impact: {
+    files: { type: 'string', join: ',' },
+    file: { type: 'string', join: ',' },
+    map: { type: 'boolean' },
+    limit: { type: 'string' },
+  },
+  run: {
+    'timeout-ms': { type: 'string' },
+    json: { type: 'boolean' },
+  },
+};
 
-// Text flags: the next token is the value even when it starts with -- (a note may read "--help").
-const VALUE_FLAGS = new Set(['title', 'summary', 'notes', 'note', 'why', 'verify', 'cmd']);
-// Repeating these adds to the list; the value stays a string so every consumer reads it as before.
-const LIST_JOIN = { touches: ',', add: ',', depends: ',', files: ',', accept: ',', verify: ' && ', cmd: ' && ' };
+export const TASK_SCHEMAS = {
+  add: {
+    title: { type: 'text' },
+    touches: { type: 'string', join: ',' },
+    verify: { type: 'text', join: ' && ' },
+    wave: { type: 'string' },
+    depends: { type: 'string', join: ',' },
+    priority: { type: 'string' },
+    summary: { type: 'text' },
+    notes: { type: 'text' },
+    'no-red': { type: 'string' },
+    start: { type: 'boolean' },
+    id: { type: 'string' },
+  },
+  show: { id: { type: 'string' } },
+  list: {
+    status: { type: 'string' },
+    wave: { type: 'string' },
+    ids: { type: 'string', join: ',' },
+    summary: { type: 'boolean' },
+    stats: { type: 'boolean' },
+    limit: { type: 'string' },
+    compact: { type: 'boolean' },
+  },
+  search: {
+    query: { type: 'text' },
+    file: { type: 'string' },
+    status: { type: 'string' },
+    limit: { type: 'string' },
+    compact: { type: 'boolean' },
+  },
+  pick: {
+    wave: { type: 'string' },
+    limit: { type: 'string' },
+  },
+  'pick-batch': {
+    wave: { type: 'string' },
+    max: { type: 'string' },
+    shared: { type: 'string', join: ',' },
+    skip: { type: 'string', join: ',' },
+    worktree: { type: 'boolean' },
+    'worktree-dir': { type: 'string' },
+    ids: { type: 'string', join: ',' },
+  },
+  start: { id: { type: 'string' } },
+  widen: {
+    add: { type: 'string', join: ',', multiPositional: true },
+    why: { type: 'text' },
+    id: { type: 'string' },
+  },
+  checkpoint: {
+    commit: { type: 'string' },
+    id: { type: 'string' },
+  },
+  close: {
+    id: { type: 'string' },
+    'timeout-ms': { type: 'string' },
+    mutate: { type: 'boolean' },
+    'in-place': { type: 'boolean' },
+    commit: { type: 'optional-string' },
+    notes: { type: 'text' },
+    'changed-behaviour': { type: 'string' },
+    'no-red': { type: 'string' },
+    'no-run': { type: 'boolean' },
+  },
+  status: { id: { type: 'string' } },
+  'update-status': {
+    id: { type: 'string' },
+    status: { type: 'string' },
+  },
+  correct: {
+    id: { type: 'string' },
+    title: { type: 'text' },
+    touches: { type: 'string', join: ',' },
+    verify: { type: 'text', join: ' && ' },
+    wave: { type: 'string' },
+    priority: { type: 'string' },
+    summary: { type: 'text' },
+    depends: { type: 'string', join: ',' },
+    'no-red': { type: 'string' },
+  },
+  annotate: {
+    id: { type: 'string' },
+    notes: { type: 'text' },
+    note: { type: 'text' },
+  },
+  'update-deps': {
+    id: { type: 'string' },
+    depends: { type: 'string', join: ',' },
+  },
+  archive: { ids: { type: 'string', join: ',' } },
+  check: {},
+};
+
+export function getCommandSchema(cmd, sub = null) {
+  if (cmd === 'task') {
+    const canonical = sub ? (TASK_ALIASES[sub] ?? sub) : null;
+    return canonical && Object.hasOwn(TASK_SCHEMAS, canonical) ? TASK_SCHEMAS[canonical] : {};
+  }
+  return cmd && Object.hasOwn(COMMAND_SCHEMAS, cmd) ? COMMAND_SCHEMAS[cmd] : {};
+}
+
+const SPEC_PRIORITY = { boolean: 1, 'optional-string': 2, string: 3, text: 4 };
+const FALLBACK_FLAG_SPECS = (() => {
+  const merged = {};
+  const addAll = (schema) => {
+    for (const [k, spec] of Object.entries(schema)) {
+      const prev = merged[k];
+      if (!prev || (SPEC_PRIORITY[spec.type] || 0) > (SPEC_PRIORITY[prev.type] || 0)) {
+        merged[k] = { ...prev, ...spec };
+      } else {
+        if (spec.join && !prev.join) prev.join = spec.join;
+        if (spec.multiPositional && !prev.multiPositional) prev.multiPositional = true;
+      }
+    }
+  };
+  addAll(GLOBAL_FLAG_SCHEMA);
+  for (const s of Object.values(COMMAND_SCHEMAS)) addAll(s);
+  for (const s of Object.values(TASK_SCHEMAS)) addAll(s);
+  return merged;
+})();
+
+const ALL_FLAG_NAMES = new Set(Object.keys(FALLBACK_FLAG_SPECS));
 const isHelpToken = (arg) => arg === '--help' || arg === '-h' || arg === '--h';
-// A text flag followed by another flag the CLI knows (--summary --notes) is left bare; --help there is text.
-let flagNames;
 function isFlagName(token) {
-  flagNames ??= new Set([
-    ...Object.keys(GLOBAL_FLAGS),
-    ...BOOLEAN_FLAGS,
-    ...[...Object.values(COMMAND_HELP), ...Object.values(TASK_HELP)].flatMap((row) => Object.keys(row.flags)),
-  ]);
+  if (!token || !token.startsWith('--')) return false;
   const name = token.slice(2).split('=')[0];
-  return name !== 'help' && name !== 'h' && flagNames.has(name);
+  return name !== 'help' && name !== 'h' && ALL_FLAG_NAMES.has(name);
+}
+
+// Resolve command (and task subcommand) before parsing flags so per-command schemas govern
+// ambiguous flags like `--summary` (boolean on `task list`, text on `task add`) and `--check`
+// (boolean on `seal`, string on `allow`).
+function resolveCommandPath(argv) {
+  let cmd = null;
+  let sub = null;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--') break;
+    if (arg === '-h') continue;
+    if (arg === '-m') {
+      const next = argv[i + 1];
+      if (next !== undefined && next !== '--' && !isHelpToken(next)) i++;
+      continue;
+    }
+    if (arg.startsWith('-m=')) continue;
+    if (arg.startsWith('--')) {
+      if (arg.includes('=')) continue;
+      const key = arg.slice(2);
+      const spec = GLOBAL_FLAG_SCHEMA[key] ?? FALLBACK_FLAG_SPECS[key];
+      if (spec && spec.type !== 'boolean') {
+        const next = argv[i + 1];
+        if (next !== undefined && next !== '--' && !next.startsWith('-')) i++;
+      }
+      continue;
+    }
+    if (!cmd) {
+      cmd = arg;
+      if (cmd !== 'task') break;
+    } else if (!sub) {
+      sub = arg;
+      break;
+    }
+  }
+  return { cmd, sub };
 }
 
 export function parseCliArgs(argv) {
+  const { cmd, sub } = resolveCommandPath(argv);
+  const cmdSchema = getCommandSchema(cmd, sub);
+  const specFor = (key) =>
+    (Object.hasOwn(cmdSchema, key) ? cmdSchema[key] : null) ??
+    (Object.hasOwn(GLOBAL_FLAG_SCHEMA, key) ? GLOBAL_FLAG_SCHEMA[key] : null) ??
+    FALLBACK_FLAG_SPECS[key] ??
+    null;
+
   const flags = { _: [] };
-  const set = (key, value) => {
-    const join = LIST_JOIN[key];
+  const set = (key, value, spec) => {
+    const join = spec?.join;
     flags[key] = join && typeof flags[key] === 'string' && typeof value === 'string' ? `${flags[key]}${join}${value}` : value;
   };
-  // --add a b: paths keep coming until the next flag, so b is never read as the task id.
-  const takeMorePaths = (key, i) => {
-    while (key === 'add' && argv[i + 1] !== undefined && !argv[i + 1].startsWith('-')) set(key, argv[++i]);
+  const takeMorePaths = (key, spec, i) => {
+    while (spec?.multiPositional && argv[i + 1] !== undefined && !argv[i + 1].startsWith('-')) {
+      set(key, argv[++i], spec);
+    }
     return i;
   };
+
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--') {
@@ -221,22 +441,41 @@ export function parseCliArgs(argv) {
     if (arg.startsWith('--')) {
       const eq = arg.indexOf('=');
       if (eq !== -1) {
-        set(arg.slice(2, eq), arg.slice(eq + 1));
-        i = takeMorePaths(arg.slice(2, eq), i);
+        const key = arg.slice(2, eq);
+        const val = arg.slice(eq + 1);
+        const spec = specFor(key);
+        if (spec?.type === 'boolean') {
+          if (val === 'true' || val === '1') flags[key] = true;
+          else if (val === 'false' || val === '0') flags[key] = false;
+          else throw new UsageError(`Flag --${key} does not take value ${JSON.stringify(val)}.`);
+        } else {
+          set(key, val, spec);
+          i = takeMorePaths(key, spec, i);
+        }
         continue;
       }
       const key = arg.slice(2);
+      const spec = specFor(key);
       const next = argv[i + 1];
-      if (BOOLEAN_FLAGS.has(key)) {
+      if (spec?.type === 'boolean') {
         flags[key] = true;
-      } else if (
-        next !== undefined &&
-        next !== '--' &&
-        !(isHelpToken(next) && !VALUE_FLAGS.has(key)) &&
-        (!next.startsWith('--') || key === 'commit' || (VALUE_FLAGS.has(key) && !isFlagName(next)))
-      ) {
-        set(key, argv[++i]);
-        i = takeMorePaths(key, i);
+      } else if (spec?.type === 'text') {
+        if (next !== undefined && next !== '--' && (!next.startsWith('--') || !isFlagName(next))) {
+          set(key, argv[++i], spec);
+          i = takeMorePaths(key, spec, i);
+        } else {
+          flags[key] = true;
+        }
+      } else if (spec?.type === 'optional-string') {
+        if (next !== undefined && next !== '--' && !isHelpToken(next) && (!next.startsWith('--') || !isFlagName(next))) {
+          set(key, argv[++i], spec);
+          i = takeMorePaths(key, spec, i);
+        } else {
+          flags[key] = true;
+        }
+      } else if (next !== undefined && next !== '--' && !isHelpToken(next) && !next.startsWith('--')) {
+        set(key, argv[++i], spec);
+        i = takeMorePaths(key, spec, i);
       } else {
         flags[key] = true;
       }
@@ -248,15 +487,16 @@ export function parseCliArgs(argv) {
     }
     if (arg === '-m') {
       const next = argv[i + 1];
+      const spec = specFor('message');
       if (next !== undefined && next !== '--' && !isHelpToken(next)) {
-        set('message', argv[++i]);
+        set('message', argv[++i], spec);
       } else {
         flags.message = true;
       }
       continue;
     }
     if (arg.startsWith('-m=')) {
-      set('message', arg.slice(3));
+      set('message', arg.slice(3), specFor('message'));
       continue;
     }
     flags._.push(arg);
@@ -304,9 +544,18 @@ function normalizeOverrideFile(rawFile, root, effectiveCwd) {
   return trimmed.replace(/\\/g, '/').replace(/^\.\//, '');
 }
 
-export function executeCli(argv, defaultCwd = process.cwd()) {
+export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
   const flags = parseCliArgs(argv);
   const [cmd, ...rest] = flags._;
+  const format = resolveOutputFormat({
+    flags,
+    stdoutIsTTY: Boolean(options.stdoutIsTTY),
+    env: options.env ?? process.env,
+  });
+  const hbOpts = resolveHeartbeatOptions({
+    env: options.env ?? process.env,
+    enabled: Boolean(options.progress),
+  });
 
   if (!cmd || cmd === 'help') {
     rejectUnknownFlags(flags, cmd ?? '', { flags: GLOBAL_FLAGS });
@@ -318,6 +567,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
     }
     return {
       exitCode: 0,
+      format,
       payload: {
         ok: true,
         name: 'foundry',
@@ -336,12 +586,12 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
   if (wantsHelp && cmd === 'task') {
     if (!sub) {
       const subcommands = Object.fromEntries(Object.entries(TASK_HELP).map(([name, row]) => [name, row.usage]));
-      return helpRow('task', COMMAND_HELP.task, { subcommands, aliases: TASK_ALIASES, more: 'foundry task <subcommand> --help lists its flags' });
+      return { ...helpRow('task', COMMAND_HELP.task, { subcommands, aliases: TASK_ALIASES, more: 'foundry task <subcommand> --help lists its flags' }), format };
     }
     if (!taskRow) throw new UsageError(`Unknown task subcommand '${sub}'. Use ${TASK_SUBCOMMANDS}; task <subcommand> --help lists its flags.`);
-    return helpRow(`task ${sub}`, taskRow, TASK_ALIASES[sub] ? { alias_of: TASK_ALIASES[sub] } : {});
+    return { ...helpRow(`task ${sub}`, taskRow, TASK_ALIASES[sub] ? { alias_of: TASK_ALIASES[sub] } : {}), format };
   }
-  if (wantsHelp && COMMAND_HELP[cmd] && !(cmd === 'run' && rest.length)) return helpRow(cmd, COMMAND_HELP[cmd]);
+  if (wantsHelp && COMMAND_HELP[cmd] && !(cmd === 'run' && rest.length)) return { ...helpRow(cmd, COMMAND_HELP[cmd]), format };
   if (taskRow) rejectUnknownFlags(flags, `task ${sub}`, taskRow);
   else if (cmd !== 'task' && COMMAND_HELP[cmd]) rejectUnknownFlags(flags, cmd, COMMAND_HELP[cmd]);
 
@@ -353,17 +603,33 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
   if (cmd === 'task') {
     if (!sub) throw new UsageError(`foundry task requires a subcommand: ${TASK_SUBCOMMANDS}; task --help lists their usage.`);
     const taskFlags = { ...flags, _: rest.slice(1) };
+    const canonicalSub = TASK_ALIASES[sub] ?? sub;
+    const isClose = canonicalSub === 'close';
+    const closeTarget = isClose ? (flags.id ?? rest[1] ?? openTask(root)?.id ?? '') : '';
+    const hb = isClose
+      ? startProgressHeartbeat(`task close${closeTarget ? ` ${closeTarget}` : ''}`, { ...hbOpts, useWorker: true })
+      : null;
     const started = Date.now();
-    const payload = runTaskCommand(sub, taskFlags, root);
+    let payload;
+    try {
+      payload = runTaskCommand(sub, taskFlags, root);
+      if (hb) hb.done(payload?.ok === false ? (payload.code || 'failed') : 'ok');
+    } catch (err) {
+      if (hb) hb.done(err?.code || 'error');
+      throw err;
+    } finally {
+      if (hb) hb.stop();
+    }
     // A factual meter on the answer only: the receipt and its Foundry-Proof hash never carry it.
-    if ((TASK_ALIASES[sub] ?? sub) === 'close' && payload && typeof payload === 'object') payload.duration_ms = Date.now() - started;
-    return { exitCode: payload.ok === false ? 1 : 0, payload };
+    if (isClose && payload && typeof payload === 'object') payload.duration_ms = Date.now() - started;
+    return { exitCode: payload.ok === false ? 1 : 0, payload, format, meta: { cmd, sub: canonicalSub } };
   }
 
   if (cmd === 'commit') {
     if (roadmapHasCorruptLines(root)) {
       return {
         exitCode: 1,
+        format,
         payload: {
           ok: false,
           code: 'CORRUPT_ROADMAP_LEDGER',
@@ -376,6 +642,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
     if (active) {
       return {
         exitCode: 1,
+        format,
         payload: {
           ok: false,
           code: 'TASK_OPEN_USE_CLOSE',
@@ -391,28 +658,40 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
     if (flags['changed-behaviour'] !== undefined && (flags['changed-behaviour'] === true || !String(flags['changed-behaviour']).trim())) {
       throw new UsageError('foundry commit --changed-behaviour requires a reason: --changed-behaviour "<why>"');
     }
+    const hb = startProgressHeartbeat(flags['dry-run'] ? 'commit --dry-run' : 'commit', { ...hbOpts, useWorker: true });
     const started = Date.now();
-    const payload = runAdhocCommit(root, {
-      message: typeof flags.message === 'string' ? flags.message : (rest[0] ?? ''),
-      verify: typeof flags.verify === 'string' ? flags.verify : null,
-      base: typeof flags.base === 'string' && flags.base.trim() ? flags.base.trim() : 'HEAD',
-      files: typeof flags.files === 'string' ? flags.files : null,
-      mutate: Boolean(flags.mutate),
-      inPlace: Boolean(flags['in-place']),
-      strict: Boolean(flags.strict),
-      timeoutMs: resolveVerifyTimeoutMs(flags['timeout-ms']),
-      changedBehaviour: typeof flags['changed-behaviour'] === 'string' ? flags['changed-behaviour'].trim() : '',
-      noRed: typeof flags['no-red'] === 'string' ? flags['no-red'].trim() : null,
-      dryRun: Boolean(flags['dry-run']),
-    });
+    let payload;
+    try {
+      payload = runAdhocCommit(root, {
+        message: typeof flags.message === 'string' ? flags.message : (rest[0] ?? ''),
+        verify: typeof flags.verify === 'string' ? flags.verify : null,
+        base: typeof flags.base === 'string' && flags.base.trim() ? flags.base.trim() : 'HEAD',
+        files: typeof flags.files === 'string' ? flags.files : null,
+        mutate: Boolean(flags.mutate),
+        inPlace: Boolean(flags['in-place']),
+        strict: Boolean(flags.strict),
+        timeoutMs: resolveVerifyTimeoutMs(flags['timeout-ms']),
+        changedBehaviour: typeof flags['changed-behaviour'] === 'string' ? flags['changed-behaviour'].trim() : '',
+        noRed: typeof flags['no-red'] === 'string' ? flags['no-red'].trim() : null,
+        dryRun: Boolean(flags['dry-run']),
+      });
+      hb.done(payload?.ok ? 'ok' : (payload?.code || 'failed'));
+    } catch (err) {
+      hb.done(err?.code || 'error');
+      throw err;
+    } finally {
+      hb.stop();
+    }
     payload.duration_ms = Date.now() - started;
-    return { exitCode: payload.ok ? 0 : 1, payload };
+    return { exitCode: payload.ok ? 0 : 1, payload, format, meta: { cmd } };
   }
 
   if (cmd === 'allow') {
     if (flags.list) {
       return {
         exitCode: 0,
+        format,
+        meta: { cmd },
         payload: { ok: true, overrides: readOverrides(root) },
       };
     }
@@ -427,7 +706,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
         file: normalizeOverrideFile(flags.file, root, effectiveCwd),
         why: typeof flags.why === 'string' ? flags.why : null,
       });
-      return { exitCode: 0, payload: { ok: true, ...revoked } };
+      return { exitCode: 0, format, meta: { cmd }, payload: { ok: true, ...revoked } };
     }
     if (!check) {
       throw new UsageError('foundry allow requires <check> --why "<reason>" [--file <rel>] [--task <id>] [--once] [--permanent] (or --list | --revoke)');
@@ -468,26 +747,26 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
       once: Boolean(flags.once),
       permanent: Boolean(flags.permanent),
     });
-    return { exitCode: 0, payload: { ok: true, override } };
+    return { exitCode: 0, format, meta: { cmd }, payload: { ok: true, override } };
   }
 
   if (cmd === 'require-receipt') {
     const want = String(rest[0] ?? '').toLowerCase();
     if (want && want !== 'on' && want !== 'off') throw new UsageError('foundry require-receipt [on|off]');
-    return { exitCode: 0, payload: { ok: true, required: want ? setReceiptRequired(root, want === 'on') : receiptRequired(root) } };
+    return { exitCode: 0, format, meta: { cmd }, payload: { ok: true, required: want ? setReceiptRequired(root, want === 'on') : receiptRequired(root) } };
   }
 
   if (cmd === 'seal') {
     if (flags.list) {
-      return { exitCode: 0, payload: listRepoSeal(root) };
+      return { exitCode: 0, format, meta: { cmd }, payload: listRepoSeal(root) };
     }
     if (flags.check) {
       const active = openTask(root);
       const res = verifyRepoSeal(root, { taskId: active?.id ?? null, consumeOverrides: false, directCheck: true });
-      return { exitCode: res.ok ? 0 : 1, payload: res };
+      return { exitCode: res.ok ? 0 : 1, format, meta: { cmd }, payload: res };
     }
     if (flags.clear) {
-      return { exitCode: 0, payload: configureRepoSeal(root, { clear: true }) };
+      return { exitCode: 0, format, meta: { cmd }, payload: configureRepoSeal(root, { clear: true }) };
     }
     if (flags.accept !== undefined) {
       if (flags.accept === true || !String(flags.accept).trim()) {
@@ -530,14 +809,14 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
         inPlace: Boolean(flags['in-place']),
       });
       if (!redCheck.ok) {
-        return { exitCode: 1, payload: redCheck };
+        return { exitCode: 1, format, meta: { cmd }, payload: redCheck };
       }
       const sealed = configureAcceptanceSeal(root, {
         files: acceptFiles,
         taskId: active?.id ?? null,
         baseHead: redCheck.base_head,
       });
-      return { exitCode: 0, payload: sealed };
+      return { exitCode: 0, format, meta: { cmd }, payload: sealed };
     }
     const globs = [
       ...(typeof flags.globs === 'string' ? flags.globs.split(',') : []),
@@ -546,10 +825,13 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
       .map((s) => s.trim())
       .filter(Boolean);
     const active = openTask(root);
-    return { exitCode: 0, payload: configureRepoSeal(root, { globs, taskId: active?.id ?? null }) };
+    return { exitCode: 0, format, meta: { cmd }, payload: configureRepoSeal(root, { globs, taskId: active?.id ?? null }) };
   }
 
   if (cmd === 'doctor') {
+    if (flags['link-dir'] !== undefined && (flags['link-dir'] === true || !String(flags['link-dir']).trim())) {
+      throw new UsageError('foundry doctor --link-dir requires a directory path: --link-dir <dir>');
+    }
     const payload = runDoctor(root, {
       hooks: Boolean(flags.hooks),
       refs: Boolean(flags.refs),
@@ -558,37 +840,62 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
       release: Boolean(flags.release),
       online: Boolean(flags.online),
       strictParity: Boolean(flags['strict-parity']),
+      link: Boolean(flags.link),
+      linkDir: typeof flags['link-dir'] === 'string' ? resolve(effectiveCwd, flags['link-dir'].trim()) : null,
+      dryRun: Boolean(flags['dry-run']),
+      ...(options.home ? { home: options.home } : {}),
+      env: options.env ?? process.env,
     });
-    return { exitCode: payload.ok === false ? 1 : 0, payload };
+    return { exitCode: payload.ok === false ? 1 : 0, payload, format, meta: { cmd } };
   }
 
   if (cmd === 'verify' && flags.commit !== undefined) {
     if (typeof flags.commit !== 'string' || flags.commit.startsWith('-')) {
       throw new UsageError('foundry verify --commit requires a commit: --commit <sha> [--verify "<cmd>"]');
     }
+    const hb = startProgressHeartbeat(`verify --commit ${flags.commit.slice(0, 12)}`, { ...hbOpts, useWorker: true });
     const started = Date.now();
-    const payload = verifyCommit(root, {
-      commit: flags.commit,
-      commands: flags.verify ?? flags.cmd,
-      timeoutMs: resolveVerifyTimeoutMs(flags['timeout-ms']),
-    });
+    let payload;
+    try {
+      payload = verifyCommit(root, {
+        commit: flags.commit,
+        commands: flags.verify ?? flags.cmd,
+        timeoutMs: resolveVerifyTimeoutMs(flags['timeout-ms']),
+      });
+      hb.done(payload?.ok ? 'match' : (payload?.code || 'mismatch'));
+    } catch (err) {
+      hb.done(err?.code || 'error');
+      throw err;
+    } finally {
+      hb.stop();
+    }
     payload.duration_ms = Date.now() - started;
-    return { exitCode: payload.ok ? 0 : 1, payload };
+    return { exitCode: payload.ok ? 0 : 1, payload, format, meta: { cmd } };
   }
 
   if (cmd === 'verify' && flags.range !== undefined) {
     if (typeof flags.range !== 'string' || !flags.range.includes('..') || flags.range.startsWith('-')) {
       throw new UsageError('foundry verify --range requires a commit range: --range <base..head> [--attest-squash]');
     }
+    const hb = startProgressHeartbeat(`verify --range ${flags.range}`, { ...hbOpts, useWorker: true });
     const started = Date.now();
-    const payload = verifyCommitRange(root, {
-      range: flags.range,
-      commands: flags.verify ?? flags.cmd,
-      timeoutMs: resolveVerifyTimeoutMs(flags['timeout-ms']),
-      attestSquash: Boolean(flags['attest-squash']),
-    });
+    let payload;
+    try {
+      payload = verifyCommitRange(root, {
+        range: flags.range,
+        commands: flags.verify ?? flags.cmd,
+        timeoutMs: resolveVerifyTimeoutMs(flags['timeout-ms']),
+        attestSquash: Boolean(flags['attest-squash']),
+      });
+      hb.done(payload?.ok ? 'ok' : (payload?.code || 'failed'));
+    } catch (err) {
+      hb.done(err?.code || 'error');
+      throw err;
+    } finally {
+      hb.stop();
+    }
     payload.duration_ms = Date.now() - started;
-    return { exitCode: payload.ok ? 0 : 1, payload };
+    return { exitCode: payload.ok ? 0 : 1, payload, format, meta: { cmd } };
   }
 
   if (cmd === 'verify') {
@@ -612,6 +919,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
         if (err?.code === 'WORKTREE_MISSING') {
           return {
             exitCode: 1,
+            format,
             payload: {
               ok: false,
               code: 'WORKTREE_MISSING',
@@ -627,61 +935,81 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
 
     const baseRef = String(flags.base || task?.base_head || 'HEAD');
     const timeoutMs = resolveVerifyTimeoutMs(flags['timeout-ms']);
-    const code = liveCodeChecks({ root: targetRoot, baseRef, taskId: task?.id ?? null });
-    const scope = task ? checkLiveScope({ root: targetRoot, task }) : { fires: false };
-    const verification = task ? evaluateTaskVerification(targetRoot, task) : null;
-    const baseline = flags.baseline
-      ? evaluateBaselineVerification(targetRoot, {
+    const hb = startProgressHeartbeat(`verify${task ? ` ${task.id}` : ''}`, {
+      ...hbOpts,
+      useWorker: Boolean(flags.baseline || flags.mutate),
+    });
+    let code;
+    let scope;
+    let verification;
+    let baseline = null;
+    let mutation = null;
+    try {
+      code = liveCodeChecks({ root: targetRoot, baseRef, taskId: task?.id ?? null });
+      scope = task ? checkLiveScope({ root: targetRoot, task }) : { fires: false };
+      verification = task ? evaluateTaskVerification(targetRoot, task) : null;
+      if (flags.baseline) {
+        hb.step(`running baseline on ${baseRef.slice(0, 12)}...`);
+        baseline = evaluateBaselineVerification(targetRoot, {
           baseRef,
           commands: flags.cmd ?? flags.verify ? splitVerifySteps(flags.cmd ?? flags.verify) : (task?.verify ?? []),
           timeoutMs,
           refresh: Boolean(flags.refresh),
           inPlace: Boolean(flags['in-place']),
-        })
-      : null;
-    let mutation = null;
-    if (flags.mutate) {
-      const mutCommands = flags.cmd ?? flags.verify ? splitVerifySteps(flags.cmd ?? flags.verify) : (task?.verify ?? []);
-      if (!mutCommands.length) {
-        throw new UsageError('foundry verify --mutate requires an active task with verify[] or --verify "<cmd>"');
+        });
       }
-      const fullState = treeState(targetRoot, baseRef);
-      const left = task ? untouchedPreexisting(targetRoot, task) : new Set();
-      const changedFiles = left.size ? fullState.changedFiles.filter((rel) => !left.has(rel)) : fullState.changedFiles;
-      mutation = runDiffMutationProof(targetRoot, {
-        baseRef,
-        changedFiles,
-        commands: mutCommands,
-        timeoutMs,
-        noRed: task?.no_red ?? null,
-        inPlace: Boolean(flags['in-place']),
-      });
+      if (flags.mutate) {
+        const mutCommands = flags.cmd ?? flags.verify ? splitVerifySteps(flags.cmd ?? flags.verify) : (task?.verify ?? []);
+        if (!mutCommands.length) {
+          throw new UsageError('foundry verify --mutate requires an active task with verify[] or --verify "<cmd>"');
+        }
+        hb.step('running diff mutation proof...');
+        const fullState = treeState(targetRoot, baseRef);
+        const left = task ? untouchedPreexisting(targetRoot, task) : new Set();
+        const changedFiles = left.size ? fullState.changedFiles.filter((rel) => !left.has(rel)) : fullState.changedFiles;
+        mutation = runDiffMutationProof(targetRoot, {
+          baseRef,
+          changedFiles,
+          commands: mutCommands,
+          timeoutMs,
+          noRed: task?.no_red ?? null,
+          inPlace: Boolean(flags['in-place']),
+        });
+      }
+      const baseOrLiveOk = baseline ? baseline.available && baseline.all_passed : code.ok && !scope.fires;
+      const ok = baseOrLiveOk && !mutation?.hollow;
+      hb.done(ok ? 'ok' : (mutation?.hollow ? 'HOLLOW_TEST_ORACLE' : 'failed'));
+      const activeOverrides = collectOverridesForAudit(targetRoot, { taskId: task?.id ?? null, includeConsumed: false });
+      return {
+        exitCode: ok ? 0 : 1,
+        format,
+        meta: { cmd },
+        payload: {
+          ok,
+          ...(mutation?.hollow ? { code: 'HOLLOW_TEST_ORACLE', error: mutation.error } : {}),
+          base_ref: baseRef,
+          ...(baseline ? { base_head_tree_sha: baseline.base_head_tree_sha, timeout_ms: timeoutMs, baseline } : {}),
+          ...(mutation ? { mutation } : {}),
+          code_checks: code,
+          scope,
+          active_overrides: activeOverrides,
+          active_task: task
+            ? {
+                id: task.id,
+                ...(task.worktree ? { worktree: task.worktree } : {}),
+                steps: verification.steps,
+                all_verified: verification.allVerified,
+              }
+            : null,
+          duration_ms: Date.now() - started,
+        },
+      };
+    } catch (err) {
+      hb.done(err?.code || 'error');
+      throw err;
+    } finally {
+      hb.stop();
     }
-    const baseOrLiveOk = baseline ? baseline.available && baseline.all_passed : code.ok && !scope.fires;
-    const ok = baseOrLiveOk && !mutation?.hollow;
-    const activeOverrides = collectOverridesForAudit(targetRoot, { taskId: task?.id ?? null, includeConsumed: false });
-    return {
-      exitCode: ok ? 0 : 1,
-      payload: {
-        ok,
-        ...(mutation?.hollow ? { code: 'HOLLOW_TEST_ORACLE', error: mutation.error } : {}),
-        base_ref: baseRef,
-        ...(baseline ? { base_head_tree_sha: baseline.base_head_tree_sha, timeout_ms: timeoutMs, baseline } : {}),
-        ...(mutation ? { mutation } : {}),
-        code_checks: code,
-        scope,
-        active_overrides: activeOverrides,
-        active_task: task
-          ? {
-              id: task.id,
-              ...(task.worktree ? { worktree: task.worktree } : {}),
-              steps: verification.steps,
-              all_verified: verification.allVerified,
-            }
-          : null,
-        duration_ms: Date.now() - started,
-      },
-    };
   }
 
   if (cmd === 'impact') {
@@ -699,11 +1027,11 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
         cwd: targetCwd,
         ...(maxFiles ? { maxFiles } : {}),
       });
-      return { exitCode: payload.ok === false ? 1 : 0, payload };
+      return { exitCode: payload.ok === false ? 1 : 0, format, meta: { cmd }, payload };
     }
     if (!targets.length) throw new UsageError('foundry impact requires <files> (or --map [files|globs])');
     const payload = computeImpact(root, targets, { cwd: targetCwd });
-    return { exitCode: payload.ok === false ? 1 : 0, payload };
+    return { exitCode: payload.ok === false ? 1 : 0, format, meta: { cmd }, payload };
   }
 
   if (cmd === 'run') {
@@ -739,13 +1067,15 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
     const sessionId =
       process.env.FOUNDRY_SESSION_ID || process.env.CLAUDE_CODE_SESSION_ID || process.env.CODEX_THREAD_ID || 'cli-run';
     const rawOutput = compressText(combined, { command: cmdString, exitCode, sessionId });
-    if (flags.json) {
+    if (flags.json || flags.format !== undefined) {
       return {
         exitCode,
+        format,
+        meta: { cmd },
         payload: { ok: exitCode === 0, exit_code: exitCode, timed_out: timedOut, duration_ms: durationMs, command: cmdString, output: rawOutput },
       };
     }
-    return { exitCode, rawOutput, payload: null };
+    return { exitCode, rawOutput, payload: null, format: 'raw' };
   }
 
   throw new UsageError(`Unknown command '${cmd}'. Expected task|commit|allow|require-receipt|seal|doctor|verify|impact|run.`);
@@ -764,8 +1094,17 @@ function humanOnlyWrite(argv) {
 
 function main() {
   const argv = process.argv.slice(2);
+  const stdoutIsTTY = Boolean(process.stdout.isTTY);
+  const detectFormatSafe = () => {
+    try {
+      const flags = parseCliArgs(argv);
+      return resolveOutputFormat({ flags, stdoutIsTTY, env: process.env });
+    } catch {
+      return 'json';
+    }
+  };
   // Every answer names the Foundry that gave it, so a stale CLI or another state folder shows at once.
-  const write = (obj) => {
+  const write = (obj, format = 'json', meta = {}) => {
     let identity;
     try {
       const flags = parseCliArgs(argv);
@@ -774,42 +1113,57 @@ function main() {
     } catch {
       identity = foundryIdentity();
     }
-    process.stdout.write(`${JSON.stringify({ ...obj, identity })}\n`);
+    const full = { ...obj, identity };
+    if (format === 'json') {
+      process.stdout.write(`${JSON.stringify(full)}\n`);
+    } else {
+      process.stdout.write(formatCliOutput(full, format, meta));
+    }
   };
   try {
     const marker = AGENT_MARKERS.find((name) => process.env[name]);
     if (marker && humanOnlyWrite(argv)) {
-      write({
-        ok: false,
-        code: 'HUMAN_ONLY',
-        error: `This Foundry command changes what the guards accept, and it is running in the agent's shell (${marker} is set).`,
-        fix: `Ask the user to run it in their own terminal with ${FOUNDRY_CLI}.`,
-      });
+      write(
+        {
+          ok: false,
+          code: 'HUMAN_ONLY',
+          error: `This Foundry command changes what the guards accept, and it is running in the agent's shell (${marker} is set).`,
+          fix: `Ask the user to run it in their own terminal with ${FOUNDRY_CLI}.`,
+        },
+        detectFormatSafe()
+      );
       process.exitCode = 1;
       return;
     }
-    const { exitCode, payload, rawOutput } = executeCli(argv);
+    const { exitCode, payload, rawOutput, format, meta } = executeCli(argv, process.cwd(), {
+      stdoutIsTTY,
+      env: process.env,
+      progress: true,
+    });
     if (typeof rawOutput === 'string') {
       if (rawOutput.length > 0) {
         process.stdout.write(rawOutput.endsWith('\n') ? rawOutput : `${rawOutput}\n`);
       }
     } else {
-      write(payload);
+      write(payload, format ?? detectFormatSafe(), meta);
     }
     process.exitCode = exitCode;
   } catch (err) {
     const isUsage = err?.code === 'USAGE_ERROR' || /^Unknown task subcommand/.test(String(err?.message || ''));
-    write({
-      ok: false,
-      code: isUsage ? 'USAGE_ERROR' : err?.code || 'FOUNDRY_ERROR',
-      error: err?.message || String(err),
-      ...(err?.details && typeof err.details === 'object' ? err.details : {}),
-      ...(err?.command !== undefined ? { command: err.command } : {}),
-      ...(err?.exit_code !== undefined ? { exit_code: err.exit_code } : {}),
-      ...(err?.timed_out !== undefined ? { timed_out: err.timed_out } : {}),
-      ...(err?.stdout !== undefined ? { stdout: err.stdout } : {}),
-      ...(err?.stderr !== undefined ? { stderr: err.stderr } : {}),
-    });
+    write(
+      {
+        ok: false,
+        code: isUsage ? 'USAGE_ERROR' : err?.code || 'FOUNDRY_ERROR',
+        error: err?.message || String(err),
+        ...(err?.details && typeof err.details === 'object' ? err.details : {}),
+        ...(err?.command !== undefined ? { command: err.command } : {}),
+        ...(err?.exit_code !== undefined ? { exit_code: err.exit_code } : {}),
+        ...(err?.timed_out !== undefined ? { timed_out: err.timed_out } : {}),
+        ...(err?.stdout !== undefined ? { stdout: err.stdout } : {}),
+        ...(err?.stderr !== undefined ? { stderr: err.stderr } : {}),
+      },
+      detectFormatSafe()
+    );
     process.exitCode = isUsage ? 2 : 1;
   }
 }
