@@ -34,8 +34,17 @@ An AI coding agent will gladly tell you a task is finished. Foundry runs the che
 | **Red proof** (`Foundry-Red`) | `none-declared (<why>)` | Explicitly declared no behaviour change (pure docs/assets on `foundry commit`, or set by the owner). |
 | **Frozen tests** (`Foundry-Frozen`) | `unchanged` / `held` | Either no pre-existing test was edited, or the original pre-existing tests still pass on the new code. |
 | **Frozen tests** (`Foundry-Frozen`) | `changed (<why>)` | Pre-existing test expectations changed on purpose via `--changed-behaviour "<why>"`. |
+| **Physical verification** (`Foundry-Stokes-*`) | `proven` (`owner-sealed` / `agent-write-once`) | Sealed differential laws, physical sensors, concolic probes, and closed-loop holonomy passed in an isolated Copy-on-Write sandbox. |
 
-Inconclusive runs (`base-fails`, `timed-out`, `unavailable`) fail closed instead of silently passing. For the full trailer format, digest algorithms, and squash-merge chain verification, see the [Proof Receipt Specification](docs/receipt-spec.md) and the reusable [GitHub Actions PR check workflow](docs/ci/foundry-pr-check.yml).
+Inconclusive runs (`base-fails`, `timed-out`, `unavailable`, `inconclusive`) fail closed instead of silently passing. For the full v1.1 trailer format, digest algorithms, zero-RCE physical trust gates, and squash-merge chain verification, see the [Proof Receipt Specification](docs/receipt-spec.md) and the reusable [GitHub Actions PR check workflow](docs/ci/foundry-pr-check.yml).
+
+### Physical verification with Stokes
+
+When unit tests alone leave room for mocked or narrow assertions, Foundry also ships **Stokes**—a roadmap-independent physical verification engine and companion multi-host skill (`skills/stokes/SKILL.md`, auto-discovered alongside `skills/foundry/SKILL.md` on Claude Code, Codex, and Antigravity):
+
+- **Compact differential contracts:** Write relational, metamorphic, conservation, monotonic, or closed-loop holonomy laws in Sigma Compact DSL or JSON, backed by bounded physical sensors (`stdout`, `stderr`, `exit_code`, `file`, `json`, `regex`, `sqlite`, `png`, `wav`, `cdp`, `http`, `fs`) and deterministic Copy-on-Write sandboxes.
+- **Anti-vacuity & write-once sealing:** Contracts must resolve at least one repository source file, forbid inline eval flags, and reject point-assertion-only laws. Owners seal contracts via `foundry seal --stokes` (`owner-sealed`); agents can seal once via `foundry stokes seal` (`agent-write-once`) without overwriting an existing manifest path, `sigma.id`, or target.
+- **Zero-RCE commit & PR re-verification:** Verified manifests stamp `Foundry-Stokes`, `Foundry-Stokes-Digest`, and `Foundry-Stokes-Token` trailers (and `Foundry-Squash-Stokes` on attested squashes). `foundry verify --commit`, `foundry verify --range`, and [docs/ci/foundry-pr-check.yml](docs/ci/foundry-pr-check.yml) never execute a manifest from commit trailers without an explicit trust anchor (`--stokes <manifest>`, `--stokes-ancestor [<ref>]`, or `STOKES_SIGMA_HMAC_KEY`).
 
 ### What the proof does not cover
 
@@ -186,17 +195,18 @@ Run `foundry ...` (after `doctor --link`) or `node <foundry-root>/cli/foundry.mj
 
 | Command | Purpose |
 | --- | --- |
-| `foundry commit -m "<msg>" [--verify "<cmd>"] [--base <ref>] [--files <a,b>] [--mutate] [--in-place] [--strict] [--dry-run]` | Ticketless verified commit in any Git repo (no `ROADMAP.jsonl` needed): runs live code checks, `verify[]`, red/frozen proofs, optional diff mutation, and writes `Foundry-*` receipt trailers |
-| `foundry verify --commit <sha> [--verify "<cmd>"]` / `foundry verify --range <base..head> [--attest-squash]` | Independently re-verify a commit's receipt (`Foundry-Tree`, `Foundry-Diff`, red/frozen/mutation/oracle) or check continuous receipt coverage across a PR range; `--attest-squash` emits `Foundry-Squash-*` trailers |
-| `foundry verify [<id>] [--mutate] [--in-place] [--baseline [--refresh]]` | Run live 6-language anti-shortcut, scope, Git integrity, optional diff micro-mutation, or cached baseline checks |
+| `foundry commit -m "<msg>" [--verify "<cmd>"] [--base <ref>] [--files <a,b>] [--stokes <m>] [--mutate] [--in-place] [--strict] [--dry-run]` | Ticketless verified commit in any Git repo (no `ROADMAP.jsonl` needed): runs live code checks, `verify[]`, red/frozen proofs, optional diff mutation and Stokes verification, and writes `Foundry-*` receipt trailers |
+| `foundry verify --commit <sha> [--verify "<cmd>"] [--stokes <m> \| --stokes-ancestor [<ref>]]` / `foundry verify --range <base..head> [--attest-squash] [--stokes <m> \| --stokes-ancestor [<ref>]]` | Independently re-verify a commit's receipt (`Foundry-Tree`, `Foundry-Diff`, red/frozen/mutation/oracle/Stokes) or check continuous receipt coverage across a PR range; `--attest-squash` emits `Foundry-Squash-*` trailers |
+| `foundry verify [<id>] [--mutate] [--stokes <m>] [--in-place] [--baseline [--refresh]]` | Run live 6-language anti-shortcut, scope, Git integrity, optional diff micro-mutation, Stokes physical verification, or cached baseline checks |
+| `foundry stokes seal [<contract>] --out <manifest> [--contract "<dsl>"] [--no-hmac]` / `foundry stokes verify [<manifest>] [--ablate] [--samples <n>] [--require-hmac]` | Seal a Stokes differential contract (`agent-write-once`) or verify sealed manifests in an isolated CoW sandbox with optional checkout-free diff-hunk ablation |
 | `foundry task pick [--limit <n>]` / `pick-batch [--max <n>] [--worktree]` | Rank ready DAG tasks or provision disjoint-touch parallel worktree batches |
 | `foundry task add [--start] \| show \| list \| search \| status \| check \| archive` | Manage `ROADMAP.jsonl` entries under an atomic bakery lock |
 | `foundry task start <id>` / `task widen --add <paths> --why "<reason>"` | Seal `base_head` to `HEAD` and manage audited `planned_touches` scope |
 | `foundry task checkpoint --commit "<msg>"` | Commit mid-task WIP inside scope, marked unverified (raw `git commit` is blocked while a task is open) |
-| `foundry task close [<id>] [--mutate] [--in-place] [--commit "<msg>"] [--changed-behaviour "<why>"]` | Re-verify scope, seals, and 6-language checks, run `verify[]` with red and frozen proofs, and optionally commit with `Foundry-*` trailers |
+| `foundry task close [<id>] [--mutate] [--stokes <m>] [--in-place] [--commit "<msg>"] [--changed-behaviour "<why>"]` | Re-verify scope, seals, and 6-language checks, run `verify[]` with red/frozen and optional Stokes proofs, and optionally commit with `Foundry-*` trailers |
 | `foundry allow <check> --why "<reason>" [--file <rel\|glob>] [--task <id>] [--once] [--permanent]` / `--revoke` / `--list` | Human-terminal-only guardrail override stored in `~/.foundry` (`--list` is read-only) |
 | `foundry require-receipt [on\|off]` | Human-terminal-only per-repo switch: when `on`, refuses agent `git commit` with no open task so commits go through `foundry commit` or `foundry task close --commit` |
-| `foundry seal [<globs...>] [--accept <test-file> --verify "<cmd>"] [--list] [--check] [--clear]` | Human-terminal-only cryptographic seal for control-plane files, golden fixtures, and owner-authored acceptance oracles (`--list` and `--check` are read-only) |
+| `foundry seal [<globs...>] [--accept <test-file> --verify "<cmd>"] [--stokes [<contract>] --out <manifest>] [--list] [--check] [--clear]` | Human-terminal-only cryptographic seal for control-plane files, golden fixtures, owner-authored acceptance oracles, and `owner-sealed` Stokes contracts (`--list` and `--check` are read-only) |
 | `foundry doctor [--hooks] [--strict-parity] [--refs] [--unused-deps] [--sessions] [--release [--online]] [--link]` | Audit 3-host hook wiring, version/cache parity, Markdown refs, unused dependencies, Antigravity transcripts, release readiness, and install the opt-in `PATH` shim |
 | `foundry impact <files> \| --map` / `foundry run [--timeout-ms <ms>] [--json] -- <cmd>` | Map direct callers and related tests via a blob-SHA index, or run a bounded command with deterministic output compression |
 

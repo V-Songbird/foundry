@@ -2,9 +2,9 @@
 #
 # Copy this file to `.github/workflows/foundry-pr-check.yml` in your repository.
 # It runs in audit-summary mode by default on `pull_request` (writing a Markdown summary
-# table to the GitHub Actions job summary and failing only on tampered or broken receipts),
+# table to the GitHub Actions job summary and failing only on tampered, untrusted, or broken receipts),
 # and also exposes `workflow_call` so other workflows in your repo can call it with custom
-# inputs such as `strict: true` or `attest_squash: true`.
+# inputs such as `strict: true`, `attest_squash: true`, or trusted Stokes physical verification.
 #
 # Example caller workflow once copied into `.github/workflows/foundry-pr-check.yml`:
 #
@@ -15,6 +15,10 @@
 #         verify_command: "node --test"
 #         strict: false
 #         attest_squash: false
+#         stokes_manifests: ""          # optional: "contracts/app.seal.json"
+#         stokes_ancestor: ""           # optional: "true" (PR base) or "<trusted-ref>"
+#       secrets:
+#         STOKES_SIGMA_HMAC_KEY: ${{ secrets.STOKES_SIGMA_HMAC_KEY }}
 
 name: Foundry PR Proof Check
 
@@ -37,6 +41,16 @@ on:
         required: false
         default: false
         type: boolean
+      stokes_manifests:
+        description: "Optional comma-separated trusted Stokes manifest path(s) passed to foundry verify --stokes"
+        required: false
+        default: ""
+        type: string
+      stokes_ancestor:
+        description: "Optional trusted ancestor check for Foundry-Stokes trailers: 'true' (anchor to PR base), 'false', or an explicit trusted Git ref"
+        required: false
+        default: ""
+        type: string
       timeout_ms:
         description: "Per-command verification timeout in milliseconds"
         required: false
@@ -57,6 +71,10 @@ on:
         required: false
         default: ""
         type: string
+    secrets:
+      STOKES_SIGMA_HMAC_KEY:
+        description: "Optional HMAC-SHA256 key for verifying sealed Foundry-Stokes manifests in CI"
+        required: false
 
 permissions:
   contents: read
@@ -101,6 +119,9 @@ jobs:
           VERIFY_CMD: ${{ inputs.verify_command || 'node --test' }}
           STRICT_MODE: ${{ inputs.strict || false }}
           ATTEST_SQUASH: ${{ inputs.attest_squash || false }}
+          STOKES_MANIFESTS: ${{ inputs.stokes_manifests || '' }}
+          STOKES_ANCESTOR: ${{ inputs.stokes_ancestor || '' }}
+          STOKES_SIGMA_HMAC_KEY: ${{ secrets.STOKES_SIGMA_HMAC_KEY || '' }}
           TIMEOUT_MS: ${{ inputs.timeout_ms || '300000' }}
         run: |
           node - <<'EOF'
@@ -113,6 +134,9 @@ jobs:
           const verifyCmd = (process.env.VERIFY_CMD || '').trim();
           const strict = process.env.STRICT_MODE === 'true';
           const attestSquash = process.env.ATTEST_SQUASH === 'true';
+          const stokesManifests = (process.env.STOKES_MANIFESTS || '').trim();
+          const stokesAncestorRaw = (process.env.STOKES_ANCESTOR || '').trim();
+          const stokesHmacKey = (process.env.STOKES_SIGMA_HMAC_KEY || '').trim();
           const timeoutMs = (process.env.TIMEOUT_MS || '300000').trim();
           const summaryPath = process.env.GITHUB_STEP_SUMMARY;
 
@@ -147,6 +171,27 @@ jobs:
             failWorkflow('MISSING_VERIFY_COMMAND', 'verify_command input is empty; pass a trusted verification command.');
           }
 
+          const stokesManifestList = stokesManifests
+            ? stokesManifests.split(',').map((s) => s.trim()).filter(Boolean)
+            : [];
+          if (stokesManifestList.some((p) => p.startsWith('-'))) {
+            failWorkflow('INVALID_STOKES_MANIFESTS', 'stokes_manifests entries must not start with "-".');
+          }
+
+          let stokesAncestorMode = 'off';
+          let stokesAncestorRef = '';
+          if (stokesAncestorRaw && stokesAncestorRaw.toLowerCase() !== 'false') {
+            if (stokesAncestorRaw.toLowerCase() === 'true') {
+              stokesAncestorMode = 'base';
+            } else {
+              if (stokesAncestorRaw.startsWith('-')) {
+                failWorkflow('INVALID_STOKES_ANCESTOR', 'stokes_ancestor ref must not start with "-".');
+              }
+              stokesAncestorMode = 'ref';
+              stokesAncestorRef = stokesAncestorRaw;
+            }
+          }
+
           const args = [
             foundryCli,
             'verify',
@@ -159,8 +204,19 @@ jobs:
             '--json',
           ];
           if (attestSquash) args.push('--attest-squash');
+          if (stokesManifestList.length > 0) args.push('--stokes', stokesManifestList.join(','));
+          if (stokesAncestorMode === 'base') args.push('--stokes-ancestor');
+          else if (stokesAncestorMode === 'ref') args.push('--stokes-ancestor', stokesAncestorRef);
 
-          const res = spawnSync(process.execPath, args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+          const childEnv = { ...process.env };
+          if (stokesHmacKey) childEnv.STOKES_SIGMA_HMAC_KEY = stokesHmacKey;
+          else delete childEnv.STOKES_SIGMA_HMAC_KEY;
+
+          const res = spawnSync(process.execPath, args, {
+            encoding: 'utf8',
+            maxBuffer: 16 * 1024 * 1024,
+            env: childEnv,
+          });
           if (res.error) {
             failWorkflow('CLI_SPAWN_ERROR', res.error.message || 'Failed to launch Foundry CLI.', 1, res.stderr || '');
           }
@@ -242,6 +298,11 @@ jobs:
             if (list.length === 0) return true;
             return list.some((m) => m !== 'verify-commands');
           });
+          const showStokesCol =
+            stokesManifestList.length > 0 ||
+            stokesAncestorMode !== 'off' ||
+            Boolean(stokesHmacKey) ||
+            commits.some((c) => Boolean(c.claimed_stokes));
 
           const lines = [
             `## Foundry Proof Receipt Audit (${strict ? 'strict' : 'audit'} mode)`,
@@ -250,10 +311,25 @@ jobs:
             `- **Chain continuous:** ${payload.chain_continuous ? 'yes' : 'no'}`,
             `- **Receipted commits:** ${payload.receipted_commits ?? 0} / ${payload.total_commits ?? commits.length}`,
             `- **Verify command:** \`${mdCell(verifyCmd)}\``,
-            '',
-            '| Commit | Receipted | Status | Task | Mismatches |',
-            '| --- | --- | --- | --- | --- |',
           ];
+          if (stokesManifestList.length > 0) {
+            lines.push(`- **Stokes manifests:** \`${mdCell(stokesManifestList.join(', '))}\``);
+          }
+          if (stokesAncestorMode !== 'off') {
+            lines.push(`- **Stokes ancestor:** \`${mdCell(stokesAncestorMode === 'base' ? 'range-base' : stokesAncestorRef)}\``);
+          }
+          if (stokesHmacKey) {
+            lines.push('- **Stokes HMAC key:** configured');
+          }
+          lines.push(
+            '',
+            showStokesCol
+              ? '| Commit | Receipted | Status | Task | Stokes | Mismatches |'
+              : '| Commit | Receipted | Status | Task | Mismatches |',
+            showStokesCol
+              ? '| --- | --- | --- | --- | --- | --- |'
+              : '| --- | --- | --- | --- | --- |'
+          );
 
           for (const c of commits) {
             const status = !c.receipted
@@ -262,9 +338,16 @@ jobs:
                 ? 'verified'
                 : `mismatch (${c.code || 'failed'})`;
             const mm = Array.isArray(c.mismatches) && c.mismatches.length ? c.mismatches.join(', ') : '-';
-            lines.push(
-              `| \`${mdCell(short(c.commit))}\` | ${c.receipted ? 'yes' : 'no'} | ${mdCell(status)} | \`${mdCell(c.task || '-')}\` | ${mdCell(mm)} |`
-            );
+            if (showStokesCol) {
+              const stokesCell = c.claimed_stokes ? `\`${mdCell(c.claimed_stokes)}\`` : '-';
+              lines.push(
+                `| \`${mdCell(short(c.commit))}\` | ${c.receipted ? 'yes' : 'no'} | ${mdCell(status)} | \`${mdCell(c.task || '-')}\` | ${stokesCell} | ${mdCell(mm)} |`
+              );
+            } else {
+              lines.push(
+                `| \`${mdCell(short(c.commit))}\` | ${c.receipted ? 'yes' : 'no'} | ${mdCell(status)} | \`${mdCell(c.task || '-')}\` | ${mdCell(mm)} |`
+              );
+            }
           }
 
           if (Array.isArray(payload.squash_trailers) && payload.squash_trailers.length) {

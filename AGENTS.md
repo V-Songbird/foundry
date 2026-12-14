@@ -19,23 +19,24 @@ Foundry is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`) and C
 | `lib/roadmap-reader.mjs` | Lightweight read-only `ROADMAP.jsonl` reader (`openTask`, `checkRoadmapGuard`, worktree bindings) for hot-path hooks |
 | `lib/proof.mjs`, `lib/proof-runner.mjs`, `lib/verify-runner.mjs` | Pure proof, verification, and worktree engine with zero dependency on `ROADMAP.jsonl`: `treeState`, `proveChange` (red/frozen proofs against `base_head`, `--in-place` atomic delta swaps, polyglot cache linking), `verifyAcceptanceOracleRed`, bounded process-tree termination (`FOUNDRY_PROOF_JOBS=<n>`) |
 | `lib/mutator.mjs` | Diff-scoped deterministic micro-mutation proof engine (`--mutate`) sampling single-operator mutants via `blankRegions` to detect hollow test oracles |
-| `lib/seal.mjs` | Cryptographic SHA-256 seal engine for control-plane files, golden-fixture globs, and owner-authored acceptance oracles (`foundry seal [--accept]`) |
-| `lib/receipt.mjs`, `lib/receipt-format.mjs` | Proof receipt trailers (`Foundry-*`, `Foundry-Squash-*`), `verifyCommit`, `verifyCommitRange`, ticketless `foundry commit`, `--format text\|md\|json` renderers, and `stderr` progress heartbeats |
+| `lib/seal.mjs` | Cryptographic SHA-256 seal engine for control-plane files, golden-fixture globs, owner-authored acceptance oracles (`foundry seal [--accept]`), owner/agent-write-once Stokes manifests (`foundry seal --stokes` / `foundry stokes seal`), and per-repo HMAC key custody (`resolveStokesKey`) |
+| `lib/stokes/*.mjs` | Roadmap-independent Stokes physical verification engine (`sigma.mjs` Compact DSL + anti-vacuity/HMAC sealer, `sandbox.mjs` CoW sandbox + code digest, `sensors.mjs` bounded SQLite/regex/PNG/WAV/CDP/file/JSON/fs sensors, `holonomy.mjs` closed-loop/diamond/conservation runner, `jacobian.mjs` concolic probes + checkout-free diff-hunk ablation, `runtime-hook.mjs`, `runner.mjs` sync subprocess bridge, `index.mjs` orchestrator + `law_code_digest`/`proof_token` emitter) |
+| `lib/receipt.mjs`, `lib/receipt-format.mjs` | Proof receipt trailers v1.1 (`Foundry-*`, `Foundry-Stokes-*`, `Foundry-Squash-*`), zero-RCE Stokes trust gating (`--stokes`, `--stokes-ancestor`, `STOKES_SIGMA_HMAC_KEY`), `verifyCommit`, `verifyCommitRange`, ticketless `foundry commit`, `--format text\|md\|json` renderers, and `stderr` progress heartbeats |
 | `lib/ledger.mjs` | Single-ledger `ROADMAP.jsonl` engine: bakery lock, `base_head` sealing, `task add --start`, `task close` orchestration, factual `loop-meter`, DAG/wave `pick-batch --worktree`, `safeCommitTask` |
-| `lib/doctor.mjs`, `lib/doctor-*.mjs`, `lib/impact.mjs` | Modular `foundry doctor` facade (`doctor-hooks` + `--link` PATH shim, `doctor-refs`, `doctor-sessions`, `doctor-release`) and `foundry impact [--map]` blob-SHA index |
-| `cli/foundry.mjs` | Unified CLI entrypoint (`task`, `commit`, `allow`, `require-receipt`, `seal`, `doctor`, `verify`, `impact`, `run`) with per-command flag schemas and `--format text\|md\|json` output |
-| `skills/foundry/SKILL.md` | Compact `<2 KB` CLI skill shared by Claude Code, Codex, and Antigravity |
-| `docs/receipt-spec.md`, `docs/ci/foundry-pr-check.yml` | Open Proof Receipt Specification and reusable GitHub Actions PR verification workflow |
+| `lib/doctor.mjs`, `lib/doctor-*.mjs`, `lib/impact.mjs` | Modular `foundry doctor` facade (`doctor-hooks` multi-skill validation + `--link` PATH shim, `doctor-refs`, `doctor-sessions`, `doctor-release`) and `foundry impact [--map]` blob-SHA index |
+| `cli/foundry.mjs` | Unified CLI entrypoint (`task`, `commit`, `allow`, `require-receipt`, `seal`, `stokes`, `doctor`, `verify`, `impact`, `run`) with per-command flag schemas and `--format text\|md\|json` output |
+| `skills/*/SKILL.md`, `skills/*/agents/openai.yaml` | Compact `<2 KB` multi-host skills (`foundry` and companion `stokes`) shared by Claude Code, Codex, and Antigravity |
+| `docs/receipt-spec.md`, `docs/ci/foundry-pr-check.yml` | Open Proof Receipt Specification (v1.1) and reusable GitHub Actions PR verification workflow with optional trusted Stokes verification inputs |
 | `ROADMAP.jsonl` | Active single-ledger roadmap (local, gitignored) |
 | `tests/*.test.mjs` | Deterministic unit and multi-host subprocess integration tests |
 
 ## Core Invariants
 
 1. **No target-repo code:** never `import()` or run inspected-repo files; rules are static `catalogue/*.json`.
-2. **One ledger:** change `ROADMAP.jsonl` only via `cli/foundry.mjs task`; `task start` seals `base_head`, `planned_touches` is write scope. Ticketless `foundry commit` and `lib/proof.mjs` / `lib/receipt.mjs` stay zero-dependency on `ROADMAP.jsonl`.
+2. **One ledger:** change `ROADMAP.jsonl` only via `cli/foundry.mjs task`; `task start` seals `base_head`, `planned_touches` is write scope. Ticketless `foundry commit`, `lib/proof.mjs`, `lib/receipt.mjs`, and `lib/stokes/*.mjs` stay zero-dependency on `ROADMAP.jsonl`.
 3. **One process per hook event:** `hooks/pre-tool.mjs` clean paths spawn no heavy subprocess (`~30 ms`); fail open, except protected harness/Git baseline targets.
 4. **Version parity:** the 4 manifests share one `"version"` (`doctor --hooks`).
-5. **Skill:** `skills/foundry/SKILL.md` < 2,048 bytes, naming every `--help` command, `task` subcommand and only accepted flags.
+5. **Skills:** every shipped skill (`skills/*/SKILL.md`) is `< 2,048` bytes with aligned `metadata.version` and valid frontmatter (`doctor --hooks` validates all skill packages); `skills/foundry/SKILL.md` names every `--help` command, `task` subcommand and only accepted flags, and `skills/stokes/SKILL.md` names only accepted CLI commands and flags.
 6. **Ruleset pins:** tests pin `RULESET` / `SUBAGENT_RULESET` header, marker and length; update them together.
 
 ## Verification Commands

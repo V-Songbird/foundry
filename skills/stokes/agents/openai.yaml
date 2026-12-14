@@ -1,0 +1,6 @@
+interface:
+  display_name: "Stokes"
+  short_description: "Author, seal, and verify physical Stokes differential contracts with the foundry CLI"
+  default_prompt: "Use $stokes to author a Sigma differential contract, seal it, and verify it with foundry stokes."
+policy:
+  allow_implicit_invocation: true
