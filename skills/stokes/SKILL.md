@@ -1,24 +1,22 @@
 ---
 name: stokes
-description: "Authors, seals, and verifies Stokes physical differential contracts (Sigma DSL, CoW sandboxes, sensors, holonomy, ablation) via foundry CLI. Use to prove real executable behavior. Not for ROADMAP.jsonl tasks (use foundry)."
+description: "Authors, seals, and verifies Stokes physical differential contracts (Sigma DSL, CoW sandboxes, sensors, holonomy). Not for ROADMAP.jsonl tasks."
 license: MIT
 metadata:
   version: "2.4.0"
 ---
 
-Run `node "<foundry-root>/cli/foundry.mjs"` (`--format text|md|json`).
-
-Stokes verifies real executables in isolated CoW sandboxes against sealed differential laws, sensors, concolic probes, and holonomy loops, stamping `Foundry-Stokes-*` trailers.
+CLI: `node "<foundry-root>/cli/foundry.mjs"` (`--format text|md|json`). Verifies executables in CoW sandboxes via differential laws, sensors, concolic probes, and holonomy (`Foundry-Stokes-*`).
 
 ## Commands
 
-- Agent seal (`agent-write-once`): `foundry stokes seal [<file>] --out <m> [--file <p>] [--contract "<dsl>"] [--no-hmac]`
-- Owner seal (`owner-sealed`, human-only; never retry `HUMAN_ONLY`): `foundry seal --stokes [<file>] --out <m> [--contract "<dsl>"]`
+- Seal (`agent-write-once`): `foundry stokes seal [<file>] --out <m> [--file <p>] [--contract "<dsl>"] [--no-hmac]`
+- Owner seal (`owner-sealed`, human-only): `foundry seal --stokes [<file>] --out <m> [--contract "<dsl>"]`
 - Verify: `foundry stokes verify [<m>] [--manifest <p>] [--ablate] [--base <ref>] [--samples <n>] [--timeout-ms <ms>] [--require-hmac]`
 - Receipts: `foundry commit --stokes <m>`, `foundry task add|widen|close --stokes <m>`
-- Re-verify (zero-RCE): `foundry verify --commit <sha> --stokes <m> | --stokes-ancestor [<ref>]` (or `STOKES_SIGMA_HMAC_KEY`); same on `foundry verify --range <a..b>`
+- Re-verify: `foundry verify --commit <sha> --stokes <m> | --stokes-ancestor [<ref>]` (or `STOKES_SIGMA_HMAC_KEY`), `foundry verify --range <a..b>`
 
-## Compact Sigma DSL
+## Sigma DSL
 
 ```text
 sigma v1 <id>
@@ -34,6 +32,6 @@ Sensors: `stdout`, `stderr`, `exit_code`, `file`, `json`, `regex`, `sqlite`, `pn
 
 ## Rules
 
-- Write-once: never overwrite/re-seal a path, `sigma.id`, or target (`STOKES_WRITE_ONCE_VIOLATION`); ask owner for `foundry seal --stokes`.
-- Anti-vacuity: >=1 repo source, no inline eval (`node -e`, `python -c`, `sh -c`), relational laws only, fail closed on inconclusive runs.
-- Zero-RCE: `verify --commit`/`--range` never runs `Foundry-Stokes` without `--stokes`, `--stokes-ancestor`, or `STOKES_SIGMA_HMAC_KEY`.
+- Write-once: never overwrite path, `sigma.id`, or target (`STOKES_WRITE_ONCE_VIOLATION`); ask owner for `foundry seal --stokes`.
+- Anti-vacuity: >=1 repo source, no inline eval (`node -e`, `python -c`, `sh -c`), relational laws only; fail closed.
+- Zero-RCE: `verify --commit`/`--range` needs `--stokes`, `--stokes-ancestor`, or `STOKES_SIGMA_HMAC_KEY`.

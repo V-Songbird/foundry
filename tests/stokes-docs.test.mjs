@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { executeCli } from '../cli/foundry.mjs';
 import { AGENT_MARKERS } from '../lib/code-checks.mjs';
-import { checkFoundryPackage, checkSkillPackage, checkSkillPackages } from '../lib/doctor-hooks.mjs';
+import { checkFoundryPackage, checkSkillPackage, checkSkillPackages, SKILL_HEADROOM_WARN_BYTES, SKILL_MAX_BYTES } from '../lib/doctor-hooks.mjs';
 import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
 import { parseSigmaCompact } from '../lib/stokes/sigma.mjs';
 
@@ -116,7 +116,11 @@ describe('Companion skills/stokes package and CLI contract parity', () => {
     assert.equal(existsSync(agentPath), true, 'skills/stokes/agents/openai.yaml must exist');
 
     const buf = readFileSync(skillPath);
-    assert.ok(buf.byteLength < 2048, `skills/stokes/SKILL.md must be < 2048 bytes, got ${buf.byteLength}`);
+    assert.ok(buf.byteLength < SKILL_MAX_BYTES, `skills/stokes/SKILL.md must be < ${SKILL_MAX_BYTES} bytes, got ${buf.byteLength}`);
+    assert.ok(
+      SKILL_MAX_BYTES - buf.byteLength >= SKILL_HEADROOM_WARN_BYTES,
+      `skills/stokes/SKILL.md needs >= ${SKILL_HEADROOM_WARN_BYTES} bytes headroom, got ${SKILL_MAX_BYTES - buf.byteLength}`
+    );
     const skill = buf.toString('utf8');
     assert.doesNotMatch(skill, /\[(?:SKILL|KERNEL):/, 'public SKILL.md must not expose internal kernel tags');
     assert.match(skill, new RegExp(`version:\\s*"${PKG_VERSION.replace(/\./g, '\\.')}"`));
@@ -192,6 +196,13 @@ describe('doctor-hooks multi-skill validation', () => {
     assert.equal(own.skills.count, 2);
     assert.equal(own.skills.packages.foundry.ok, true);
     assert.equal(own.skills.packages.stokes.ok, true);
+    assert.equal(own.skill.max_bytes, SKILL_MAX_BYTES);
+    assert.equal(own.skill.headroom_bytes, SKILL_MAX_BYTES - own.skill.bytes);
+    assert.ok(own.skill.headroom_bytes >= SKILL_HEADROOM_WARN_BYTES);
+    assert.equal(own.skills.max_bytes, SKILL_MAX_BYTES);
+    assert.ok(own.skills.min_headroom_bytes >= SKILL_HEADROOM_WARN_BYTES);
+    assert.deepEqual(own.skills.advisories, []);
+    assert.ok(own.skills.packages.stokes.headroom_bytes >= SKILL_HEADROOM_WARN_BYTES);
 
     const pkg = makeTempDir('foundry-multiskill-');
     try {
@@ -217,9 +228,19 @@ describe('doctor-hooks multi-skill validation', () => {
       assert.equal(drifted.skills.ok, false);
       assert.ok(drifted.skills.problems.some((p) => p.code === 'SKILL_VERSION_MISMATCH' && p.file === 'skills/stokes/SKILL.md'));
 
-      // 4. Companion skill unquoted colon & oversized body fail closed
+      // 4. Companion skill unquoted colon & oversized body fail closed; tight headroom stays valid with advisory
       writeFileSync(stokesSkill, '---\nname: stokes\ndescription: Unquoted: colon\n---\n');
       assert.ok(checkSkillPackage(pkg, 'stokes').problems.some((p) => p.code === 'SKILL_UNQUOTED_COLON'));
+      const tightHeader = '---\nname: stokes\ndescription: "ok"\n---\n';
+      writeFileSync(stokesSkill, `${tightHeader}${'x'.repeat(1900 - Buffer.byteLength(tightHeader) - 1)}\n`);
+      const tightPkg = checkFoundryPackage(pkg);
+      assert.equal(tightPkg.valid, true, JSON.stringify(tightPkg));
+      assert.equal(tightPkg.skills.packages.stokes.headroom_bytes, SKILL_MAX_BYTES - 1900);
+      assert.equal(tightPkg.skills.min_headroom_bytes, SKILL_MAX_BYTES - 1900);
+      assert.ok(
+        tightPkg.skills.advisories.some((a) => a.includes('skills/stokes/SKILL.md') && a.includes(`${SKILL_MAX_BYTES - 1900} remaining`)),
+        JSON.stringify(tightPkg.skills.advisories)
+      );
       writeFileSync(stokesSkill, `---\nname: stokes\ndescription: "ok"\n---\n${'x'.repeat(2048)}\n`);
       assert.ok(checkSkillPackage(pkg, 'stokes').problems.some((p) => p.code === 'SKILL_TOO_LARGE'));
 
@@ -275,6 +296,18 @@ describe('Receipt spec v1.1, public docs, and PR workflow Stokes verification', 
 
     for (const token of ['foundry stokes seal', 'foundry stokes verify', 'foundry seal --stokes', 'Foundry-Stokes', 'skills/stokes/SKILL.md']) {
       assert.ok(readme.includes(token), `README.md missing ${token}`);
+    }
+    const startIdx = readme.indexOf('## Start in 60 seconds');
+    const ladderIdx = readme.indexOf('### Adoption ladder');
+    const proofIdx = readme.indexOf('## How Foundry proves work');
+    const cliIdx = readme.indexOf('## CLI reference');
+    assert.ok(startIdx !== -1 && ladderIdx > startIdx && proofIdx > ladderIdx && cliIdx > proofIdx, 'README.md onboarding must precede proof details');
+    const cliSection = readme.slice(cliIdx);
+    const cliMarkers = ['| `foundry commit', '| `foundry verify', '| `foundry doctor', '| `foundry impact', '| `foundry stokes', '| `foundry task', '| `foundry seal', '| `foundry require-receipt', '| `foundry allow'];
+    for (let i = 1; i < cliMarkers.length; i++) {
+      const prev = cliSection.indexOf(cliMarkers[i - 1]);
+      const curr = cliSection.indexOf(cliMarkers[i]);
+      assert.ok(prev !== -1 && curr > prev, `README CLI reference out of adoption order: ${cliMarkers[i - 1]} before ${cliMarkers[i]}`);
     }
     for (const token of ['lib/stokes/*.mjs', 'Foundry-Stokes-*', 'skills/*/SKILL.md', 'v1.1']) {
       assert.ok(agents.includes(token), `AGENTS.md missing ${token}`);

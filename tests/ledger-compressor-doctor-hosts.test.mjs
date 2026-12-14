@@ -41,6 +41,7 @@ import {
   resolveAntigravityTranscriptPath,
   runDoctor,
 } from '../lib/doctor.mjs';
+import { checkSkillPackage, SKILL_HEADROOM_WARN_BYTES, SKILL_MAX_BYTES } from '../lib/doctor-hooks.mjs';
 import { extractFileMutations, FOUNDRY_ROOT, isFoundryDisabled, repoHash, resolveProjectRoot, RULESET, SUBAGENT_RULESET, sweepStaleProofWorktrees, withSignalCleanup, writeWorktreeOwner } from '../lib/host-adapter.mjs';
 import { runProofJobs } from '../lib/proof.mjs';
 import { formatCliOutput } from '../lib/receipt-format.mjs';
@@ -3865,5 +3866,47 @@ describe('Fail-closed headless CLI parsing, full diagnostic rendering, and signa
       rmSync(repo, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
       rmSync(realNm, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
+  });
+});
+
+describe('adoption-ordered CLI help and compact skill headroom', () => {
+  it('orders top-level CLI help by adoption stage and maintains >= 256 bytes skill headroom', () => {
+    const expectedOrder = ['commit', 'verify', 'doctor', 'impact', 'run', 'stokes', 'task', 'seal', 'require-receipt', 'allow'];
+    const top = executeCli(['--help'], FOUNDRY_ROOT).payload;
+    assert.deepEqual(top.commands, expectedOrder);
+    assert.deepEqual(Object.keys(top.help), expectedOrder);
+
+    for (const fmt of ['text', 'md']) {
+      const rendered = formatCliOutput(top, fmt);
+      let lastIdx = -1;
+      for (const cmd of expectedOrder) {
+        const needle = fmt === 'md' ? `| \`${cmd}\` |` : `  ${cmd.padEnd(16)}`;
+        const idx = rendered.indexOf(needle);
+        assert.ok(idx > lastIdx, `${fmt} help must list ${cmd} in adoption order`);
+        lastIdx = idx;
+      }
+    }
+
+    const pkg = checkFoundryPackage(FOUNDRY_ROOT);
+    assert.equal(pkg.valid, true, JSON.stringify(pkg));
+    assert.equal(pkg.skill.max_bytes, SKILL_MAX_BYTES);
+    assert.equal(pkg.skill.headroom_bytes, SKILL_MAX_BYTES - pkg.skill.bytes);
+    assert.ok(pkg.skill.headroom_bytes >= SKILL_HEADROOM_WARN_BYTES, JSON.stringify(pkg.skill));
+    assert.ok(pkg.skills.min_headroom_bytes >= SKILL_HEADROOM_WARN_BYTES, JSON.stringify(pkg.skills));
+    assert.deepEqual(pkg.skills.advisories, []);
+
+    const fPkg = checkSkillPackage(FOUNDRY_ROOT, 'foundry');
+    assert.equal(fPkg.headroom_bytes, SKILL_MAX_BYTES - fPkg.bytes);
+    assert.ok(fPkg.headroom_bytes >= SKILL_HEADROOM_WARN_BYTES);
+
+    const skillText = readFileSync(join(FOUNDRY_ROOT, 'skills', 'foundry', 'SKILL.md'), 'utf8');
+    const commitIdx = skillText.indexOf('foundry commit');
+    const verifyIdx = skillText.indexOf('foundry verify');
+    const doctorIdx = skillText.indexOf('foundry doctor');
+    const taskListIdx = skillText.indexOf('foundry task list');
+    assert.ok(commitIdx !== -1 && verifyIdx > commitIdx && doctorIdx > verifyIdx && taskListIdx > doctorIdx, 'skills/foundry/SKILL.md should list zero-config commands before task commands');
+    assert.match(skillText, /foundry commit [^\n]*--in-place/);
+    assert.match(skillText, /foundry verify [^\n]*--verify/);
+    assert.match(skillText, /foundry doctor [^\n]*--dry-run/);
   });
 });
