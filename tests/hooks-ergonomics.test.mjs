@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { executeCli } from '../cli/foundry.mjs';
 import { checkLiveScope } from '../lib/code-checks.mjs';
+import { removeSessionSidecars } from '../lib/compressor.mjs';
+import { checkFoundryPackage } from '../lib/doctor-hooks.mjs';
 import { FOUNDRY_CLI, FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
 import { closeInFlight, markCloseInFlight, treeState } from '../lib/ledger.mjs';
 import { formatActiveTaskContext, openTask } from '../lib/roadmap-reader.mjs';
@@ -231,6 +233,273 @@ describe('active-task context', () => {
       assert.ok(text.includes('no-red (docsonly)'), variant);
       assert.doesNotMatch(text, /​/, variant);
       assert.match(text, /no_red \(/, `${variant} must name the field it cleaned`);
+    }
+  });
+});
+
+describe('3-host PostToolUse file-edit seal wiring and real Claude PASS compression', () => {
+  it('wires PostToolUse matchers for file-edit tools on all 3 hosts and fails doctor --hooks when dropped or SKILL version drifts', () => {
+    const hostSpecs = [
+      {
+        file: 'hooks.json',
+        key: 'foundry',
+        tools: ['run_command', 'write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content'],
+      },
+      {
+        file: 'hooks/hooks.json',
+        key: 'hooks',
+        tools: ['Bash', 'PowerShell', 'Read', 'Grep', 'TaskOutput', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'apply_patch'],
+      },
+      {
+        file: 'hooks/codex-hooks.json',
+        key: 'hooks',
+        tools: ['Bash', 'PowerShell', 'Write', 'Edit', 'apply_patch'],
+      },
+    ];
+    for (const { file, key, tools } of hostSpecs) {
+      const doc = JSON.parse(readFileSync(join(FOUNDRY_ROOT, file), 'utf8'));
+      const groups = doc[key]?.PostToolUse ?? [];
+      assert.ok(groups.length > 0, `${file} must declare PostToolUse`);
+      const matchers = groups.map((g) => new RegExp(g.matcher));
+      for (const tool of tools) {
+        assert.ok(
+          matchers.some((re) => re.test(tool)),
+          `${file} PostToolUse matcher must cover ${tool}`
+        );
+      }
+    }
+
+    const own = checkFoundryPackage(FOUNDRY_ROOT);
+    assert.equal(own.valid, true, JSON.stringify(own));
+    assert.equal(own.hook_wiring.ok, true, JSON.stringify(own.hook_wiring));
+    assert.equal(own.skill.ok, true, JSON.stringify(own.skill));
+
+    // Negative check: stripping file-edit tools from PostToolUse or drifting SKILL.md version fails checkFoundryPackage
+    const pkg = makeTempDir('foundry-pkg-wiring-');
+    try {
+      const copyFiles = [
+        '.claude-plugin/plugin.json',
+        '.claude-plugin/marketplace.json',
+        '.codex-plugin/plugin.json',
+        '.agents/plugins/marketplace.json',
+        'plugin.json',
+        'hooks.json',
+        'hooks/hooks.json',
+        'hooks/codex-hooks.json',
+        'hooks/session-start.mjs',
+        'hooks/pre-tool.mjs',
+        'hooks/post-tool.mjs',
+        'hooks/subagent-start.mjs',
+        'hooks/pre-compact.mjs',
+        'hooks/stop.mjs',
+        'cli/foundry.mjs',
+        'skills/foundry/SKILL.md',
+      ];
+      for (const rel of copyFiles) {
+        const dest = join(pkg, rel);
+        mkdirSync(dirname(dest), { recursive: true });
+        writeFileSync(dest, readFileSync(join(FOUNDRY_ROOT, rel)));
+      }
+      const agDoc = JSON.parse(readFileSync(join(pkg, 'hooks.json'), 'utf8'));
+      agDoc.foundry.PostToolUse[0].matcher = 'run_command';
+      writeFileSync(join(pkg, 'hooks.json'), JSON.stringify(agDoc));
+
+      const claudeDoc = JSON.parse(readFileSync(join(pkg, 'hooks', 'hooks.json'), 'utf8'));
+      claudeDoc.hooks.PostToolUse[0].matcher = '^(Bash|PowerShell|Read|Grep|TaskOutput)$';
+      writeFileSync(join(pkg, 'hooks', 'hooks.json'), JSON.stringify(claudeDoc));
+
+      const codexDoc = JSON.parse(readFileSync(join(pkg, 'hooks', 'codex-hooks.json'), 'utf8'));
+      codexDoc.hooks.PostToolUse[0].matcher = '^(Bash|PowerShell)$';
+      writeFileSync(join(pkg, 'hooks', 'codex-hooks.json'), JSON.stringify(codexDoc));
+
+      const skillPath = join(pkg, 'skills', 'foundry', 'SKILL.md');
+      writeFileSync(skillPath, readFileSync(skillPath, 'utf8').replace(/version:\s*"[^"]+"/, 'version: "2.0.0"'));
+
+      const broken = checkFoundryPackage(pkg);
+      assert.equal(broken.valid, false);
+      assert.equal(broken.hook_wiring.ok, false);
+      const wiringCodes = broken.hook_wiring.problems.map((p) => `${p.code}:${p.file}`);
+      assert.ok(wiringCodes.includes('POST_TOOL_TOOL_UNMATCHED:hooks.json'), wiringCodes.join(' '));
+      assert.ok(wiringCodes.includes('POST_TOOL_TOOL_UNMATCHED:hooks/hooks.json'), wiringCodes.join(' '));
+      assert.ok(wiringCodes.includes('POST_TOOL_TOOL_UNMATCHED:hooks/codex-hooks.json'), wiringCodes.join(' '));
+      assert.equal(broken.skill.ok, false);
+      assert.ok(broken.skill.problems.some((p) => p.code === 'SKILL_VERSION_MISMATCH'));
+    } finally {
+      rmSync(pkg, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps zero-seal PostToolUse file edits fast without loading seal.mjs or ledger.mjs on all 3 hosts', () => {
+    const repo = makeTempDir('foundry-post-fast-');
+    const dataDir = makeTempDir('foundry-post-fast-data-');
+    const forbidHeavy =
+      'data:text/javascript,' +
+      encodeURIComponent(
+        "import mod from 'node:module';" +
+          'mod.registerHooks({ resolve(spec, ctx, next) {' +
+          "  if (spec.includes('ledger.mjs') || spec.includes('seal.mjs')) { process.stderr.write('HEAVY_LOADED:' + spec + '\\n'); throw new Error('HEAVY_LOADED'); }" +
+          '  return next(spec, ctx);' +
+          '} });'
+      );
+    const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      writeFileSync(join(repo, 'app.js'), 'export const x = 1;\n');
+      const cases = [
+        ['claude', { hook_event_name: 'PostToolUse', session_id: 's-fast', cwd: repo, tool_name: 'Edit', tool_input: { file_path: join(repo, 'app.js') } }, ''],
+        ['codex', { hook_event_name: 'PostToolUse', turn_id: 't-fast', cwd: repo, tool_name: 'apply_patch', tool_input: { patch: '*** Begin Patch\n*** End Patch' } }, ''],
+        ['antigravity', { conversationId: 'c-fast', workspacePaths: [repo], toolCall: { name: 'edit_file', args: { Path: join(repo, 'app.js') } } }, '{}'],
+      ];
+      for (const [host, payload, expected] of cases) {
+        const res = spawnSync(process.execPath, ['--import', forbidHeavy, join(FOUNDRY_ROOT, 'hooks', 'post-tool.mjs'), host], {
+          cwd: repo,
+          env,
+          input: JSON.stringify(payload),
+          encoding: 'utf8',
+        });
+        assert.equal(res.status, 0, `${host}: ${res.stderr}`);
+        assert.equal(res.stderr, '', `${host}: must not load seal.mjs or ledger.mjs when no seal file exists`);
+        assert.equal(res.stdout, expected, `${host}: unexpected PostToolUse output`);
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('compresses real Claude PostToolUse Bash/PowerShell PASS payloads without exit_code while guarding interrupted, errored, and warned runs', () => {
+    const repo = makeTempDir('foundry-claude-pass-');
+    const dataDir = makeTempDir('foundry-claude-pass-data-');
+    const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+    const sid = `s-claude-pass-${Date.now()}`;
+    const tapLines = ['TAP version 13'];
+    for (let i = 1; i <= 40; i++) {
+      tapLines.push(i === 5 ? `ok ${i} - suite/auth.test.mjs > handles error token cleanly (10ms)` : `ok ${i} - suite/mod-${i}.test.mjs > case ${i} (10ms)`);
+    }
+    tapLines.push('1..40', '# tests 40', '# pass 40', '# fail 0', '# duration_ms 1420.5');
+    const tapOut = `${tapLines.join('\n')}\n`;
+
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+
+      // 1. Real Claude Bash PostToolUse object payload (no exit_code field) -> 1-line PASS summary
+      const bashOut = runHook(
+        'post-tool.mjs',
+        'claude',
+        {
+          cwd: repo,
+          session_id: sid,
+          hook_event_name: 'PostToolUse',
+          tool_name: 'Bash',
+          tool_input: { command: 'node --test', description: 'Run suite' },
+          tool_response: { stdout: tapOut, stderr: '', interrupted: false, isImage: false },
+        },
+        env,
+        repo
+      );
+      const bashParsed = JSON.parse(bashOut);
+      assert.equal(bashParsed.hookSpecificOutput?.hookEventName, 'PostToolUse');
+      assert.match(
+        bashParsed.hookSpecificOutput?.updatedToolOutput?.stdout ?? '',
+        /^\[foundry hook: PASS — node --test \(\d+ lines: 40 tests, 40 passed, 0 failed, 1\.4s, 0 warnings\)\]$/
+      );
+      assert.equal(bashParsed.hookSpecificOutput?.updatedToolOutput?.interrupted, false);
+      assert.equal(bashParsed.hookSpecificOutput?.updatedToolOutput?.isImage, false);
+
+      // 2. Real Claude PowerShell string payload (no exit_code field) -> 1-line PASS summary
+      const psOut = runHook(
+        'post-tool.mjs',
+        'claude',
+        {
+          cwd: repo,
+          session_id: sid,
+          hook_event_name: 'PostToolUse',
+          tool_name: 'PowerShell',
+          tool_input: { command: 'node --test' },
+          tool_response: tapOut,
+        },
+        env,
+        repo
+      );
+      const psParsed = JSON.parse(psOut);
+      assert.match(
+        psParsed.hookSpecificOutput?.updatedToolOutput ?? '',
+        /^\[foundry hook: PASS — node --test \(\d+ lines: 40 tests, 40 passed, 0 failed, 1\.4s, 0 warnings\)\]$/
+      );
+
+      // 3. Interrupted run must NOT collapse to PASS
+      const intOut = runHook(
+        'post-tool.mjs',
+        'claude',
+        {
+          cwd: repo,
+          session_id: sid,
+          hook_event_name: 'PostToolUse',
+          tool_name: 'Bash',
+          tool_input: { command: 'node --test' },
+          tool_response: { stdout: tapOut, stderr: '', interrupted: true },
+        },
+        env,
+        repo
+      );
+      assert.equal(intOut.trim(), '', 'interrupted Bash run must not collapse to PASS');
+
+      // 4. Errored run (is_error: true) must NOT collapse to PASS
+      const errOut = runHook(
+        'post-tool.mjs',
+        'claude',
+        {
+          cwd: repo,
+          session_id: sid,
+          hook_event_name: 'PostToolUse',
+          is_error: true,
+          tool_name: 'Bash',
+          tool_input: { command: 'node --test' },
+          tool_response: { stdout: tapOut, stderr: '', interrupted: false },
+        },
+        env,
+        repo
+      );
+      assert.equal(errOut.trim(), '', 'is_error Bash run must not collapse to PASS');
+
+      // 5. Sibling stderr warning must NOT claim "0 warnings" PASS on stdout
+      const warnStderrOut = runHook(
+        'post-tool.mjs',
+        'claude',
+        {
+          cwd: repo,
+          session_id: sid,
+          hook_event_name: 'PostToolUse',
+          tool_name: 'Bash',
+          tool_input: { command: 'node --test' },
+          tool_response: { stdout: tapOut, stderr: '(node:1234) DeprecationWarning: legacy flag\n', interrupted: false },
+        },
+        env,
+        repo
+      );
+      assert.equal(warnStderrOut.trim(), '', 'stderr warning must block 0-warnings PASS collapse');
+
+      // 6. Wrapped non-zero exit must NOT collapse to PASS
+      const wrappedFailOut = runHook(
+        'post-tool.mjs',
+        'claude',
+        {
+          cwd: repo,
+          session_id: sid,
+          hook_event_name: 'PostToolUse',
+          tool_name: 'Bash',
+          tool_input: { command: 'node --test' },
+          tool_response: `${tapOut}[[foundry:exit=1]]\n`,
+        },
+        env,
+        repo
+      );
+      const wrappedFailParsed = JSON.parse(wrappedFailOut);
+      assert.doesNotMatch(String(wrappedFailParsed.hookSpecificOutput?.updatedToolOutput ?? ''), /\[foundry hook: PASS/);
+    } finally {
+      removeSessionSidecars(sid);
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
     }
   });
 });

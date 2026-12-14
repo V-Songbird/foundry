@@ -40,7 +40,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "^(Bash|PowerShell|Read|Grep|TaskOutput)$",
+        "matcher": "^(Bash|PowerShell|Read|Grep|TaskOutput|Write|Edit|MultiEdit|NotebookEdit|apply_patch)$",
         "hooks": [
           {
             "type": "command",

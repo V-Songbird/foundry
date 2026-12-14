@@ -128,7 +128,8 @@ Pass `--mutate` on critical logic or bug fixes to reject hollow tests, or `--str
 | --- | --- | --- | --- |
 | `SessionStart` least-action ruleset | Yes | Yes | Yes |
 | `PreToolUse` guards (6-lang anti-shortcut, deleted tests, dep gates, Unicode, scope, harness) | Yes | Yes | Yes |
-| `PostToolUse` seal-drift & repeated-failure checks | Yes | Yes | Yes |
+| `PostToolUse` seal-drift checks (shell + file edits) | Yes | Yes | Yes |
+| `PostToolUse` repeated-failure loop meter | Yes | Yes | No |
 | Automatic `PostToolUse` tool-output compression | **Yes** | No | No |
 | Opt-in verbose runner wrapping (`FOUNDRY_WRAP_RUNNERS=1` / `wrap_test_runners: true`) | **Yes** (`updatedInput`) | No (use `foundry run -- <cmd>`) | **Yes** (`run_command` via `overwrite.CommandLine`) |
 | `SubagentStart` & `PreCompact` hooks | Yes | Yes | No |

@@ -35,6 +35,12 @@ async function main() {
     const ledgerRoot = resolveLedgerRoot(root);
     const repoKey = repoHash(ledgerRoot);
     const sealExists = existsSync(join(pluginDataDir(), 'seals', `${repoKey}.json`));
+    const rawTool = host === 'antigravity' ? String(event.toolCall?.name ?? '') : String(event.tool_name ?? '');
+    const isFileEdit = FILE_EDIT_TOOLS.has(rawTool);
+    if (isFileEdit && !sealExists) {
+      if (host === 'antigravity') process.stdout.write('{}');
+      return;
+    }
     const disabled = isFoundryDisabled(root);
     if (disabled && !sealExists) {
       if (host === 'antigravity') process.stdout.write('{}');
@@ -46,9 +52,9 @@ async function main() {
         ? 'PostToolUseFailure'
         : 'PostToolUse';
 
-    const outcome = extractExecutionOutcome(host, event);
-    const rawTool = host === 'antigravity' ? String(event.toolCall?.name ?? '') : String(event.tool_name ?? '');
-    const isFileEdit = !outcome.isShell && FILE_EDIT_TOOLS.has(rawTool);
+    const outcome = isFileEdit
+      ? { isShell: false, command: '', exitCode: null, ok: true, interrupted: false, outputText: '' }
+      : extractExecutionOutcome(host, event);
     let loopMeter = '';
     let sealAlert = '';
 
@@ -90,10 +96,11 @@ async function main() {
       }
     } else if (isFileEdit && sealExists) {
       const task = openTask(root);
+      const agArgs = event.toolCall?.args && typeof event.toolCall.args === 'object' ? event.toolCall.args : {};
       const targetPath =
         host === 'antigravity'
-          ? String(event.toolCall?.args?.Path ?? event.toolCall?.args?.TargetFile ?? event.toolCall?.args?.AbsolutePath ?? '')
-          : String(event.tool_input?.file_path ?? event.tool_input?.notebook_path ?? '');
+          ? [agArgs.Path, agArgs.TargetFile, agArgs.AbsolutePath].find((v) => typeof v === 'string' && v.trim()) ?? ''
+          : [event.tool_input?.file_path, event.tool_input?.notebook_path].find((v) => typeof v === 'string' && v.trim()) ?? '';
       const editLabel = targetPath ? `${rawTool} ${targetPath}` : rawTool;
       const { recordPostToolSealCheck } = await import('../lib/seal.mjs');
       sealAlert = recordPostToolSealCheck(root, task, editLabel, { tool: rawTool, onlyWhenFixtures: true }) || '';
@@ -116,7 +123,7 @@ async function main() {
     }
 
     if (host === 'claude') {
-      const comp = hookEventName === 'PostToolUse' ? runPostToolCompression(host, event) : null;
+      const comp = !disabled && hookEventName === 'PostToolUse' ? runPostToolCompression(host, event) : null;
       if (comp && loopMeter) {
         const existingCtx = comp.hookSpecificOutput?.additionalContext;
         comp.hookSpecificOutput = {

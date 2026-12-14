@@ -37,7 +37,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "^(Bash|PowerShell)$",
+        "matcher": "^(Bash|PowerShell|Write|Edit|apply_patch)$",
         "hooks": [
           {
             "type": "command",

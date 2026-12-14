@@ -3262,3 +3262,302 @@ describe('doctor --unused-deps and doctor --sessions behavioral verification', (
     }
   });
 });
+
+describe('3-host hook wire-format golden contracts', () => {
+  it('enforces exact wire-format schemas across SessionStart, SubagentStart, PreToolUse, PostToolUse, PreCompact, and Stop for Claude Code, Codex, and Antigravity', () => {
+    const repo = makeTempDir('foundry-wire-golden-');
+    const dataDir = makeTempDir('foundry-wire-golden-data-');
+    const prevData = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+    const sid = `wire-golden-${Date.now()}`;
+
+    const assertSingleLineJson = (raw, label) => {
+      assert.ok(raw.length > 0, `${label}: expected non-empty JSON`);
+      assert.equal(raw.includes('\n'), false, `${label}: must be single-line compact JSON`);
+      return JSON.parse(raw);
+    };
+
+    try {
+      initGitRepo(repo);
+      writeFileSync(join(repo, '.gitignore'), 'ROADMAP.jsonl\n.foundry/\n');
+      writeFileSync(join(repo, 'app.js'), 'export const v = 1;\n');
+      writeFileSync(join(repo, 'expected.txt'), 'golden-v1\n');
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'seed wire golden repo'], { cwd: repo });
+
+      executeCli(['seal', 'expected.txt'], repo);
+      executeCli(
+        ['task', 'add', '--title', 'Wire format golden task', '--touches', 'app.js,expected.txt', '--verify', 'node -e "process.exit(0)"', '--no-red', 'fixture', '--start'],
+        repo
+      );
+
+      // 1. SessionStart wire contract (all 3 hosts)
+      for (const host of ['claude', 'codex']) {
+        const doc = assertSingleLineJson(
+          runHook('session-start.mjs', host, { cwd: repo, session_id: sid, source: 'startup' }, env, repo),
+          `${host} SessionStart`
+        );
+        assert.deepEqual(Object.keys(doc), ['hookSpecificOutput']);
+        assert.deepEqual(Object.keys(doc.hookSpecificOutput).sort(), ['additionalContext', 'hookEventName']);
+        assert.equal(doc.hookSpecificOutput.hookEventName, 'SessionStart');
+        assert.match(doc.hookSpecificOutput.additionalContext, /^FOUNDRY ACTIVE\n/);
+      }
+      const agStart = assertSingleLineJson(
+        runHook('session-start.mjs', 'antigravity', { conversationId: 'ag-wire-root', rootConversationId: 'ag-wire-root', workspacePaths: [repo] }, env, repo),
+        'antigravity SessionStart'
+      );
+      assert.deepEqual(Object.keys(agStart), ['injectSteps']);
+      assert.deepEqual(Object.keys(agStart.injectSteps[0]), ['systemMessage']);
+      assert.deepEqual(Object.keys(agStart.injectSteps[0].systemMessage), ['systemMessage']);
+      assert.match(agStart.injectSteps[0].systemMessage.systemMessage, /^FOUNDRY ACTIVE\n/);
+
+      // 2. SubagentStart wire contract (Claude & Codex)
+      for (const host of ['claude', 'codex']) {
+        const subDoc = assertSingleLineJson(
+          runHook('subagent-start.mjs', host, { cwd: repo, session_id: sid, agent_type: 'general-purpose' }, env, repo),
+          `${host} SubagentStart`
+        );
+        assert.deepEqual(Object.keys(subDoc), ['hookSpecificOutput']);
+        assert.deepEqual(Object.keys(subDoc.hookSpecificOutput).sort(), ['additionalContext', 'hookEventName']);
+        assert.equal(subDoc.hookSpecificOutput.hookEventName, 'SubagentStart');
+        assert.equal(runHook('subagent-start.mjs', host, { cwd: repo, session_id: sid, agent_type: 'Explore' }, env, repo), '');
+      }
+
+      // 3. PreToolUse wire contract: allow, deny, and opt-in runner rewrite
+      assert.equal(
+        runHook('pre-tool.mjs', 'claude', { cwd: repo, session_id: sid, tool_name: 'Bash', tool_input: { command: 'git status' } }, env, repo),
+        ''
+      );
+      assert.equal(
+        runHook('pre-tool.mjs', 'codex', { cwd: repo, turn_id: 't1', tool_name: 'Bash', tool_input: { command: 'git status' } }, env, repo),
+        ''
+      );
+      assert.deepEqual(
+        assertSingleLineJson(
+          runHook('pre-tool.mjs', 'antigravity', { conversationId: 'ag-wire-root', workspacePaths: [repo], toolCall: { name: 'run_command', args: { CommandLine: 'git status', Cwd: repo } } }, env, repo),
+          'antigravity PreToolUse allow'
+        ),
+        { decision: 'allow' }
+      );
+
+      for (const host of ['claude', 'codex']) {
+        const deny = assertSingleLineJson(
+          runHook('pre-tool.mjs', host, { cwd: repo, session_id: sid, tool_name: 'Write', tool_input: { file_path: join(repo, 'ROADMAP.jsonl'), content: '{}' } }, env, repo),
+          `${host} PreToolUse deny`
+        );
+        assert.deepEqual(Object.keys(deny), ['hookSpecificOutput']);
+        assert.deepEqual(Object.keys(deny.hookSpecificOutput).sort(), ['hookEventName', 'permissionDecision', 'permissionDecisionReason']);
+        assert.equal(deny.hookSpecificOutput.hookEventName, 'PreToolUse');
+        assert.equal(deny.hookSpecificOutput.permissionDecision, 'deny');
+        assert.equal(JSON.parse(deny.hookSpecificOutput.permissionDecisionReason).foundry, 'deny');
+      }
+      const agDeny = assertSingleLineJson(
+        runHook('pre-tool.mjs', 'antigravity', { conversationId: 'ag-wire-root', workspacePaths: [repo], toolCall: { name: 'write_file', args: { Path: join(repo, 'ROADMAP.jsonl'), Content: '{}' } } }, env, repo),
+        'antigravity PreToolUse deny'
+      );
+      assert.deepEqual(Object.keys(agDeny).sort(), ['decision', 'reason']);
+      assert.equal(agDeny.decision, 'deny');
+      assert.equal(JSON.parse(agDeny.reason).foundry, 'deny');
+
+      const wrapEnv = { ...env, FOUNDRY_WRAP_RUNNERS: '1' };
+      const claudeWrap = assertSingleLineJson(
+        runHook('pre-tool.mjs', 'claude', { cwd: repo, session_id: sid, tool_name: 'Bash', tool_input: { command: 'node --test' } }, wrapEnv, repo),
+        'claude PreToolUse rewrite'
+      );
+      assert.deepEqual(Object.keys(claudeWrap), ['hookSpecificOutput']);
+      assert.deepEqual(Object.keys(claudeWrap.hookSpecificOutput).sort(), ['hookEventName', 'permissionDecision', 'updatedInput']);
+      assert.equal(claudeWrap.hookSpecificOutput.permissionDecision, 'allow');
+      assert.match(claudeWrap.hookSpecificOutput.updatedInput.command, /cli\/foundry\.mjs" run -- node --test$/);
+
+      const agWrap = assertSingleLineJson(
+        runHook('pre-tool.mjs', 'antigravity', { conversationId: 'ag-wire-root', workspacePaths: [repo], toolCall: { name: 'run_command', args: { CommandLine: 'node --test', Cwd: repo } } }, wrapEnv, repo),
+        'antigravity PreToolUse rewrite'
+      );
+      assert.deepEqual(Object.keys(agWrap).sort(), ['decision', 'overwrite']);
+      assert.equal(agWrap.decision, 'allow');
+      assert.deepEqual(Object.keys(agWrap.overwrite), ['CommandLine']);
+      assert.match(agWrap.overwrite.CommandLine, /cli\/foundry\.mjs" run -- node --test$/);
+
+      assert.equal(
+        runHook('pre-tool.mjs', 'codex', { cwd: repo, turn_id: 't1', tool_name: 'Bash', tool_input: { command: 'node --test' } }, wrapEnv, repo),
+        ''
+      );
+
+      // 4. PostToolUse wire contract: real manifest matcher + file-edit seal drift on all 3 hosts + Claude PASS compression
+      const hostPostMatchers = {
+        claude: new RegExp(JSON.parse(readFileSync(join(FOUNDRY_ROOT, 'hooks', 'hooks.json'), 'utf8')).hooks.PostToolUse[0].matcher),
+        codex: new RegExp(JSON.parse(readFileSync(join(FOUNDRY_ROOT, 'hooks', 'codex-hooks.json'), 'utf8')).hooks.PostToolUse[0].matcher),
+        antigravity: new RegExp(JSON.parse(readFileSync(join(FOUNDRY_ROOT, 'hooks.json'), 'utf8')).foundry.PostToolUse[0].matcher),
+      };
+
+      // Clean file-edit PostToolUse emits no noise
+      assert.equal(
+        runHook('post-tool.mjs', 'claude', { hook_event_name: 'PostToolUse', session_id: sid, cwd: repo, tool_name: 'Edit', tool_input: { file_path: join(repo, 'app.js') } }, env, repo),
+        ''
+      );
+      assert.equal(
+        runHook('post-tool.mjs', 'codex', { hook_event_name: 'PostToolUse', turn_id: 't1', cwd: repo, tool_name: 'Edit', tool_input: { file_path: join(repo, 'app.js') } }, env, repo),
+        ''
+      );
+      assert.deepEqual(
+        assertSingleLineJson(
+          runHook('post-tool.mjs', 'antigravity', { conversationId: 'ag-wire-root', workspacePaths: [repo], toolCall: { name: 'edit_file', args: { Path: join(repo, 'app.js') } } }, env, repo),
+          'antigravity PostToolUse clean edit'
+        ),
+        {}
+      );
+
+      // Claude real Bash PASS wire payload (no exit_code) -> exact updatedToolOutput + first-time NOTE_TEXT additionalContext
+      const passTap = ['TAP version 13', ...Array.from({ length: 16 }, (_, i) => `ok ${i + 1} - case ${i + 1}`), '1..16', '# tests 16', '# pass 16', '# fail 0'].join('\n') + '\n';
+      const claudePass = assertSingleLineJson(
+        runHook(
+          'post-tool.mjs',
+          'claude',
+          {
+            hook_event_name: 'PostToolUse',
+            session_id: sid,
+            cwd: repo,
+            tool_name: 'Bash',
+            tool_input: { command: 'node --test' },
+            tool_response: { stdout: passTap, stderr: '', interrupted: false, isImage: false },
+          },
+          env,
+          repo
+        ),
+        'claude PostToolUse PASS'
+      );
+      assert.deepEqual(Object.keys(claudePass), ['hookSpecificOutput']);
+      assert.deepEqual(Object.keys(claudePass.hookSpecificOutput).sort(), ['additionalContext', 'hookEventName', 'updatedToolOutput']);
+      assert.equal(claudePass.hookSpecificOutput.hookEventName, 'PostToolUse');
+      assert.equal(claudePass.hookSpecificOutput.additionalContext, NOTE_TEXT);
+      assert.match(claudePass.hookSpecificOutput.updatedToolOutput.stdout, /^\[foundry hook: PASS — node --test \(\d+ lines: 16 tests, 16 passed, 0 failed, 0 warnings\)\]$/);
+
+      // Mutate sealed expected.txt -> every host's PostToolUse matcher matches every file-edit tool and emits exact seal-alert envelope
+      writeFileSync(join(repo, 'expected.txt'), 'tampered-v2\n');
+      const editProbes = [
+        ['claude', 'Write', { hook_event_name: 'PostToolUse', session_id: sid, cwd: repo, tool_name: 'Write', tool_input: { file_path: join(repo, 'expected.txt') } }],
+        ['claude', 'Edit', { hook_event_name: 'PostToolUse', session_id: sid, cwd: repo, tool_name: 'Edit', tool_input: { file_path: join(repo, 'expected.txt') } }],
+        ['claude', 'MultiEdit', { hook_event_name: 'PostToolUse', session_id: sid, cwd: repo, tool_name: 'MultiEdit', tool_input: { file_path: join(repo, 'expected.txt') } }],
+        ['claude', 'NotebookEdit', { hook_event_name: 'PostToolUse', session_id: sid, cwd: repo, tool_name: 'NotebookEdit', tool_input: { notebook_path: join(repo, 'expected.txt') } }],
+        ['claude', 'apply_patch', { hook_event_name: 'PostToolUse', session_id: sid, cwd: repo, tool_name: 'apply_patch', tool_input: { patch: '*** Begin Patch\n*** End Patch' } }],
+        ['codex', 'Write', { hook_event_name: 'PostToolUse', turn_id: 't1', cwd: repo, tool_name: 'Write', tool_input: { file_path: join(repo, 'expected.txt') } }],
+        ['codex', 'Edit', { hook_event_name: 'PostToolUse', turn_id: 't1', cwd: repo, tool_name: 'Edit', tool_input: { file_path: join(repo, 'expected.txt') } }],
+        ['codex', 'apply_patch', { hook_event_name: 'PostToolUse', turn_id: 't1', cwd: repo, tool_name: 'apply_patch', tool_input: { patch: '*** Begin Patch\n*** End Patch' } }],
+        ['antigravity', 'write_file', { conversationId: 'ag-wire-root', workspacePaths: [repo], toolCall: { name: 'write_file', args: { Path: join(repo, 'expected.txt') } } }],
+        ['antigravity', 'edit_file', { conversationId: 'ag-wire-root', workspacePaths: [repo], toolCall: { name: 'edit_file', args: { Path: join(repo, 'expected.txt') } } }],
+        ['antigravity', 'write_to_file', { conversationId: 'ag-wire-root', workspacePaths: [repo], toolCall: { name: 'write_to_file', args: { TargetFile: join(repo, 'expected.txt') } } }],
+        ['antigravity', 'replace_file_content', { conversationId: 'ag-wire-root', workspacePaths: [repo], toolCall: { name: 'replace_file_content', args: { TargetFile: join(repo, 'expected.txt') } } }],
+        ['antigravity', 'multi_replace_file_content', { conversationId: 'ag-wire-root', workspacePaths: [repo], toolCall: { name: 'multi_replace_file_content', args: { TargetFile: join(repo, 'expected.txt') } } }],
+      ];
+      for (const [host, toolName, payload] of editProbes) {
+        assert.equal(hostPostMatchers[host].test(toolName), true, `${host} PostToolUse manifest matcher must match ${toolName}`);
+        const doc = assertSingleLineJson(runHook('post-tool.mjs', host, payload, env, repo), `${host}/${toolName} PostToolUse seal alert`);
+        if (host === 'antigravity') {
+          assert.deepEqual(Object.keys(doc), ['overwriteResult']);
+          assert.match(doc.overwriteResult, /SEALED_STATE_TAMPERED.*expected\.txt/);
+        } else {
+          assert.deepEqual(Object.keys(doc), ['hookSpecificOutput']);
+          assert.deepEqual(Object.keys(doc.hookSpecificOutput).sort(), ['additionalContext', 'hookEventName']);
+          assert.equal(doc.hookSpecificOutput.hookEventName, 'PostToolUse');
+          assert.match(doc.hookSpecificOutput.additionalContext, /SEALED_STATE_TAMPERED.*expected\.txt/);
+        }
+      }
+
+      // Disabled repo (.foundry/off) with active seal: Claude Bash emits seal alert only, without output compression
+      mkdirSync(join(repo, '.foundry'), { recursive: true });
+      writeFileSync(join(repo, '.foundry', 'off'), '1\n');
+      const disabledAlert = assertSingleLineJson(
+        runHook(
+          'post-tool.mjs',
+          'claude',
+          {
+            hook_event_name: 'PostToolUse',
+            session_id: sid,
+            cwd: repo,
+            tool_name: 'Bash',
+            tool_input: { command: 'node --test' },
+            tool_response: { stdout: passTap, stderr: '', interrupted: false },
+          },
+          env,
+          repo
+        ),
+        'claude disabled seal-only PostToolUse'
+      );
+      assert.deepEqual(Object.keys(disabledAlert.hookSpecificOutput).sort(), ['additionalContext', 'hookEventName']);
+      assert.equal(disabledAlert.hookSpecificOutput.updatedToolOutput, undefined);
+      assert.match(disabledAlert.hookSpecificOutput.additionalContext, /SEALED_STATE_TAMPERED/);
+      rmSync(join(repo, '.foundry', 'off'), { force: true });
+
+      // 5. PreCompact wire contract (all 3 hosts)
+      const claudeCompact = runHook('pre-compact.mjs', 'claude', { cwd: repo, session_id: sid }, env, repo);
+      assert.equal(claudeCompact.trim().startsWith('{'), false, 'Claude PreCompact must remain plain text');
+      assert.match(claudeCompact, /^\[KERNEL:COMPACT\]/);
+
+      const codexCompact = assertSingleLineJson(
+        runHook('pre-compact.mjs', 'codex', { cwd: repo, session_id: sid }, env, repo),
+        'codex PreCompact'
+      );
+      assert.deepEqual(Object.keys(codexCompact), ['systemMessage']);
+      assert.match(codexCompact.systemMessage, /^\[KERNEL:COMPACT\]/);
+
+      const agCompact = assertSingleLineJson(
+        runHook('pre-compact.mjs', 'antigravity', { conversationId: 'ag-wire-root', workspacePaths: [repo] }, env, repo),
+        'antigravity PreCompact'
+      );
+      assert.deepEqual(Object.keys(agCompact), ['injectSteps']);
+      assert.deepEqual(Object.keys(agCompact.injectSteps[0]), ['systemMessage']);
+      assert.match(agCompact.injectSteps[0].systemMessage.systemMessage, /^\[KERNEL:COMPACT\]/);
+
+      // 6. Stop wire contract (allow + block across all 3 hosts)
+      writeFileSync(join(repo, 'app.js'), 'export const v = 2;\n');
+      assert.equal(
+        runHook('stop.mjs', 'claude', { cwd: repo, session_id: sid, hook_event_name: 'Stop', last_assistant_message: 'Should I proceed?' }, env, repo),
+        ''
+      );
+      assert.equal(
+        runHook('stop.mjs', 'codex', { cwd: repo, turn_id: 't1', hook_event_name: 'Stop', last_assistant_message: 'Should I proceed?' }, env, repo),
+        ''
+      );
+      assert.deepEqual(
+        assertSingleLineJson(
+          runHook('stop.mjs', 'antigravity', { conversationId: 'ag-wire-root', workspacePaths: [repo], lastAssistantMessage: 'Should I proceed?' }, env, repo),
+          'antigravity Stop allow'
+        ),
+        {}
+      );
+
+      const claudeStopBlock = assertSingleLineJson(
+        runHook('stop.mjs', 'claude', { cwd: repo, session_id: sid, hook_event_name: 'Stop', last_assistant_message: 'Done.' }, env, repo),
+        'claude Stop block'
+      );
+      assert.deepEqual(Object.keys(claudeStopBlock).sort(), ['decision', 'reason']);
+      assert.equal(claudeStopBlock.decision, 'block');
+      assert.equal(JSON.parse(claudeStopBlock.reason).foundry, 'stop-gate');
+
+      writeFileSync(join(repo, 'app.js'), 'export const v = 3;\n');
+      const codexStopBlock = assertSingleLineJson(
+        runHook('stop.mjs', 'codex', { cwd: repo, turn_id: 't1', hook_event_name: 'Stop', last_assistant_message: 'Done.' }, env, repo),
+        'codex Stop block'
+      );
+      assert.deepEqual(Object.keys(codexStopBlock).sort(), ['decision', 'reason']);
+      assert.equal(codexStopBlock.decision, 'block');
+      assert.equal(JSON.parse(codexStopBlock.reason).foundry, 'stop-gate');
+
+      writeFileSync(join(repo, 'app.js'), 'export const v = 4;\n');
+      const agStopBlock = assertSingleLineJson(
+        runHook('stop.mjs', 'antigravity', { conversationId: 'ag-wire-root', workspacePaths: [repo], lastAssistantMessage: 'Done.' }, env, repo),
+        'antigravity Stop block'
+      );
+      assert.deepEqual(Object.keys(agStopBlock).sort(), ['decision', 'reason']);
+      assert.equal(agStopBlock.decision, 'continue');
+      assert.equal(JSON.parse(agStopBlock.reason).foundry, 'stop-gate');
+    } finally {
+      removeSessionSidecars(sid);
+      if (prevData === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevData;
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});

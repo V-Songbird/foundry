@@ -3,7 +3,7 @@ name: foundry
 description: "Drives Foundry CLI. Use when picking, starting, widening, committing, sealing, or closing ROADMAP.jsonl tasks, or running doctor. Not for hand-editing ROADMAP.jsonl."
 license: MIT
 metadata:
-  version: "2.3.0"
+  version: "2.4.0"
 ---
 
 Run `node "<foundry-root>/cli/foundry.mjs"` (`--format text|md|json`; `--help`).
