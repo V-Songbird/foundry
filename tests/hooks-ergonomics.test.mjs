@@ -9,7 +9,18 @@ import { checkLiveScope } from '../lib/code-checks.mjs';
 import { removeSessionSidecars } from '../lib/compressor.mjs';
 import { checkFoundryPackage } from '../lib/doctor-hooks.mjs';
 import { FOUNDRY_CLI, FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
-import { closeInFlight, markCloseInFlight, treeState } from '../lib/ledger.mjs';
+import { closeInFlight, evaluateLoopMeter as evaluateLoopMeterFromLedger, markCloseInFlight, recordVerificationRun as recordVerificationRunFromLedger, treeState } from '../lib/ledger.mjs';
+import {
+  clearTaskProof,
+  computeErrorFingerprint,
+  evaluateLoopMeter,
+  hasRealErrorSignal,
+  isSilentProbeFailure,
+  isTaskVerifyCommand,
+  readTaskProof,
+  recordVerificationRun,
+  writeTaskProof,
+} from '../lib/loop-meter.mjs';
 import { formatActiveTaskContext, openTask } from '../lib/roadmap-reader.mjs';
 
 function makeTempDir(prefix) {
@@ -127,12 +138,13 @@ describe('hook ergonomics', () => {
     });
   });
 
-  it('hot hooks load ledger.mjs and impact.mjs only on demand, never at module load', () => {
+  it('hot hooks load loop-meter.mjs and impact.mjs only on demand, and post-tool never loads ledger.mjs', () => {
     const post = readFileSync(join(FOUNDRY_ROOT, 'hooks', 'post-tool.mjs'), 'utf8');
     const start = readFileSync(join(FOUNDRY_ROOT, 'hooks', 'session-start.mjs'), 'utf8');
-    assert.doesNotMatch(post, /^import [^;]*from '\.\.\/lib\/ledger\.mjs'/m, 'a Read or zero-config run must not parse ledger.mjs');
+    assert.doesNotMatch(post, /\bimport\s*\(?['"][^'"]*ledger\.mjs['"]/, 'post-tool must not load ledger.mjs statically or dynamically');
+    assert.doesNotMatch(post, /^import [^;]*from '\.\.\/lib\/loop-meter\.mjs'/m, 'a Read or zero-config run must not parse loop-meter.mjs');
     assert.doesNotMatch(start, /^import [^;]*from '\.\.\/lib\/impact\.mjs'/m, 'a SessionStart with no open task must not parse impact.mjs');
-    assert.match(post, /await import\('\.\.\/lib\/ledger\.mjs'\)/);
+    assert.match(post, /await import\('\.\.\/lib\/loop-meter\.mjs'\)/);
     assert.match(start, /await import\('\.\.\/lib\/impact\.mjs'\)/);
   });
 
@@ -501,5 +513,127 @@ describe('3-host PostToolUse file-edit seal wiring and real Claude PASS compress
       rmSync(repo, { recursive: true, force: true });
       rmSync(dataDir, { recursive: true, force: true });
     }
+  });
+
+  it('extracted lib/loop-meter.mjs handles shell verify & failure loops in PostToolUse without loading ledger, impact, receipt, or stokes', () => {
+    const makeForbidHook = (pattern) =>
+      'data:text/javascript,' +
+      encodeURIComponent(
+        "import mod from 'node:module';" +
+          'mod.registerHooks({ resolve(spec, ctx, next) {' +
+          `  if (${pattern}.test(spec)) { process.stderr.write('FORBIDDEN_LOAD:' + spec + '\\n'); throw new Error('FORBIDDEN_LOAD'); }` +
+          '  return next(spec, ctx);' +
+          '} });'
+      );
+
+    // 1. Unsealed repo (adhoc shell failure): loop-meter runs with zero ledger, impact, receipt, seal, or stokes modules
+    const adhocRepo = makeTempDir('foundry-adhoc-loop-');
+    const adhocData = makeTempDir('foundry-adhoc-loop-data-');
+    const adhocEnv = { ...process.env, FOUNDRY_PLUGIN_DATA: adhocData };
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: adhocRepo });
+      writeFileSync(join(adhocRepo, 'app.js'), 'export const x = 1;\n');
+      const forbidAll = makeForbidHook('/\\/(?:ledger|impact|receipt|seal)\\.mjs$|\\/stokes\\//');
+      const runAdhoc = (payload) =>
+        spawnSync(process.execPath, ['--import', forbidAll, join(FOUNDRY_ROOT, 'hooks', 'post-tool.mjs'), 'claude'], {
+          cwd: adhocRepo,
+          env: adhocEnv,
+          input: JSON.stringify(payload),
+          encoding: 'utf8',
+        });
+      const a1 = runAdhoc({
+        cwd: adhocRepo,
+        session_id: 's-adhoc-iso',
+        hook_event_name: 'PostToolUseFailure',
+        tool_name: 'Bash',
+        tool_input: { command: 'node app.js' },
+        error: 'Exit code 1\nAssertionError: adhoc boom',
+      });
+      assert.equal(a1.status, 0, a1.stderr);
+      assert.equal(a1.stderr, '');
+      const a2 = runAdhoc({
+        cwd: adhocRepo,
+        session_id: 's-adhoc-iso',
+        hook_event_name: 'PostToolUseFailure',
+        tool_name: 'Bash',
+        tool_input: { command: 'node app.js' },
+        error: 'Exit code 1\nAssertionError: adhoc boom',
+      });
+      assert.equal(a2.status, 0, a2.stderr);
+      assert.equal(a2.stderr, '');
+      assert.equal(JSON.parse(JSON.parse(a2.stdout).hookSpecificOutput.additionalContext).pattern, 'A->A');
+    } finally {
+      rmSync(adhocRepo, { recursive: true, force: true });
+      rmSync(adhocData, { recursive: true, force: true });
+    }
+
+    // 2. Active task (sealed repo): recordVerificationRun & evaluateLoopMeter load loop-meter.mjs without ledger, impact, or receipt
+    withActiveTask(({ repo, env }) => {
+      assert.equal(evaluateLoopMeter, evaluateLoopMeterFromLedger);
+      assert.equal(recordVerificationRun, recordVerificationRunFromLedger);
+      for (const fn of [
+        readTaskProof,
+        writeTaskProof,
+        clearTaskProof,
+        isTaskVerifyCommand,
+        hasRealErrorSignal,
+        isSilentProbeFailure,
+        computeErrorFingerprint,
+      ]) {
+        assert.equal(typeof fn, 'function');
+      }
+
+      const forbidLedgerModules = makeForbidHook(
+        '/\\/(?:ledger|impact|receipt)\\.mjs$|\\/stokes\\/(?:index|jacobian|runner|sensors|holonomy)\\.mjs$/'
+      );
+
+      const runIsolatedPost = (payload) =>
+        spawnSync(process.execPath, ['--import', forbidLedgerModules, join(FOUNDRY_ROOT, 'hooks', 'post-tool.mjs'), 'claude'], {
+          cwd: repo,
+          env,
+          input: JSON.stringify(payload),
+          encoding: 'utf8',
+        });
+
+      const fail1 = runIsolatedPost({
+        cwd: repo,
+        session_id: 's-loop-iso',
+        hook_event_name: 'PostToolUseFailure',
+        tool_name: 'Bash',
+        tool_input: { command: 'node -e "process.exit(0)"' },
+        error: 'Exit code 1\nAssertionError: failed first attempt',
+      });
+      assert.equal(fail1.status, 0, fail1.stderr);
+      assert.equal(fail1.stderr, '');
+      assert.equal(fail1.stdout, '');
+
+      const fail2 = runIsolatedPost({
+        cwd: repo,
+        session_id: 's-loop-iso',
+        hook_event_name: 'PostToolUseFailure',
+        tool_name: 'Bash',
+        tool_input: { command: 'node -e "process.exit(0)"' },
+        error: 'Exit code 1\nAssertionError: failed first attempt',
+      });
+      assert.equal(fail2.status, 0, fail2.stderr);
+      assert.equal(fail2.stderr, '');
+      const meter = JSON.parse(JSON.parse(fail2.stdout).hookSpecificOutput.additionalContext);
+      assert.equal(meter.foundry, 'loop-meter');
+      assert.equal(meter.pattern, 'A->A');
+
+      const pass = runIsolatedPost({
+        cwd: repo,
+        session_id: 's-loop-iso',
+        hook_event_name: 'PostToolUse',
+        tool_name: 'Bash',
+        tool_input: { command: 'node -e "process.exit(0)"' },
+        tool_response: { stdout: 'ok', stderr: '', interrupted: false },
+      });
+      assert.equal(pass.status, 0, pass.stderr);
+      assert.equal(pass.stderr, '');
+      const status = executeCli(['task', 'status'], repo);
+      assert.equal(status.payload.verification?.all_verified, true);
+      assert.equal(readTaskProof(repo, '001')?.failure_window?.length, 0);
+    });
   });
 });

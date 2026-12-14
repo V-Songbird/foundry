@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -537,6 +537,132 @@ describe('tree-bound commit receipts (Foundry-Tree / Foundry-Diff) and squash-su
         (err) => err?.code === 'USAGE_ERROR',
         `expected USAGE_ERROR for: ${badArgs.join(' ')}`
       );
+    }
+  });
+
+  it('verifies multi-commit ranges concurrently when FOUNDRY_PROOF_JOBS > 1, preserves order & ROADMAP lookupTask, and cleans up temp worktrees', () => {
+    const traceDir = mkdtempSync(join(tmpdir(), 'foundry-range-trace-'));
+    const wtBefore = new Set(readdirSync(tmpdir()).filter((n) => /^foundry-(?:verify|base)wt-/.test(n)));
+    const prevTrace = process.env.FOUNDRY_TEST_RANGE_TRACE_DIR;
+    const prevJobs = process.env.FOUNDRY_PROOF_JOBS;
+    try {
+      withRangeRepo((repo) => {
+        // Instrument check.mjs to observe true concurrent execution across commits without fixed-sleep flakiness
+        writeFileSync(
+          join(repo, 'check.mjs'),
+          [
+            "import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';",
+            "import { join } from 'node:path';",
+            "if (existsSync('./mod.test.mjs')) await import('./mod.test.mjs');",
+            'const dir = process.env.FOUNDRY_TEST_RANGE_TRACE_DIR;',
+            'if (dir && existsSync("./mod.test.mjs")) {',
+            '  mkdirSync(dir, { recursive: true });',
+            '  const lock = join(dir, `active-${process.pid}-${Math.random().toString(36).slice(2)}.lock`);',
+            '  writeFileSync(lock, String(Date.now()));',
+            '  try {',
+            '    const deadline = Date.now() + 1200;',
+            '    let peak = readdirSync(dir).filter((f) => f.endsWith(".lock")).length;',
+            '    while (peak < 2 && Date.now() < deadline) {',
+            '      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);',
+            '      peak = Math.max(peak, readdirSync(dir).filter((f) => f.endsWith(".lock")).length);',
+            '    }',
+            '    writeFileSync(join(dir, `peak-${process.pid}-${Math.random().toString(36).slice(2)}.txt`), String(peak));',
+            '  } finally {',
+            '    rmSync(lock, { force: true });',
+            '  }',
+            '}',
+          ].join('\n')
+        );
+        execFileSync('git', ['add', 'check.mjs'], { cwd: repo });
+        execFileSync('git', ['commit', '-q', '-m', 'instrument check'], { cwd: repo });
+        const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+        execFileSync('git', ['checkout', '-q', '-b', 'parallel-branch'], { cwd: repo });
+
+        const commitShas = [];
+        for (let idx = 1; idx <= 4; idx++) {
+          const val = idx + 10;
+          const id = `00${idx}`;
+          executeCli(
+            ['task', 'add', '--id', id, '--title', `Step ${idx}`, '--touches', 'mod.js,mod.test.mjs', '--verify', 'node check.mjs'],
+            repo
+          );
+          executeCli(['task', 'start', id], repo);
+          if (idx === 1) {
+            writeFileSync(join(repo, 'mod.js'), `export const a = ${val};\nexport const b = 1;\n`);
+            assert.equal(executeCli(['task', 'checkpoint', '--commit', `wip: step ${idx}`], repo).exitCode, 0);
+          } else {
+            writeFileSync(join(repo, 'mod.js'), `export const a = ${val};\nexport const b = 1;\n`);
+          }
+          writeFileSync(
+            join(repo, 'mod.test.mjs'),
+            `const m = await import('./mod.js');\nif (m.a !== ${val}) process.exit(1);\n`
+          );
+          const args =
+            idx === 1
+              ? ['task', 'close', id, '--commit', `feat: step ${idx}`]
+              : ['task', 'close', id, '--changed-behaviour', `step ${idx}`, '--commit', `feat: step ${idx}`];
+          const closed = executeCli(args, repo);
+          assert.equal(closed.exitCode, 0, JSON.stringify(closed.payload));
+          commitShas.push(closed.payload.commit.head);
+        }
+
+        // 1. Sequential baseline (FOUNDRY_PROOF_JOBS=1) with ROADMAP lookupTask (no --verify passed)
+        process.env.FOUNDRY_PROOF_JOBS = '1';
+        process.env.FOUNDRY_TEST_RANGE_TRACE_DIR = traceDir;
+        const seqRes = executeCli(['verify', '--range', `${baseSha}..HEAD`, '--attest-squash'], repo);
+        assert.equal(seqRes.exitCode, 0, JSON.stringify(seqRes.payload));
+        const seqPeaks = readdirSync(traceDir)
+          .filter((f) => f.startsWith('peak-'))
+          .map((f) => Number(readFileSync(join(traceDir, f), 'utf8').trim()));
+        assert.ok(seqPeaks.length >= 4);
+        assert.equal(Math.max(...seqPeaks), 1, 'FOUNDRY_PROOF_JOBS=1 must verify range sequentially');
+
+        for (const f of readdirSync(traceDir)) rmSync(join(traceDir, f), { force: true });
+
+        // 2. Parallel range verification (FOUNDRY_PROOF_JOBS=4) observes >= 2 concurrent commit workers and matches sequential output identically
+        process.env.FOUNDRY_PROOF_JOBS = '4';
+        const parRes = executeCli(['verify', '--range', `${baseSha}..HEAD`, '--attest-squash'], repo);
+        assert.equal(parRes.exitCode, 0, JSON.stringify(parRes.payload));
+        const parPeaks = readdirSync(traceDir)
+          .filter((f) => f.startsWith('peak-'))
+          .map((f) => Number(readFileSync(join(traceDir, f), 'utf8').trim()));
+        assert.ok(Math.max(...parPeaks) >= 2, `expected >= 2 concurrent range workers, observed peaks=${JSON.stringify(parPeaks)}`);
+        assert.deepEqual(parRes.payload.commits, seqRes.payload.commits);
+        assert.deepEqual(parRes.payload.squash_trailers, seqRes.payload.squash_trailers);
+
+        // 3. Parallel verification without ROADMAP.jsonl preserves chronological commit order and catches middle commit failure
+        rmSync(join(repo, 'ROADMAP.jsonl'), { force: true });
+        const noRoadmapOk = executeCli(['verify', '--range', `${baseSha}..HEAD`, '--verify', 'node check.mjs'], repo);
+        assert.equal(noRoadmapOk.exitCode, 0, JSON.stringify(noRoadmapOk.payload));
+        assert.deepEqual(
+          noRoadmapOk.payload.commits.filter((c) => c.receipted).map((c) => c.commit),
+          commitShas
+        );
+
+        // Rewrite commit #2 (middle commit) via rebase/filter or branch replacement to tamper its tree
+        const badBranchBase = commitShas[0];
+        execFileSync('git', ['checkout', '-q', '-b', 'tamper-mid', badBranchBase], { cwd: repo });
+        execFileSync('git', ['cherry-pick', commitShas[1]], { cwd: repo });
+        writeFileSync(join(repo, 'mod.js'), 'export const a = 12;\nexport const b = 1;\nexport const tampered = true;\n');
+        execFileSync('git', ['add', 'mod.js'], { cwd: repo });
+        execFileSync('git', ['commit', '-q', '--amend', '--no-edit'], { cwd: repo });
+        const badMidSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+        // Cherry-pick remaining commits on top (they fail base/diff or verify against tampered tree)
+        execFileSync('git', ['cherry-pick', commitShas[2]], { cwd: repo });
+        execFileSync('git', ['cherry-pick', commitShas[3]], { cwd: repo });
+        const badRange = executeCli(['verify', '--range', `${baseSha}..HEAD`, '--verify', 'node check.mjs'], repo);
+        assert.equal(badRange.exitCode, 1);
+        assert.equal(badRange.payload.code, 'RECEIPT_MISMATCH');
+        assert.ok(badRange.payload.failed_receipts.includes(badMidSha));
+      });
+    } finally {
+      if (prevTrace === undefined) delete process.env.FOUNDRY_TEST_RANGE_TRACE_DIR;
+      else process.env.FOUNDRY_TEST_RANGE_TRACE_DIR = prevTrace;
+      if (prevJobs === undefined) delete process.env.FOUNDRY_PROOF_JOBS;
+      else process.env.FOUNDRY_PROOF_JOBS = prevJobs;
+      rmSync(traceDir, { recursive: true, force: true });
+      const wtAfter = readdirSync(tmpdir()).filter((n) => /^foundry-(?:verify|base)wt-/.test(n) && !wtBefore.has(n));
+      assert.deepEqual(wtAfter, [], `leaked temp worktrees: ${wtAfter.join(', ')}`);
     }
   });
 });

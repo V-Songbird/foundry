@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   symlinkSync,
@@ -10,7 +12,7 @@ import {
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
@@ -20,6 +22,14 @@ import {
   runHolonomySuite,
   verifyHolonomyLoop,
 } from '../lib/stokes/holonomy.mjs';
+import {
+  createAblationSandboxPool,
+  execInAblationSandbox,
+  resolveAblationPoolSize,
+  runDiffHunkAblation,
+  STOKES_WORKTREE_PREFIX,
+} from '../lib/stokes/jacobian.mjs';
+import { runStokesSync } from '../lib/stokes/runner.mjs';
 import { installRuntimeHook } from '../lib/stokes/runtime-hook.mjs';
 import {
   computeCodeDigest,
@@ -76,6 +86,8 @@ describe('lib/stokes architectural invariants', () => {
       'lib/stokes/sandbox.mjs',
       'lib/stokes/runtime-hook.mjs',
       'lib/stokes/holonomy.mjs',
+      'lib/stokes/jacobian.mjs',
+      'lib/stokes/runner.mjs',
     ];
     for (const rel of files) {
       const src = readFileSync(join(REPO_ROOT, rel), 'utf8');
@@ -1170,5 +1182,250 @@ console.log(JSON.stringify({
       assert.equal(r.ok, false, `expected ${expectedCode} for ${JSON.stringify(sensorSpec)}`);
       assert.equal(r.code, expectedCode);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 7. Pooled Stokes Ablation Sandboxes & Runner Dispatch
+// ---------------------------------------------------------------------------
+
+describe('Pooled Stokes ablation sandboxes and runner dispatch', () => {
+  function setupPooledAblationRepo(repo) {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    execFileSync('git', ['config', 'user.name', 'Stokes Pool Test'], { cwd: repo });
+
+    mkdirSync(join(repo, 'node_modules', 'mul-lib'), { recursive: true });
+    writeFileSync(
+      join(repo, 'node_modules', 'mul-lib', 'package.json'),
+      JSON.stringify({ name: 'mul-lib', type: 'module', main: 'index.mjs' })
+    );
+    writeFileSync(join(repo, 'node_modules', 'mul-lib', 'index.mjs'), 'export const FACTOR = 3;\n');
+    writeFileSync(join(repo, '.gitignore'), 'node_modules/\nROADMAP.jsonl\n');
+
+    writeFileSync(
+      join(repo, 'calc.mjs'),
+      [
+        "import { FACTOR } from 'mul-lib';",
+        'export function f1(x) {',
+        '  return 0;',
+        '}',
+        '',
+        'export function f2(x) {',
+        '  return 0;',
+        '}',
+        '',
+        'export function f3(x) {',
+        '  return 0;',
+        '}',
+        '',
+        'export function deadHelper() {',
+        '  return 1;',
+        '}',
+        '',
+        'export function evaluateAll(x) {',
+        '  return f1(x) + f2(x) + f3(x) + FACTOR;',
+        '}',
+        '',
+      ].join('\n')
+    );
+    writeFileSync(
+      join(repo, 'check.mjs'),
+      [
+        "import fs from 'node:fs';",
+        "import { evaluateAll } from './calc.mjs';",
+        "if (fs.existsSync('leaked-sideeffect.txt')) process.exit(2);",
+        "fs.writeFileSync('leaked-sideeffect.txt', 'dirty');",
+        'if (evaluateAll(2) !== 15) process.exit(1);',
+        '',
+      ].join('\n')
+    );
+    execFileSync('git', ['add', '.'], { cwd: repo });
+    execFileSync('git', ['commit', '-q', '-m', 'seed'], { cwd: repo });
+
+    // Edit 4 separate hunks (3 active functions + 1 dead helper)
+    writeFileSync(
+      join(repo, 'calc.mjs'),
+      [
+        "import { FACTOR } from 'mul-lib';",
+        'export function f1(x) {',
+        '  return x * 2;',
+        '}',
+        '',
+        'export function f2(x) {',
+        '  return x * 2;',
+        '}',
+        '',
+        'export function f3(x) {',
+        '  return x * 2;',
+        '}',
+        '',
+        'export function deadHelper() {',
+        '  return 99;',
+        '}',
+        '',
+        'export function evaluateAll(x) {',
+        '  return f1(x) + f2(x) + f3(x) + FACTOR;',
+        '}',
+        '',
+      ].join('\n')
+    );
+  }
+
+  test('pools ablation workspaces and CowSandboxes concurrently with full write isolation, deterministic order, and clean teardown', async () => {
+    await withTempDir(async (repo) => {
+      setupPooledAblationRepo(repo);
+
+      // Pool size helper honors explicit poolSize, FOUNDRY_PROOF_JOBS=1, and <4 core floor
+      assert.equal(resolveAblationPoolSize(4, { cores: 8, override: '' }), 4);
+      assert.equal(resolveAblationPoolSize(4, { cores: 8, override: '1' }), 1);
+      assert.equal(resolveAblationPoolSize(4, { cores: 2, override: '' }), 1);
+      assert.equal(resolveAblationPoolSize(6, { poolSize: 5, cores: 2, override: '1' }), 5);
+
+      const tmpWtBefore = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith(STOKES_WORKTREE_PREFIX)));
+      const tmpSbxBefore = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith('foundry-stokes-sbx-')));
+
+      let active = 0;
+      let maxConcurrent = 0;
+      const seenPoolDirs = new Set();
+
+      const pooled = await runDiffHunkAblation(repo, {
+        baseRef: 'HEAD',
+        poolSize: 2,
+        evaluate: async ({ wtDir, junctionRealpaths, mode, hunk, exec }) => {
+          seenPoolDirs.add(wtDir);
+          if (mode === 'ablation') {
+            active++;
+            if (active > maxConcurrent) maxConcurrent = active;
+          }
+          try {
+            // Delay hunk 0 longer than hunk 1..3 so workers finish out of order while output stays deterministic
+            if (mode === 'ablation' && hunk.id.includes('hunk-0')) {
+              await new Promise((r) => setTimeout(r, 80));
+            }
+            const r1 = await exec(['node', 'check.mjs']);
+            const r2 = await execInAblationSandbox(wtDir, junctionRealpaths, ['node', 'check.mjs']);
+            return {
+              ok: r1.ok && r2.ok,
+              timed_out: r1.timed_out || r2.timed_out,
+              error: r1.error || r2.error || r1.stderr || r2.stderr || null,
+            };
+          } finally {
+            if (mode === 'ablation') active--;
+          }
+        },
+      });
+
+      assert.equal(pooled.ok, true, JSON.stringify(pooled, null, 2));
+      assert.equal(pooled.result, 'proven');
+      assert.equal(pooled.pool_size, 2);
+      assert.equal(pooled.evaluated, 4);
+      assert.equal(pooled.sensitive, 3);
+      assert.equal(pooled.insensitive, 1);
+      assert.equal(seenPoolDirs.size, 2, 'must pool exactly 2 foundry-stokeswt-*/wt workspaces');
+      assert.equal(maxConcurrent, 2, 'must evaluate hunks concurrently across both pooled slots');
+      assert.ok(pooled.sandbox_reuses >= 6, `expected CowSandbox pooling/reuse, got ${pooled.sandbox_reuses}`);
+      assert.ok(pooled.sandbox_creates <= 2, `expected <= 2 CowSandbox creates across 10 execs, got ${pooled.sandbox_creates}`);
+      for (const d of seenPoolDirs) {
+        assert.equal(basename(d), 'wt');
+        assert.ok(d.includes(STOKES_WORKTREE_PREFIX));
+      }
+      assert.deepEqual(
+        pooled.hunks.map((h) => h.outcome),
+        ['sensitive', 'sensitive', 'sensitive', 'insensitive']
+      );
+
+      // Sequential fallback (`poolSize: 1`) preserves identical verdict with maxConcurrent === 1
+      let seqActive = 0;
+      let seqMax = 0;
+      const seq = await runDiffHunkAblation(repo, {
+        baseRef: 'HEAD',
+        poolSize: 1,
+        evaluate: async ({ mode, exec }) => {
+          if (mode === 'ablation') {
+            seqActive++;
+            if (seqActive > seqMax) seqMax = seqActive;
+          }
+          try {
+            const r = await exec(['node', 'check.mjs']);
+            return { ok: r.ok, timed_out: r.timed_out };
+          } finally {
+            if (mode === 'ablation') seqActive--;
+          }
+        },
+      });
+      assert.equal(seq.ok, true);
+      assert.equal(seq.pool_size, 1);
+      assert.equal(seqMax, 1);
+      assert.deepEqual(seq.hunks, pooled.hunks);
+
+      // Control failure short-circuits before warming extra pool slots
+      const poolManual = createAblationSandboxPool(repo, { size: 3 });
+      try {
+        assert.equal(poolManual.slots.length, 1, 'pool starts with only slot 0 before warm()');
+        poolManual.warm(3);
+        assert.equal(poolManual.slots.length, 3);
+      } finally {
+        poolManual.dispose();
+      }
+
+      // Zero leaked foundry-stokeswt-* or foundry-stokes-sbx-* temp directories
+      const tmpWtAfter = readdirSync(tmpdir()).filter((n) => n.startsWith(STOKES_WORKTREE_PREFIX) && !tmpWtBefore.has(n));
+      const tmpSbxAfter = readdirSync(tmpdir()).filter((n) => n.startsWith('foundry-stokes-sbx-') && !tmpSbxBefore.has(n));
+      assert.deepEqual(tmpWtAfter, []);
+      assert.deepEqual(tmpSbxAfter, []);
+    });
+  });
+
+  test('runStokesSync ablate action dispatches declarative cmd across pooled sandboxes and cleans up on timeout', () => {
+    withTempDir((repo) => {
+      setupPooledAblationRepo(repo);
+      const tmpWtBefore = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith(STOKES_WORKTREE_PREFIX)));
+
+      const res = runStokesSync({
+        action: 'ablate',
+        repoRoot: repo,
+        options: {
+          baseRef: 'HEAD',
+          cmd: ['node', 'check.mjs'],
+          poolSize: 2,
+        },
+      });
+      assert.equal(res.ok, true, JSON.stringify(res));
+      assert.equal(res.result, 'proven');
+      assert.equal(res.pool_size, 2);
+      assert.equal(res.sensitive, 3);
+      assert.equal(res.insensitive, 1);
+      assert.ok(res.sandbox_reuses >= 2);
+
+      // Missing contract & cmd fails closed with ABLATION_EVALUATOR_MISSING
+      const missingEval = runStokesSync({ action: 'ablate', repoRoot: repo });
+      assert.equal(missingEval.ok, false);
+      assert.equal(missingEval.code, 'ABLATION_EVALUATOR_MISSING');
+
+      // Runner timeout during ablation cleans up pooled workspaces via exit cleanup
+      writeFileSync(join(repo, 'hang.mjs'), 'setTimeout(() => console.log("never"), 30000);\n');
+      const timedOut = runStokesSync(
+        {
+          action: 'ablate',
+          repoRoot: repo,
+          timeoutMs: 1000,
+          options: {
+            baseRef: 'HEAD',
+            cmd: ['node', 'hang.mjs'],
+            poolSize: 2,
+          },
+        },
+        { timeoutMs: 1000 }
+      );
+      assert.equal(timedOut.ok, false);
+      assert.ok(
+        timedOut.code === 'STOKES_RUNNER_TIMEOUT' || timedOut.code === 'ABLATION_CONTROL_FAILED',
+        JSON.stringify(timedOut)
+      );
+
+      const tmpWtAfter = readdirSync(tmpdir()).filter((n) => n.startsWith(STOKES_WORKTREE_PREFIX) && !tmpWtBefore.has(n));
+      assert.deepEqual(tmpWtAfter, []);
+    });
   });
 });

@@ -76,8 +76,8 @@ async function main() {
         return;
       }
       if (records || needsLoop) {
-        // ledger.mjs pulls code-checks.mjs and impact.mjs: load it only when this run needs it.
-        const { evaluateLoopMeter, recordVerificationRun } = await import('../lib/ledger.mjs');
+        // loop-meter.mjs keeps hot post-tool runs off ledger.mjs, impact.mjs, receipt.mjs, and stokes/*.
+        const { evaluateLoopMeter, recordVerificationRun } = await import('../lib/loop-meter.mjs');
         if (records) {
           recordVerificationRun(root, task, outcome.command, outcome.ok);
         }
