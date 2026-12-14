@@ -357,7 +357,7 @@ describe('cheat corpus: acceptance that cannot tell the old code from the new ne
       // Completed task refuses --no-red mutation
       assert.throws(
         () => executeCli(['task', 'correct', '--id', '001', '--no-red', 'too late'], repo),
-        /Cannot modify planned_touches, verify\[\], or no_red of a completed task/
+        /Cannot modify planned_touches, verify\[\], stokes\[\], or no_red of a completed task/
       );
     });
   });

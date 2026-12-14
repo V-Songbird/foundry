@@ -463,7 +463,7 @@ function validateTaskInvocation(canonicalSub, flags, taskArgs) {
       throw new UsageError('foundry task close --commit requires a non-empty message when given a value (or omit the value to use the task title).');
     }
   } else if (canonicalSub === 'update-status') {
-    requireNonEmptyStringFlag(flags, 'status', 'foundry task update-status', '<status>');
+    requireNonEmptyStringFlag(flags, 'status', 'foundry task update-status', '<planned|in_progress|done|deferred|blocked|cancelled>');
   } else if (canonicalSub === 'correct') {
     requireNonEmptyStringFlag(flags, 'title', 'foundry task correct', '"<title>"');
     requireStringFlag(flags, 'touches', 'foundry task correct', '<a,b>');

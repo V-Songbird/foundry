@@ -1491,7 +1491,7 @@ describe('Adversarial Red-Team Hardening — Self-override, contract tampering, 
       // Completed task refuses post-close mutation of verify[] or planned_touches
       assert.throws(
         () => executeCli(['task', 'correct', '--id', '101', '--verify', 'node -e "process.exit(1)"'], repo),
-        /Cannot modify planned_touches, verify\[\], or no_red of a completed task/
+        /Cannot modify planned_touches, verify\[\], stokes\[\], or no_red of a completed task/
       );
     } finally {
       if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;

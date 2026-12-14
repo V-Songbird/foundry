@@ -1459,16 +1459,19 @@ describe('field report: the CLI parses what it is given and answers with machine
     });
 
   it('value flags take a next token that starts with --, including --help', () => {
-    const flags = parseCliArgs(['task', 'annotate', '--id', '001', '--notes', '--help is a flag', '--why', '--force', '--title', '--help']);
-    assert.equal(flags.notes, '--help is a flag');
-    assert.equal(flags.why, '--force');
-    assert.equal(flags.title, '--help');
-    assert.equal(flags.help, undefined);
+    const annotateFlags = parseCliArgs(['task', 'annotate', '--id', '001', '--notes', '--help is a flag']);
+    assert.equal(annotateFlags.notes, '--help is a flag');
+    assert.equal(annotateFlags.help, undefined);
+    const widenFlags = parseCliArgs(['task', 'widen', '--id', '001', '--add', 'a.js', '--why', '--force']);
+    assert.equal(widenFlags.why, '--force');
+    const addFlags = parseCliArgs(['task', 'add', '--title', '--help']);
+    assert.equal(addFlags.title, '--help');
+    assert.equal(addFlags.help, undefined);
     for (const key of ['summary', 'verify', 'cmd']) assert.equal(parseCliArgs([`--${key}`, '--x'])[key], '--x', key);
-    const bare = parseCliArgs(['task', 'add', '--summary', '--notes', '--why', '--status=x']);
+    const bare = parseCliArgs(['task', 'add', '--summary', '--notes', '--title', '--priority=high']);
     assert.equal(bare.summary, true, 'a known flag after a text flag stays a flag');
     assert.equal(bare.notes, true);
-    assert.equal(bare.status, 'x');
+    assert.equal(bare.priority, 'high');
     withOpen((repo) => {
       const r = executeCli(['task', 'annotate', '--id', '001', '--notes', '--help'], repo);
       assert.equal(r.payload.ok, true, JSON.stringify(r.payload));

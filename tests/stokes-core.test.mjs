@@ -1592,28 +1592,30 @@ describe('Pooled Stokes ablation sandboxes and runner dispatch', () => {
 
       // Runner timeout during non-ablation verify cleans up foundry-stokes-sbx-* dirs and child processes
       writeFileSync(join(repo, 'hang.mjs'), 'setTimeout(() => console.log(1), 30000);\n');
-      const hungVerify = runStokesSync(
-        {
-          action: 'verify',
-          repoRoot: repo,
-          timeoutMs: 600,
-          runnerTimeoutMs: 600,
-          contract: {
-            id: 'hang.verify',
-            target: { cmd: ['node', 'hang.mjs'], sources: ['hang.mjs'] },
-            domain: { x: 'int(1..2)' },
-            laws: [{ id: 'mono', kind: 'monotonic', expr: 'run(x + 1) >= run(x)' }],
+      withTempDir((isolatedTmp) => {
+        const hungVerify = runStokesSync(
+          {
+            action: 'verify',
+            repoRoot: repo,
+            timeoutMs: 600,
+            runnerTimeoutMs: 600,
+            contract: {
+              id: 'hang.verify',
+              target: { cmd: ['node', 'hang.mjs'], sources: ['hang.mjs'] },
+              domain: { x: 'int(1..2)' },
+              laws: [{ id: 'mono', kind: 'monotonic', expr: 'run(x + 1) >= run(x)' }],
+            },
           },
-        },
-        { timeoutMs: 600 }
-      );
-      assert.equal(hungVerify.ok, false);
-      assert.ok(existsSync(STOKES_RUNNER_PATH));
+          { timeoutMs: 600, env: { ...process.env, TMPDIR: isolatedTmp, TEMP: isolatedTmp, TMP: isolatedTmp } }
+        );
+        assert.equal(hungVerify.ok, false);
+        assert.ok(existsSync(STOKES_RUNNER_PATH));
 
-      const tmpSbxAfter = readdirSync(tmpdir()).filter((n) => n.startsWith('foundry-stokes-sbx-') && !tmpSbxBefore.has(n));
-      const tmpWtAfter = readdirSync(tmpdir()).filter((n) => n.startsWith(STOKES_WORKTREE_PREFIX) && !tmpWtBefore.has(n));
-      assert.deepEqual(tmpSbxAfter, []);
-      assert.deepEqual(tmpWtAfter, []);
+        const tmpSbxAfter = readdirSync(isolatedTmp).filter((n) => n.startsWith('foundry-stokes-sbx-'));
+        const tmpWtAfter = readdirSync(isolatedTmp).filter((n) => n.startsWith(STOKES_WORKTREE_PREFIX));
+        assert.deepEqual(tmpSbxAfter, []);
+        assert.deepEqual(tmpWtAfter, []);
+      });
     });
 
     // Dead-PID foundry-stokes-sbx-* with work/node_modules junction is swept safely without touching target
