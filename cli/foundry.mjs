@@ -180,7 +180,7 @@ const COMMAND_HELP = {
       cmd: 'command(s) instead of verify[]',
       verify: 'same as --cmd',
       stokes: 'trusted Stokes manifest path(s) to verify, comma-separated',
-      'stokes-ancestor': 'with --commit/--range: trust Foundry-Stokes manifests unchanged from trusted ancestor (optional <ref>; default: range base or commit base)',
+      'stokes-ancestor': 'with --commit/--range: trust Foundry-Stokes manifests unchanged from trusted ancestor (optional <ref>; default: range base or default branch)',
       commit: 'check the receipt of this commit',
       range: 'check every receipt across <base..head> (or <base...head>)',
       'attest-squash': 'with --range: emit squash-surviving Foundry-Squash-* trailers',

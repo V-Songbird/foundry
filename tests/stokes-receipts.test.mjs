@@ -286,8 +286,8 @@ describe('Zero-RCE trust gating (NO_STOKES_TRUST), commit receipts, and 5/6-key 
       assert.equal(existsSync(canaryPath), false, 'Manifest failing caller HMAC must NEVER execute');
 
       // 5. Two-commit PR attack: commit 1 introduces evil.seal.json, commit 2 sets Foundry-Base to commit 1
-      //    leaving evil.seal.json unchanged. `verify --range main..pr --stokes-ancestor` and
-      //    `verify --commit HEAD --stokes-ancestor main` MUST anchor against `main` (not Foundry-Base) -> NO_STOKES_TRUST!
+      //    leaving evil.seal.json unchanged. Even bare `--stokes-ancestor` (no ref), `--range --stokes-ancestor`,
+      //    and `--stokes-ancestor <ref>` MUST reject Foundry-Base spoofing -> NO_STOKES_TRUST!
       const evilCommit1 = git(repo, 'rev-parse', 'HEAD');
       writeFileSync(join(repo, 'calc.test.mjs'), "import { tripleVal } from './calc.mjs';\nif (tripleVal(4) !== 12) process.exit(1);\n");
       execFileSync('git', ['add', 'calc.test.mjs'], { cwd: repo });
@@ -306,6 +306,16 @@ describe('Zero-RCE trust gating (NO_STOKES_TRUST), commit receipts, and 5/6-key 
         `Foundry-Stokes-Token: v1;state=proven;law=${'1'.repeat(16)};proof=${'2'.repeat(16)};provenance=agent-write-once`,
       ].join('\n');
       execFileSync('git', ['commit', '-q', '-m', forgedCommit2], { cwd: repo });
+
+      const bareAncestorAttack = executeCli(
+        ['verify', '--commit', 'HEAD', '--verify', 'node check.mjs', '--stokes-ancestor'],
+        repo,
+        { env: ownerEnv(dataDir) }
+      );
+      assert.equal(bareAncestorAttack.exitCode, 1);
+      assert.equal(bareAncestorAttack.payload.code, 'NO_STOKES_TRUST');
+      assert.equal(bareAncestorAttack.payload.checked, undefined);
+      assert.equal(existsSync(canaryPath), false, 'Bare --stokes-ancestor must NEVER trust Foundry-Base');
 
       const rangeAncestorAttack = executeCli(
         ['verify', '--range', `${baseSha}..HEAD`, '--verify', 'node check.mjs', '--stokes-ancestor'],
@@ -368,7 +378,7 @@ describe('Zero-RCE trust gating (NO_STOKES_TRUST), commit receipts, and 5/6-key 
       const callerKey = 'c'.repeat(64);
       const envWithKey = ownerEnv(dataDir, { STOKES_SIGMA_HMAC_KEY: callerKey });
 
-      // Seal owner manifest with callerKey and commit it into base so --stokes-ancestor can trust it later
+      // Seal owner manifest with callerKey and commit it into `main` so --stokes-ancestor can trust `main` on feature branches
       const sealed = executeCli(
         ['seal', '--stokes', '--contract', JSON.stringify(GOOD_CONTRACT), '--out', 'stokes/calc.seal.json'],
         repo,
@@ -377,6 +387,7 @@ describe('Zero-RCE trust gating (NO_STOKES_TRUST), commit receipts, and 5/6-key 
       assert.equal(sealed.exitCode, 0, JSON.stringify(sealed.payload));
       execFileSync('git', ['add', 'stokes/calc.seal.json'], { cwd: repo });
       execFileSync('git', ['commit', '-q', '-m', 'chore: add owner-sealed stokes manifest'], { cwd: repo });
+      execFileSync('git', ['checkout', '-q', '-b', 'feat-trusted-ancestor'], { cwd: repo });
 
       // Now make a behavioral code change and commit with `foundry commit` (Guard 3 automatically verifies active stokes_seals!)
       writeFileSync(
