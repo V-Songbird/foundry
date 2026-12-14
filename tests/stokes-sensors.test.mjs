@@ -1080,4 +1080,151 @@ describe('Dual law_code_digest + proof_token emission and --no-warnings sync chi
     assert.equal(missingSensor.ok, false);
     assert.equal(missingSensor.code, 'SENSOR_FILE_MISSING');
   });
+
+  test('hardens CDP sensor isolation (file:// confinement, 127.evil.com loopback check, forbidden spec overrides, Fetch blocking, target cleanup)', async () => {
+    await withTempDir(async (base) => {
+      const workDir = join(base, 'work');
+      const outside = join(base, 'outside');
+      mkdirSync(workDir, { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      writeFileSync(join(workDir, 'index.html'), '<h1>ok</h1>\n');
+      writeFileSync(join(outside, 'secret.txt'), 'top-secret\n');
+
+      // 1. Strict loopback check blocks 127.evil.com on both target URL and wsUrl
+      const spoofedHost = await readCdpSensor({ url: 'http://127.evil.com/' }, { wsUrl: 'ws://127.0.0.1:9222/devtools/page/1', allowNet: false });
+      assert.equal(spoofedHost.ok, false);
+      assert.equal(spoofedHost.code, 'CDP_URL_BLOCKED');
+
+      const spoofedWs = await readCdpSensor({ url: 'about:blank' }, { wsUrl: 'ws://127.evil.com:9222/devtools/page/1', allowNet: false });
+      assert.equal(spoofedWs.ok, false);
+      assert.equal(spoofedWs.code, 'CDP_HOST_BLOCKED');
+
+      // 2. file:// URLs outside workDir (or without workDir) fail closed
+      const outsideFileUrl = new URL(`file:///${join(outside, 'secret.txt').replace(/\\/g, '/').replace(/^\/+/, '')}`).href;
+      const escapedFile = await readCdpSensor({ url: outsideFileUrl }, { workDir, wsUrl: 'ws://127.0.0.1:9222/devtools/page/1' });
+      assert.equal(escapedFile.ok, false);
+      assert.equal(escapedFile.code, 'PATH_ESCAPE');
+
+      const noWorkDirFile = await readCdpSensor({ url: outsideFileUrl }, { wsUrl: 'ws://127.0.0.1:9222/devtools/page/1' });
+      assert.equal(noWorkDirFile.ok, false);
+      assert.equal(noWorkDirFile.code, 'CDP_URL_BLOCKED');
+
+      // 3. Untrusted contract sensor specs cannot override browser_path, ws_url, or escalate allow_net
+      for (const badSpec of [
+        { kind: 'cdp', url: 'about:blank', browser_path: '/bin/sh' },
+        { kind: 'cdp', url: 'about:blank', ws_url: 'ws://127.0.0.1:9222/devtools/page/1' },
+        { kind: 'cdp', url: 'about:blank', allow_net: true },
+      ]) {
+        const res = await evaluateSensors({ page: badSpec }, { workDir, allowNet: false });
+        assert.equal(res.ok, false);
+        assert.equal(res.code, 'FORBIDDEN_SENSOR_OPTION');
+      }
+
+      // 4. CDP Fetch interception blocks external/escaping subresources, allows in-sandbox files, and cleans up created targets/contexts
+      const actions = [];
+      const mock = await startMockCdpServer((msg, send) => {
+        actions.push({ method: msg.method, params: msg.params });
+        if (msg.method === 'Target.createBrowserContext') {
+          send({ id: msg.id, result: { browserContextId: 'ctx-1' } });
+        } else if (msg.method === 'Target.createTarget') {
+          send({ id: msg.id, result: { targetId: 't-iso' } });
+        } else if (msg.method === 'Target.attachToTarget') {
+          send({ id: msg.id, result: { sessionId: 's-iso' } });
+        } else if (msg.method === 'Page.navigate') {
+          send({ id: msg.id, result: { frameId: 'f-1' } });
+          // Simulate page triggering both an allowed loopback request and two forbidden requests (external + file escape)
+          send({ method: 'Fetch.requestPaused', params: { requestId: 'r-ok', request: { url: 'http://127.0.0.1:8080/app.js' }, resourceType: 'Script' } });
+          send({ method: 'Fetch.requestPaused', params: { requestId: 'r-ext', request: { url: 'https://127.evil.com/exfil' }, resourceType: 'XHR' } });
+          send({ method: 'Fetch.requestPaused', params: { requestId: 'r-file', request: { url: outsideFileUrl }, resourceType: 'Fetch' } });
+          setTimeout(() => send({ method: 'Page.loadEventFired', params: { timestamp: 1 } }), 40);
+        } else if (msg.method === 'Runtime.evaluate') {
+          send({ id: msg.id, result: { result: { type: 'string', value: 'ok' } } });
+        } else {
+          send({ id: msg.id, result: {} });
+        }
+      });
+
+      try {
+        const insideFileUrl = new URL(`file:///${join(workDir, 'index.html').replace(/\\/g, '/').replace(/^\/+/, '')}`).href;
+        const res = await readCdpSensor(
+          { url: insideFileUrl, expression: 'document.body.textContent.trim()' },
+          { workDir, wsUrl: mock.browserWsUrl, allowNet: false, timeoutMs: 5000 }
+        );
+        assert.equal(res.ok, true, JSON.stringify(res));
+        assert.equal(res.value, 'ok');
+        assert.equal(res.blocked_requests.length, 2);
+        assert.equal(actions.some((a) => a.method === 'Fetch.continueRequest' && a.params.requestId === 'r-ok'), true);
+        assert.equal(actions.some((a) => a.method === 'Fetch.failRequest' && a.params.requestId === 'r-ext'), true);
+        assert.equal(actions.some((a) => a.method === 'Fetch.failRequest' && a.params.requestId === 'r-file'), true);
+        assert.equal(actions.some((a) => a.method === 'Target.closeTarget' && a.params.targetId === 't-iso'), true);
+        assert.equal(actions.some((a) => a.method === 'Target.disposeBrowserContext' && a.params.browserContextId === 'ctx-1'), true);
+      } finally {
+        await mock.close();
+      }
+    });
+  });
+
+  test('hardens law evaluator against prototype-chain RCE, non-callable/non-boolean bypasses, precedence bugs, type coercion, and vacuous execution', async () => {
+    // 1. Prototype-chain RCE via array-coerced index (`obj[['constructor']]`) and prototype properties fail closed
+    await assert.rejects(
+      () => evaluateLawExpression("obj[['constructor']][['constructor']]('return 1')() == 1", { vars: { obj: {} } }),
+      { code: 'LAW_EVAL_ERROR' }
+    );
+    await assert.rejects(() => evaluateLawExpression("obj['toString'] == null", { vars: { obj: {} } }), {
+      code: 'OBSERVABLE_MISSING',
+    });
+    await assert.rejects(() => evaluateLawExpression('fn() == 1', { vars: { fn: () => 1 } }), {
+      code: 'LAW_EVAL_ERROR',
+    });
+
+    // 2. Non-boolean law outputs and silent null/string numeric coercions fail closed
+    await assert.rejects(() => evaluateLawExpression('"error-string"'), { code: 'LAW_NON_BOOLEAN' });
+    await assert.rejects(() => evaluateLawExpression('42'), { code: 'LAW_NON_BOOLEAN' });
+    await assert.rejects(() => evaluateLawExpression('val >= 0', { vars: { val: null } }), { code: 'LAW_TYPE_ERROR' });
+    await assert.rejects(() => evaluateLawExpression('!(val < 0)', { vars: { val: 'not-a-number' } }), {
+      code: 'LAW_TYPE_ERROR',
+    });
+    await assert.rejects(() => evaluateLawExpression('abs(val) == 0', { vars: { val: null } }), {
+      code: 'LAW_TYPE_ERROR',
+    });
+
+    // 3. Relational vs equality precedence (`a < b == c < d`) and strict `<`/`>` with tolerance
+    const prec = await evaluateLawExpression('1 < 2 == 3 < 4');
+    assert.equal(prec.ok, true);
+    const strictLt = await evaluateLawExpression('5 < 5', { tolerance: 0.5 });
+    assert.equal(strictLt.ok, false);
+    const tolLe = await evaluateLawExpression('5 <= 5.05', { tolerance: 0.1 });
+    assert.equal(tolLe.ok, true);
+
+    // 4. Deeply nested expression fails closed with LAW_SYNTAX_ERROR instead of stack overflow
+    const deepExpr = `${'('.repeat(80)}1 == 1${')'.repeat(80)}`;
+    await assert.rejects(() => evaluateLawExpression(deepExpr), { code: 'LAW_SYNTAX_ERROR' });
+
+    // 5. Runtime anti-vacuity: law whose implication never executes run() on any probe fails with VACUOUS_LAW_EXECUTION,
+    //    and non-deterministic function fails `run(x) == run(x + 0)` (no runCache masking)
+    await withTempDir(async (repo) => {
+      writeFileSync(join(repo, 'app.mjs'), 'console.log(Number(process.argv[2]) * 2);\n');
+      const vacuousContract = {
+        id: 'vacuous.implication',
+        target: { cmd: ['node', 'app.mjs'], sources: ['app.mjs'] },
+        domain: { x: 'int(0..5)' },
+        laws: [{ id: 'never_runs', kind: 'invariant', expr: 'x > 100 => run(x) == 0' }],
+      };
+      const vacRes = await verifyStokesContract(vacuousContract, { repoRoot: repo, maxSamples: 4 });
+      assert.equal(vacRes.ok, false);
+      assert.equal(vacRes.code, 'VACUOUS_LAW_EXECUTION');
+
+      // Non-deterministic script (using Date.now()/hrtime) must NOT be masked by runCache
+      writeFileSync(join(repo, 'nondet.mjs'), 'console.log(Number(process.hrtime.bigint() % 1000000000n));\n');
+      const detContract = {
+        id: 'determinism.check',
+        target: { cmd: ['node', 'nondet.mjs'], sources: ['nondet.mjs'] },
+        domain: { x: 'int(1..5)' },
+        laws: [{ id: 'det', kind: 'invariant', expr: 'run(x) == run(x + 0)' }],
+      };
+      const detRes = await verifyStokesContract(detContract, { repoRoot: repo, maxSamples: 3 });
+      assert.equal(detRes.ok, false);
+      assert.equal(detRes.code, 'LAW_VIOLATED');
+    });
+  });
 });

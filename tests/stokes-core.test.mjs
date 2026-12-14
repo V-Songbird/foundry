@@ -1004,3 +1004,171 @@ fs.writeFileSync('state.json', JSON.stringify(state, null, 2) + '\\n');
     assert.equal(emptySuite.code, 'VACUOUS_HOLONOMY_SUITE');
   });
 });
+
+// ---------------------------------------------------------------------------
+// 6. Hardened Sandbox Boundaries, Env Isolation, and Anti-Vacuity Laws
+// ---------------------------------------------------------------------------
+
+describe('Hardened Stokes sandbox boundaries and anti-vacuity law validation', () => {
+  test('blocks Node permission-widening/inspector flags, STOKES_* env injection, wrapper bypasses, and file:// args', async () => {
+    // 1. Node permission-widening & inspector flags rejected by checkInlineEvalFlags & validateSigma
+    for (const argv of [
+      ['node', '--allow-fs-write=*', 'app.mjs'],
+      ['node', '--allow-fs-read=*', 'app.mjs'],
+      ['node', '--allow-child-process', 'app.mjs'],
+      ['node', '--allow-worker', 'app.mjs'],
+      ['node', '--allow-addons', 'app.mjs'],
+      ['node', '--allow-wasi', 'app.mjs'],
+      ['node', '--no-permission', 'app.mjs'],
+      ['node', '--inspect', 'app.mjs'],
+      ['node', '--inspect-brk=9229', 'app.mjs'],
+      ['node', '--openssl-config=/tmp/evil.cnf', 'app.mjs'],
+    ]) {
+      const check = checkInlineEvalFlags(argv);
+      assert.equal(check.ok, false, `should block ${argv.join(' ')}`);
+      assert.equal(check.code, 'SANDBOX_FLAG_FORBIDDEN');
+    }
+
+    // 2. Contract STOKES_* env vars and file:// target.cmd args rejected fail-closed
+    for (const dsl of [
+      'sigma v1 t\ntarget node a.mjs\nenv STOKES_HOOK_CONFIG={"allowNet":true}\n',
+      'sigma v1 t\ntarget node a.mjs\nenv STOKES_RUNTIME_HOOK=0\n',
+      'sigma v1 t\ntarget node a.mjs\nenv STOKES_BROWSER_PATH=/bin/sh\n',
+    ]) {
+      const parsed = parseSigmaCompact(dsl);
+      assert.equal(parsed.ok, false);
+      assert.equal(parsed.code, 'FORBIDDEN_ENV_KEY');
+    }
+
+    withTempDir((repo) => {
+      writeFileSync(join(repo, 'app.mjs'), 'console.log(1);\n');
+      const fileUrlEscape = resolveTargetSources(
+        { target: { cmd: ['node', 'file:///etc/passwd'], sources: ['app.mjs'] } },
+        repo
+      );
+      assert.equal(fileUrlEscape.ok, false);
+      assert.equal(fileUrlEscape.code, 'PATH_ESCAPE');
+    });
+
+    // 3. Sandbox rejects wrappers (preventing isNode bypass), Node widening flags even with allowInlineEval,
+    //    escaping cache junctions, symlink cycles in seed_dir, and isolates hook telemetry from target reads/writes
+    await withTempDir(async (base) => {
+      const outside = join(base, 'outside');
+      const repoBadCache = join(base, 'repo-bad-cache');
+      const repoGood = join(base, 'repo-good');
+      mkdirSync(outside, { recursive: true });
+      mkdirSync(repoBadCache, { recursive: true });
+      mkdirSync(repoGood, { recursive: true });
+      writeFileSync(join(outside, 'secret.txt'), 'host-secret\n');
+      writeFileSync(join(repoBadCache, 'app.mjs'), 'console.log(1);\n');
+      symlinkSync(outside, join(repoBadCache, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+
+      assert.throws(() => createCowSandbox({ repoRoot: repoBadCache }), { code: 'SYMLINK_ESCAPE' });
+
+      // Symlink cycle inside seed_dir fails closed instead of stack overflow
+      const seedCycle = join(base, 'seed-cycle');
+      mkdirSync(join(seedCycle, 'sub'), { recursive: true });
+      symlinkSync(seedCycle, join(seedCycle, 'sub', 'loop'), process.platform === 'win32' ? 'junction' : 'dir');
+      assert.throws(() => snapshotSeedDir(seedCycle, join(base, 'seed-out')), { code: 'SYMLINK_CYCLE' });
+
+      // Target script probes: sandboxRoot read denied, hookLog write denied, NODE_OPTIONS/stokes_hook_config scrubbed
+      writeFileSync(
+        join(repoGood, 'probe.mjs'),
+        `
+import fs from 'node:fs';
+let rootReadCode = null;
+try { fs.readdirSync(process.env.STOKES_SANDBOX_ROOT); } catch (e) { rootReadCode = e.code; }
+let hookWriteCode = null;
+try {
+  const cfg = JSON.parse(process.env.STOKES_HOOK_CONFIG);
+  fs.writeFileSync(cfg.hookLogPath, 'tampered');
+} catch (e) {
+  hookWriteCode = e.code;
+}
+console.log(JSON.stringify({
+  rootReadCode,
+  hookWriteCode,
+  nodeOpts: process.env.NODE_OPTIONS ?? null,
+  allowNet: JSON.parse(process.env.STOKES_HOOK_CONFIG).allowNet,
+}));
+`.trimStart()
+      );
+
+      const sbx = createCowSandbox({ repoRoot: repoGood, allowNet: false });
+      try {
+        assert.throws(() => sbx.exec(['env', 'FOO=1', 'node', 'probe.mjs']), { code: 'SANDBOX_WRAPPER_FORBIDDEN' });
+        assert.throws(() => sbx.exec(['node', '--allow-fs-write=*', 'probe.mjs'], { allowInlineEval: true }), {
+          code: 'SANDBOX_FLAG_FORBIDDEN',
+        });
+
+        const res = await sbx.exec(['node', 'probe.mjs'], {
+          env: {
+            NODE_OPTIONS: '--allow-fs-write=*',
+            stokes_hook_config: JSON.stringify({ allowNet: true, allowedWriteRoots: [] }),
+            STOKES_ALLOW_NET: 'true',
+          },
+        });
+        assert.equal(res.ok, true, res.stderr || res.error);
+        const parsed = JSON.parse(res.stdout.trim());
+        assert.equal(parsed.rootReadCode, 'ERR_ACCESS_DENIED');
+        assert.equal(parsed.hookWriteCode, 'ERR_STOKES_FS_WRITE_BLOCKED');
+        assert.equal(parsed.nodeOpts, null);
+        assert.equal(parsed.allowNet, false);
+        assert.equal(res.hook_telemetry?.hook_active, true);
+      } finally {
+        sbx.dispose();
+      }
+    });
+  });
+
+  test('blocks tautological disjunctions/implications, parenthesized vacuities, ungrounded domain-only laws, and unsafe CDP sensor specs', () => {
+    const badLaws = [
+      [{ id: 'p1', kind: 'invariant', expr: '(true)' }, 'TAUTOLOGICAL_LAW'],
+      [{ id: 'p2', kind: 'invariant', expr: '((false))' }, 'CONTRADICTORY_LAW'],
+      [{ id: 'or1', kind: 'monotonic', expr: 'true || run(x + 1) >= run(x)' }, 'TAUTOLOGICAL_LAW'],
+      [{ id: 'or2', kind: 'monotonic', expr: 'run(x + 1) >= run(x) || true' }, 'TAUTOLOGICAL_LAW'],
+      [{ id: 'imp1', kind: 'monotonic', expr: 'false => run(x) == 0' }, 'TAUTOLOGICAL_LAW'],
+      [{ id: 'imp2', kind: 'monotonic', expr: 'x > 0 => true' }, 'TAUTOLOGICAL_LAW'],
+      [{ id: 'imp3', kind: 'monotonic', expr: 'run(x) > 0 => run(x) > 0' }, 'TAUTOLOGICAL_LAW'],
+      [{ id: 'and1', kind: 'monotonic', expr: 'false && run(x) > 0' }, 'CONTRADICTORY_LAW'],
+      [{ id: 'ref1', kind: 'invariant', expr: 'x == x && run(x) == run(x)' }, 'TAUTOLOGICAL_LAW'],
+      [{ id: 'ref2', kind: 'invariant', expr: '(run(x)) == run(x)' }, 'TAUTOLOGICAL_LAW'],
+      [{ id: 'ug1', kind: 'invariant', expr: 'x + 1 > x' }, 'UNGROUNDED_LAW'],
+      [{ id: 'ug2', kind: 'invariant', expr: 'x <= x + 1' }, 'UNGROUNDED_LAW'],
+    ];
+    for (const [law, expectedCode] of badLaws) {
+      const r = validateSigma({
+        version: 1,
+        id: 'hardened-laws',
+        target: { cmd: 'node app.mjs' },
+        domain: { x: 'int(0..10)' },
+        sensors: { out: 'stdout' },
+        laws: [law],
+      });
+      assert.equal(r.ok, false, `expected ${expectedCode} for ${law.expr}`);
+      assert.equal(r.code, expectedCode, `wrong code for ${law.expr}`);
+    }
+
+    // CDP sensor isolation rules inside Sigma contracts
+    const badCdpSensors = [
+      [{ kind: 'cdp', url: 'about:blank', browser_path: '/bin/sh' }, 'FORBIDDEN_SENSOR_OPTION'],
+      [{ kind: 'cdp', url: 'about:blank', ws_url: 'ws://127.0.0.1:9222/devtools/page/1' }, 'FORBIDDEN_SENSOR_OPTION'],
+      [{ kind: 'cdp', url: 'about:blank', allow_net: true }, 'FORBIDDEN_SENSOR_OPTION'],
+      [{ kind: 'cdp', url: 'file:///etc/passwd' }, 'PATH_ESCAPE'],
+      [{ kind: 'cdp', url: 'javascript:alert(1)' }, 'CDP_INVALID_URL'],
+      [{ kind: 'cdp', url: 'http://127.evil.com/' }, 'CDP_URL_BLOCKED'],
+    ];
+    for (const [sensorSpec, expectedCode] of badCdpSensors) {
+      const r = validateSigma({
+        version: 1,
+        id: 'hardened-cdp',
+        target: { cmd: 'node app.mjs', allow_net: false },
+        domain: { x: 'int(0..10)' },
+        sensors: { page: sensorSpec },
+        laws: [{ id: 'l1', kind: 'monotonic', expr: 'run(x + 1) >= run(x)' }],
+      });
+      assert.equal(r.ok, false, `expected ${expectedCode} for ${JSON.stringify(sensorSpec)}`);
+      assert.equal(r.code, expectedCode);
+    }
+  });
+});
