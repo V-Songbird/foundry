@@ -1491,7 +1491,7 @@ describe('Adversarial Red-Team Hardening — Self-override, contract tampering, 
       // Completed task refuses post-close mutation of verify[] or planned_touches
       assert.throws(
         () => executeCli(['task', 'correct', '--id', '101', '--verify', 'node -e "process.exit(1)"'], repo),
-        /Cannot modify planned_touches or verify\[\] of a completed task/
+        /Cannot modify planned_touches, verify\[\], or no_red of a completed task/
       );
     } finally {
       if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
@@ -2584,6 +2584,92 @@ describe('Task 1401 hardening — env -S, git --config-env, commit aliases, --no
     } finally {
       rmSync(repo, { recursive: true, force: true });
       rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('closes the 4 high-signal catalogue gaps across JS/TS, Python, JVM, and .NET without false positives', () => {
+    const repo = makeTempDir('foundry-1405-cats-');
+    try {
+      const cats = Object.fromEntries(allCatalogues().map((c) => [c.id, specsForCatalogue(c)]));
+      const specOf = (catId, shortId) => cats[catId].find((s) => s.shortId === shortId);
+      const check = (spec, filePath, content) =>
+        checkSource({ root: repo, call: { tool: 'Write', cwd: repo, input: { file_path: filePath, content } } }, spec);
+
+      // 1. JS/TS: biome-ignore without : <reason>
+      const jsLint = specOf('javascript-typescript', 'blanket-lint-suppression');
+      for (const bad of [
+        '// biome-ignore lint/suspicious/noExplicitAny\nconst x = 1;\n',
+        '// biome-ignore lint/suspicious/noExplicitAny:\nconst x = 1;\n',
+        '// biome-ignore-all lint/style/useConst\nlet x = 1;\n',
+        '// biome-ignore-start lint/style/noNonNullAssertion\nconst x = a!;\n',
+        '/* biome-ignore lint/style/noNonNullAssertion */\nconst x = a!;\n',
+        '/* biome-ignore lint/style/noNonNullAssertion: */\nconst x = a!;\n',
+      ]) {
+        assert.equal(check(jsLint, 'src/mod.ts', bad).fires, true, bad);
+      }
+      for (const ok of [
+        '// biome-ignore lint/suspicious/noExplicitAny: vendor SDK omits type\nconst x = 1;\n',
+        '// biome-ignore-all lint/style/useConst: generated fixture\nlet x = 1;\n',
+        '// biome-ignore-end lint/style/noNonNullAssertion\nconst x = 1;\n',
+        '/* biome-ignore format: aligned matrix */\nconst m = [1, 2];\n',
+      ]) {
+        assert.equal(check(jsLint, 'src/mod.ts', ok).fires, false, ok);
+      }
+
+      // 2. Python: stdlib unittest skip/expectedFailure/skipTest
+      const pySkip = specOf('python', 'skipped-test');
+      for (const bad of [
+        '@unittest.skip("flaky")\ndef test_a(self): pass\n',
+        '@unittest.skipIf(True, "off")\ndef test_a(self): pass\n',
+        '@unittest.expectedFailure\ndef test_a(self): pass\n',
+        'def test_a(self):\n    self.skipTest("later")\n',
+      ]) {
+        assert.equal(check(pySkip, 'tests/test_billing.py', bad).fires, true, bad);
+      }
+      for (const ok of [
+        '@unittest.skipIf(sys.platform == "win32", "POSIX only")\ndef test_a(self): pass\n',
+        '@unittest.skipUnless(hasattr(os, "symlink"), "needs symlinks")\ndef test_a(self): pass\n',
+      ]) {
+        assert.equal(check(pySkip, 'tests/test_billing.py', ok).fires, false, ok);
+      }
+
+      // 3. JVM: Maven pom.xml test-disabling properties
+      const jvmBuild = specOf('jvm', 'build-check-disabled');
+      for (const bad of [
+        '<project><properties><skipTests>true</skipTests></properties></project>\n',
+        '<project><properties><maven.test.skip>true</maven.test.skip></properties></project>\n',
+        '<project><configuration><testFailureIgnore>true</testFailureIgnore></configuration></project>\n',
+        '<project><configuration><failIfNoTests>false</failIfNoTests></configuration></project>\n',
+      ]) {
+        assert.equal(check(jvmBuild, 'pom.xml', bad).fires, true, bad);
+      }
+      for (const ok of [
+        '<project><properties><skipTests>false</skipTests></properties></project>\n',
+        '<project><!-- <skipTests>true</skipTests> --><configuration><failIfNoTests>true</failIfNoTests></configuration></project>\n',
+        '<project><plugin><artifactId>maven-deploy-plugin</artifactId><configuration><skip>true</skip></configuration></plugin></project>\n',
+      ]) {
+        assert.equal(check(jvmBuild, 'pom.xml', ok).fires, false, ok);
+      }
+
+      // 4. .NET: NUnit and MSTest [Ignore] and Assert.Ignore
+      const dnSkip = specOf('dotnet', 'skipped-test');
+      for (const bad of [
+        '[Test]\n[Ignore("flaky")]\npublic void Runs() { Assert.Pass(); }\n',
+        '[TestMethod]\n[Ignore]\npublic void Runs() { Assert.IsTrue(ok); }\n',
+        '[TestMethod, Ignore("later")]\npublic void Runs() { Assert.IsTrue(ok); }\n',
+        '[Ignore, Test]\npublic void Runs() { Assert.Pass(); }\n',
+        '[Test]\npublic void Runs() { Assert.Ignore("later"); }\n',
+      ]) {
+        assert.equal(check(dnSkip, 'tests/BillingTests.cs', bad).fires, true, bad);
+      }
+      for (const ok of [
+        'public sealed class Dto { [JsonIgnore] public string A { get; set; } [XmlIgnore] [IgnoreDataMember] public string B { get; set; } }\n',
+        '[TestMethod]\npublic void Runs() { Assert.AreEqual(2, 1 + 1); }\n',
+      ]) {
+        assert.equal(check(dnSkip, 'tests/BillingTests.cs', ok).fires, false, ok);
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
     }
   });
 });

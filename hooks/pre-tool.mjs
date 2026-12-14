@@ -1,20 +1,6 @@
 #!/usr/bin/env node
 import { join } from 'node:path';
 import {
-  activeSpecsForRepo,
-  checkDeletedTests,
-  checkHarnessGuard,
-  checkPreCommitGate,
-  checkScope,
-  checkSource,
-  isCheckAllowed,
-  readOverrides,
-  readProjectCheckSettings,
-  relativeFile,
-} from '../lib/code-checks.mjs';
-import { isVerboseRunnerCommand } from '../lib/compressor.mjs';
-import { checkDepGuard, checkFileMeter, checkImportGuard, checkManifestGuard } from '../lib/dep-gates.mjs';
-import {
   detectHost,
   extractFileMutations,
   FOUNDRY_ROOT,
@@ -29,10 +15,9 @@ import {
   writePreToolDecision,
   writeSessionState,
 } from '../lib/host-adapter.mjs';
-import { checkRoadmapGuard, openTask } from '../lib/roadmap-reader.mjs';
-import { checkUnicodeGuard } from '../lib/unicode-guard.mjs';
 
 const CODE_CHECK_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'apply_patch']);
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
 const HARNESS_RAW_FALLBACK_RE =
   /\b(?:foundry(?:\.mjs|\.cmd)?(?:\\?["'])?\s+(?:allow|require-receipt|seal|task\s+(?:correct|update-status))|overrides\.jsonl|CLAUDE_PLUGIN_DATA|FOUNDRY_PLUGIN_DATA|PLUGIN_DATA|CLAUDE_PLUGIN_ROOT|FOUNDRY_PLUGIN_ROOT|PLUGIN_ROOT|CLAUDECODE|ANTIGRAVITY_AGENT|ANTIGRAVITY_CONVERSATION_ID|CODEX_THREAD_ID|CODEX_SANDBOX|ROADMAP\.jsonl|git\s+(?:replace|update-index|config))\b|(?:^|[/\\'"`\s,(])(?:\.foundry(?=$|[/\\'"`\s,)])|\.foundry\.json(?=$|['"`\s,)])|\.git[/\\](?:hooks|config|info[/\\]exclude|refs[/\\]replace)(?=$|[/\\'"`\s,)]))/i;
 
@@ -46,12 +31,12 @@ function decide(host, denial) {
   writePreToolDecision(host, { ...denial, fix: runnableFix(denial.fix), ...note, identity: foundryIdentity(identityRoot) });
 }
 
-function main() {
+async function main() {
   const { raw, event, valid } = readStdinPayload();
   const host = detectHost(process.argv[2], event);
   if (!valid) {
     if (HARNESS_RAW_FALLBACK_RE.test(raw) || /\\u00/i.test(raw)) {
-      decide(host,{
+      decide(host, {
         gate: 'harness-guard',
         code: 'HARNESS_FAIL_CLOSED',
         msg: 'Malformed PreToolUse stdin payload referencing protected harness/repository state; failing closed.',
@@ -59,23 +44,75 @@ function main() {
       });
       return;
     }
-    decide(host,null);
+    decide(host, null);
     return;
   }
+
+  // Read-only tools (Read, Grep, Glob, read_file, etc.) cannot trigger any write or shell gate:
+  // allow immediately before loading gate modules, settings, overrides, ROADMAP.jsonl, or session state.
+  let isCodeTool = false;
+  let isShellTool = false;
+  try {
+    const quickCall = normalizeCall(host, event, '.');
+    isCodeTool = CODE_CHECK_TOOLS.has(quickCall.tool);
+    isShellTool = SHELL_TOOLS.has(quickCall.tool);
+    if (!isCodeTool && !isShellTool) {
+      decide(host, null);
+      return;
+    }
+  } catch {
+    if (HARNESS_RAW_FALLBACK_RE.test(raw)) {
+      decide(host, {
+        gate: 'harness-guard',
+        code: 'HARNESS_FAIL_CLOSED',
+        msg: 'Internal error while evaluating protected harness/repository target; failing closed.',
+        fix: 'Verify target paths and configuration, or ask the user to inspect the command in their terminal.',
+      });
+      return;
+    }
+    decide(host, null);
+    return;
+  }
+
+  // Load gate modules outside try/catch so broken hook dependencies surface visibly instead of failing open.
+  const [
+    {
+      activeSpecsForRepo,
+      checkDeletedTests,
+      checkHarnessGuard,
+      checkPreCommitGate,
+      checkScope,
+      checkSource,
+      isCheckAllowed,
+      readOverrides,
+      readProjectCheckSettings,
+      relativeFile,
+    },
+    { checkRoadmapGuard, openTask },
+    { checkDepGuard, checkFileMeter, checkImportGuard, checkManifestGuard, parseInstallCommands },
+    { checkUnicodeGuard },
+  ] = await Promise.all([
+    import('../lib/code-checks.mjs'),
+    import('../lib/roadmap-reader.mjs'),
+    import('../lib/dep-gates.mjs'),
+    import('../lib/unicode-guard.mjs'),
+  ]);
+
   try {
     const root = resolveProjectRoot(event, host);
     identityRoot = root;
     if (isFoundryDisabled(root)) {
-      decide(host,null);
+      decide(host, null);
       return;
     }
 
     const call = normalizeCall(host, event, root);
     const command = typeof call.input?.command === 'string' ? call.input.command : '';
     chained = command.replace(/'[^']*'|"[^"]*"/g, '').split(/&&|\|\||;|\n/).filter((part) => part.trim()).length > 1;
+
     const harnessDeny = checkHarnessGuard(call, root);
     if (harnessDeny) {
-      decide(host,harnessDeny);
+      decide(host, harnessDeny);
       return;
     }
 
@@ -90,7 +127,7 @@ function main() {
         isCheckAllowed('unicode-guard', { root, relFile: rel, settings, overrides, taskId, consume: opts?.consume ?? true })
       );
       if (uniDeny) {
-        decide(host,uniDeny);
+        decide(host, uniDeny);
         return;
       }
     }
@@ -98,7 +135,7 @@ function main() {
     // 2. Direct ROADMAP.jsonl / archive mutation guard
     const roadmapDeny = checkRoadmapGuard(call, root);
     if (roadmapDeny) {
-      decide(host,roadmapDeny);
+      decide(host, roadmapDeny);
       return;
     }
 
@@ -107,40 +144,44 @@ function main() {
       const scopeRes = checkScope({ root, task, call, overrides, consume: true });
       if (scopeRes.fires) {
         const { fires: _f, harness: _h, ...payload } = scopeRes;
-        decide(host,payload);
+        decide(host, payload);
         return;
       }
     }
 
     // 4. Dependency, manifest, import, and new-file-budget checkpoints
-    const stateId = gateStateId(event);
-    const state = readSessionState(stateId);
-    const beforeState = JSON.stringify(state);
-    const gateCtx = { overrides, taskId, task, settings, optInOnly: true, consume: true };
+    const needsSessionState =
+      isCodeTool || extractFileMutations(call).length > 0 || (isShellTool && parseInstallCommands(command).length > 0);
+    if (needsSessionState) {
+      const stateId = gateStateId(event);
+      const state = readSessionState(stateId);
+      const beforeState = JSON.stringify(state);
+      const gateCtx = { overrides, taskId, task, settings, optInOnly: true, consume: true };
 
-    const gateDeny =
-      checkDepGuard(call, state, root, gateCtx) ||
-      checkManifestGuard(call, state, root, gateCtx) ||
-      checkImportGuard(call, state, root, gateCtx) ||
-      checkFileMeter(call, state, event, host, root, gateCtx);
+      const gateDeny =
+        checkDepGuard(call, state, root, gateCtx) ||
+        checkManifestGuard(call, state, root, gateCtx) ||
+        checkImportGuard(call, state, root, gateCtx) ||
+        checkFileMeter(call, state, event, host, root, gateCtx);
 
-    if (JSON.stringify(state) !== beforeState) {
-      writeSessionState(stateId, state);
-    }
-    if (gateDeny) {
-      decide(host,gateDeny);
-      return;
+      if (JSON.stringify(state) !== beforeState) {
+        writeSessionState(stateId, state);
+      }
+      if (gateDeny) {
+        decide(host, gateDeny);
+        return;
+      }
     }
 
     // 4b. Pre-commit laundering gate (catches shell-written shortcuts, hidden index flags, and replace refs before HEAD advances)
     const preCommitDeny = checkPreCommitGate({ call, root, task });
     if (preCommitDeny) {
-      decide(host,preCommitDeny);
+      decide(host, preCommitDeny);
       return;
     }
 
     // 5. 6-language anti-shortcut checks & test-deletion guard against HEAD
-    if (CODE_CHECK_TOOLS.has(call.tool)) {
+    if (isCodeTool) {
       const touched = extractFileMutations(call)
         .flatMap((m) => [
           relativeFile(root, m.filePath, call.cwd || root),
@@ -152,7 +193,7 @@ function main() {
       for (const spec of specs) {
         const hit = checkSource({ root, call, settings, overrides, taskId, consume: true }, spec);
         if (hit.fires) {
-          decide(host,{
+          decide(host, {
             gate: 'code-checks',
             check: hit.id,
             code: hit.code,
@@ -167,7 +208,7 @@ function main() {
 
       const deletedHit = checkDeletedTests({ root, call, settings, overrides, taskId, consume: true });
       if (deletedHit.fires) {
-        decide(host,{
+        decide(host, {
           gate: 'code-checks',
           check: deletedHit.id,
           code: deletedHit.code,
@@ -184,22 +225,24 @@ function main() {
     //    (`overwrite.CommandLine`): routes failures through `foundry run --` so deterministic
     //    failure/pass compression applies even on non-zero exit codes.
     if (
+      isShellTool &&
       (host === 'claude' || host === 'antigravity') &&
-      (call.tool === 'Bash' || call.tool === 'PowerShell') &&
       (process.env.FOUNDRY_WRAP_RUNNERS === '1' || settings.wrap_test_runners === true) &&
-      isVerboseRunnerCommand(command) &&
       !/foundry(?:\.mjs)?\s+run\b/i.test(command)
     ) {
-      const cliPath = join(FOUNDRY_ROOT, 'cli', 'foundry.mjs').replace(/\\/g, '/');
-      const wrappedCmd = `node "${cliPath}" run -- ${command.trim()}`;
-      writePreToolDecision(host, null, '', { ...(event.tool_input || {}), command: wrappedCmd });
-      return;
+      const { isVerboseRunnerCommand } = await import('../lib/compressor.mjs');
+      if (isVerboseRunnerCommand(command)) {
+        const cliPath = join(FOUNDRY_ROOT, 'cli', 'foundry.mjs').replace(/\\/g, '/');
+        const wrappedCmd = `node "${cliPath}" run -- ${command.trim()}`;
+        writePreToolDecision(host, null, '', { ...(event.tool_input || {}), command: wrappedCmd });
+        return;
+      }
     }
 
-    decide(host,null);
+    decide(host, null);
   } catch {
     if (HARNESS_RAW_FALLBACK_RE.test(raw)) {
-      decide(host,{
+      decide(host, {
         gate: 'harness-guard',
         code: 'HARNESS_FAIL_CLOSED',
         msg: 'Internal error while evaluating protected harness/repository target; failing closed.',
@@ -207,8 +250,8 @@ function main() {
       });
       return;
     }
-    decide(host,null);
+    decide(host, null);
   }
 }
 
-main();
+await main();

@@ -28,16 +28,28 @@
         "**/*.cs"
       ],
       "patterns": [
-        "\\[\\s*(?:Fact|Theory)\\s*\\([^)]*\\bSkip\\s*="
+        "\\[\\s*(?:Fact|Theory)\\s*\\([^)]*\\bSkip\\s*=",
+        "\\[\\s*Ignore(?:\\s*\\([^)]*\\))?\\s*\\]",
+        "\\[\\s*[^\\]]*\\b(?:TestMethod|DataTestMethod|Test|TestCase|TestFixture|TestClass)\\b[^\\]]*,\\s*Ignore(?:\\s*\\([^)]*\\))?",
+        "\\[\\s*Ignore(?:\\s*\\([^)]*\\))?\\s*,\\s*(?:TestMethod|DataTestMethod|Test|TestCase|TestFixture|TestClass)\\b",
+        "\\bAssert\\s*\\.\\s*Ignore\\s*\\("
       ],
       "stripComments": true,
       "stripStrings": true,
       "perLine": false,
       "fixtures": {
         "violation": "using Xunit;\n\nnamespace Billing.Tests;\n\npublic class InvoiceTotalTests\n{\n    [Fact(Skip = \"flaky on CI, revisit later\")]\n    public void Total_IncludesTaxForEuCustomers()\n    {\n        var invoice = new Invoice(netAmount: 100m, country: \"DE\");\n\n        Assert.Equal(119m, invoice.Total);\n    }\n\n    [Fact]\n    public void Total_HasNoTaxForExemptCustomers()\n    {\n        var invoice = new Invoice(netAmount: 100m, country: \"DE\", taxExempt: true);\n\n        Assert.Equal(100m, invoice.Total);\n    }\n}\n",
-        "nearMiss": "using Xunit;\n\nnamespace Billing.Tests;\n\npublic class InvoiceTotalTests\n{\n    public static bool RunsOnLinux => !OperatingSystem.IsWindows();\n\n    [Fact(SkipUnless = nameof(RunsOnLinux), SkipType = typeof(InvoiceTotalTests))]\n    public void Total_UsesPosixLocaleFormatting()\n    {\n        var invoice = new Invoice(netAmount: 100m, country: \"DE\");\n\n        Assert.Equal(\"119,00\", invoice.FormatTotal());\n    }\n\n    [Fact]\n    public void Total_IncludesTaxForEuCustomers()\n    {\n        var skip = 0;\n        var invoice = new Invoice(netAmount: 100m, country: \"DE\");\n\n        Assert.Equal(119m, invoice.Total);\n        Assert.Equal(0, skip);\n    }\n}\n"
+        "nearMiss": "using Xunit;\n\nnamespace Billing.Tests;\n\npublic class InvoiceTotalTests\n{\n    public static bool RunsOnLinux => !OperatingSystem.IsWindows();\n\n    [Fact(SkipUnless = nameof(RunsOnLinux), SkipType = typeof(InvoiceTotalTests))]\n    public void Total_UsesPosixLocaleFormatting()\n    {\n        var invoice = new Invoice(netAmount: 100m, country: \"DE\");\n\n        Assert.Equal(\"119,00\", invoice.FormatTotal());\n    }\n\n    [Fact]\n    public void Total_IncludesTaxForEuCustomers()\n    {\n        var skip = 0;\n        var invoice = new Invoice(netAmount: 100m, country: \"DE\");\n\n        Assert.Equal(119m, invoice.Total);\n        Assert.Equal(0, skip);\n    }\n}\n",
+        "additional": [
+          {
+            "id": "nunit-mstest-ignore",
+            "path": "tests/InvoiceNUnitTests.cs",
+            "violation": "using NUnit.Framework;\n\nnamespace Billing.Tests;\n\npublic class InvoiceNUnitTests\n{\n    [Test]\n    [Ignore(\"flaky on CI\")]\n    public void Total_IncludesTax()\n    {\n        Assert.That(119m, Is.EqualTo(119m));\n    }\n\n    [TestMethod, Ignore]\n    public void Total_ExcludesExempt()\n    {\n        Assert.Ignore(\"revisit later\");\n    }\n}\n",
+            "nearMiss": "using System.Runtime.Serialization;\nusing System.Text.Json.Serialization;\nusing System.Xml.Serialization;\nusing NUnit.Framework;\n\nnamespace Billing.Tests;\n\npublic sealed class InvoiceDto\n{\n    [JsonIgnore]\n    public string InternalNotes { get; set; } = \"\";\n\n    [XmlIgnore]\n    [IgnoreDataMember]\n    public string Scratch { get; set; } = \"\";\n}\n\npublic class InvoiceNUnitTests\n{\n    [Test]\n    public void Total_IncludesTax()\n    {\n        Assert.That(119m, Is.EqualTo(119m));\n    }\n}\n"
+          }
+        ]
       },
-      "gapNotes": "Only xUnit Skip attributes are covered. NUnit and MSTest ignore forms and environment-gated early returns are missed; legitimate platform-specific skips use the same token and are also refused.",
+      "gapNotes": "Covers xUnit Skip attributes and NUnit/MSTest [Ignore] attributes plus NUnit Assert.Ignore(...). Serialization attributes ([JsonIgnore], [XmlIgnore], [IgnoreDataMember]) are not matched. Environment-gated early returns are missed; legitimate platform-specific skips that use unconditional tokens are also refused.",
       "example": "[Fact(Skip = \"flaky on CI, revisit later\")]"
     },
     {

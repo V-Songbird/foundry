@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, parse } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { describe, it } from 'node:test';
 import {
   checkDepGuard,
@@ -1053,5 +1054,383 @@ describe('Compressor levers: FOUNDRY_RAW=1 per call, FOUNDRY_GREP_KEEP and FOUND
       });
     assert.ok(grepCall({})?.hookSpecificOutput, 'control: the same Grep without context is cut');
     assert.equal(grepCall({ '-C': 0 }), null);
+  });
+});
+
+describe('Lazy compressor transcript reads, pre-tool read-only fast path, and dep_policy: strict', () => {
+  it('defers extractPromptRelevance transcript reads until compression actually needs relevance tokens', () => {
+    const dir = makeTempDir('foundry-lazy-comp-');
+    const dataDir = makeTempDir('foundry-lazy-comp-data-');
+    const prevData = process.env.FOUNDRY_PLUGIN_DATA;
+    const prevSidecar = process.env.FOUNDRY_SIDECAR;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    try {
+      const transcript = join(dir, 'transcript.jsonl');
+      writeFileSync(transcript, `${JSON.stringify({ type: 'user', message: { content: 'Inspect `needleAlpha` in the build output' } })}\n`);
+
+      const runWithSpy = (payload) => {
+        let reads = 0;
+        const event = {
+          hook_event_name: 'PostToolUse',
+          ...payload,
+          get transcript_path() {
+            reads++;
+            return transcript;
+          },
+        };
+        const result = runPostToolCompression('claude', event);
+        return { reads, result };
+      };
+
+      // 1. Read of normal source file -> 0 transcript reads
+      const srcRead = runWithSpy({
+        tool_name: 'Read',
+        session_id: 'lazy-1',
+        tool_input: { file_path: 'src/app.js' },
+        tool_response: { file: { filePath: 'src/app.js', content: 'const x = 1;\n'.repeat(2000) } },
+      });
+      assert.equal(srcRead.result, null);
+      assert.equal(srcRead.reads, 0, 'normal source Read must not read transcript');
+
+      // 2. Small ranged Read of a log file -> 0 transcript reads
+      const smallRange = runWithSpy({
+        tool_name: 'Read',
+        session_id: 'lazy-1',
+        tool_input: { file_path: 'logs/app.log', offset: 1, limit: 20 },
+        tool_response: { file: { filePath: 'logs/app.log', content: 'info line\n'.repeat(20) } },
+      });
+      assert.equal(smallRange.result, null);
+      assert.equal(smallRange.reads, 0, 'small ranged log Read must not read transcript');
+
+      // 3. Long Grep (never uses relevance tokens) -> 0 transcript reads
+      const grepContent = ['a.js', 'b.js']
+        .flatMap((f) => Array.from({ length: 20 }, (_, i) => `${f}:${i + 1}:const v${i} = compute(${'x'.repeat(80)});`))
+        .join('\n');
+      const grepRun = runWithSpy({
+        tool_name: 'Grep',
+        session_id: 'lazy-1',
+        tool_input: { pattern: 'compute' },
+        tool_response: { content: grepContent, numLines: 40 },
+      });
+      assert.ok(grepRun.result?.hookSpecificOutput?.updatedToolOutput);
+      assert.equal(grepRun.reads, 0, 'Grep must never read transcript');
+
+      // 4. Short Bash, bounded Bash, and FOUNDRY_RAW=1 Bash -> 0 transcript reads
+      assert.equal(
+        runWithSpy({ tool_name: 'Bash', session_id: 'lazy-1', tool_input: { command: 'echo ok' }, tool_response: { stdout: 'ok\n', stderr: '' } }).reads,
+        0,
+        'short Bash output must not read transcript'
+      );
+      assert.equal(
+        runWithSpy({
+          tool_name: 'Bash',
+          session_id: 'lazy-1',
+          tool_input: { command: 'git status' },
+          tool_response: { stdout: 'M src/a.js\n'.repeat(30), stderr: '' },
+        }).reads,
+        0,
+        'bounded print Bash output must not read transcript'
+      );
+      const longLines = Array.from({ length: 260 }, (_, i) =>
+        i === 120 ? `step ${i}: unique needleAlpha marker ${'z'.repeat(24)}` : `step ${i}: processed chunk ${i * 17} ${'x'.repeat(24)}`
+      ).join('\n');
+      assert.equal(
+        runWithSpy({
+          tool_name: 'Bash',
+          session_id: 'lazy-1',
+          tool_input: { command: 'FOUNDRY_RAW=1 node build.mjs' },
+          tool_response: { stdout: longLines, stderr: '' },
+        }).reads,
+        0,
+        'FOUNDRY_RAW=1 Bash must not read transcript'
+      );
+
+      // 5. Large (>=12 KB) output handled by sidecar digest -> 0 transcript reads
+      const hugeLines = Array.from({ length: 500 }, (_, i) => `row ${i}: payload=${'a'.repeat(30)}`).join('\n');
+      const sidecarRun = runWithSpy({
+        tool_name: 'Bash',
+        session_id: 'lazy-sidecar-1',
+        tool_input: { command: 'node dump.mjs' },
+        tool_response: { stdout: hugeLines, stderr: '' },
+      });
+      assert.match(sidecarRun.result?.hookSpecificOutput?.updatedToolOutput?.stdout ?? '', /saved in full to/);
+      assert.equal(sidecarRun.reads, 0, 'sidecar digest path must not read transcript');
+      rmSync(sessionSidecarDir('lazy-sidecar-1'), { recursive: true, force: true });
+
+      // 6. Eligible inline compression (stdout + stderr with sidecar off) reads transcript ONCE (memoized) and preserves needleAlpha
+      process.env.FOUNDRY_SIDECAR = 'off';
+      const inlineRun = runWithSpy({
+        tool_name: 'Bash',
+        session_id: 'lazy-inline-1',
+        tool_input: { command: 'node build.mjs' },
+        tool_response: { stdout: longLines, stderr: longLines },
+      });
+      assert.equal(inlineRun.reads, 1, 'eligible multi-field compression must read transcript exactly once');
+      assert.match(inlineRun.result?.hookSpecificOutput?.updatedToolOutput?.stdout ?? '', /needleAlpha/);
+
+      // 7. Clean verbose test runner pass reads transcript once and keeps output when prompt token matches
+      const testPass = [
+        '▶ demo suite',
+        ...Array.from({ length: 14 }, (_, i) => `  ✔ case ${i} ${i === 5 ? 'needleAlpha' : 'ok'} (0.1ms)`),
+        'ℹ tests 14',
+        'ℹ pass 14',
+        'ℹ fail 0',
+        '',
+      ].join('\n');
+      const runnerRun = runWithSpy({
+        tool_name: 'Bash',
+        session_id: 'lazy-runner-1',
+        exit_code: 0,
+        tool_input: { command: 'node --test' },
+        tool_response: { stdout: testPass, stderr: '' },
+      });
+      assert.equal(runnerRun.reads, 1, 'eligible clean runner pass must consult transcript once');
+      assert.equal(runnerRun.result, null, 'prompt relevance token match must prevent collapsing runner pass');
+    } finally {
+      if (prevData === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevData;
+      if (prevSidecar === undefined) delete process.env.FOUNDRY_SIDECAR;
+      else process.env.FOUNDRY_SIDECAR = prevSidecar;
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it('skips settings, overrides, ROADMAP, and session-state disk loads on read-only tools in hooks/pre-tool.mjs', () => {
+    const repo = makeTempDir('foundry-pre-ro-');
+    const dataDir = makeTempDir('foundry-pre-ro-data-');
+    const traceDir = makeTempDir('foundry-pre-ro-trace-');
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: 'ro-demo', dependencies: {} }));
+      writeFileSync(join(repo, '.foundry.json'), JSON.stringify({ dep_policy: 'strict' }));
+      writeFileSync(join(repo, 'ROADMAP.jsonl'), `${JSON.stringify({ _foundry_format: 2 })}\n${JSON.stringify({ id: '001', title: 'Demo', status: 'in_progress', planned_touches: ['src/app.js'], verify: ['node -e 0'] })}\n`);
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      writeFileSync(join(repo, 'src', 'app.js'), 'export const a = 1;\n');
+      mkdirSync(join(dataDir, 'sessions'), { recursive: true });
+      writeFileSync(join(dataDir, 'overrides.jsonl'), '');
+      writeFileSync(join(dataDir, 'sessions', 'state-s-ro.json'), '{}');
+
+      const preloadPath = join(traceDir, 'fs-trace.mjs');
+      writeFileSync(
+        preloadPath,
+        [
+          "import fs from 'node:fs';",
+          "import { syncBuiltinESMExports } from 'node:module';",
+          'const logFile = process.env.FOUNDRY_FS_TRACE;',
+          'const origRead = fs.readFileSync;',
+          'fs.readFileSync = function wrappedReadFileSync(p, ...rest) {',
+          '  if (typeof p === "string" && logFile) fs.appendFileSync(logFile, p.replace(/\\\\/g, "/") + "\\n");',
+          '  return origRead.call(this, p, ...rest);',
+          '};',
+          'syncBuiltinESMExports();',
+        ].join('\n')
+      );
+      const preloadUrl = pathToFileURL(preloadPath).href;
+
+      const runTraced = (host, event, label) => {
+        const traceFile = join(traceDir, `${label}.log`);
+        const stdout = execFileSync(
+          process.execPath,
+          ['--import', preloadUrl, join(FOUNDRY_ROOT, 'hooks', 'pre-tool.mjs'), host],
+          {
+            cwd: repo,
+            env: { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir, FOUNDRY_FS_TRACE: traceFile },
+            encoding: 'utf8',
+            input: JSON.stringify(event),
+          }
+        ).trim();
+        const reads = existsSync(traceFile)
+          ? readFileSync(traceFile, 'utf8').split(/\r?\n/).filter(Boolean)
+          : [];
+        return { stdout, reads };
+      };
+
+      const forbiddenRead = (r) => /(?:^|\/)(?:\.foundry\.json|overrides\.jsonl|ROADMAP\.jsonl|state-s-ro\.json)$/i.test(r);
+
+      // Read-only tools on Claude & Antigravity skip all control/settings/overrides/session-state reads
+      for (const [host, event, label] of [
+        ['claude', { cwd: repo, session_id: 's-ro', tool_name: 'Read', tool_input: { file_path: join(repo, 'src', 'app.js') } }, 'claude-read'],
+        ['claude', { cwd: repo, session_id: 's-ro', tool_name: 'Grep', tool_input: { pattern: 'export' } }, 'claude-grep'],
+        ['claude', { cwd: repo, session_id: 's-ro', tool_name: 'Glob', tool_input: { pattern: '**/*.js' } }, 'claude-glob'],
+        ['antigravity', { conversationId: 's-ro', workspacePaths: [repo], toolCall: { name: 'read_file', args: { Path: join(repo, 'src', 'app.js') } } }, 'ag-read'],
+        ['antigravity', { conversationId: 's-ro', workspacePaths: [repo], toolCall: { name: 'list_dir', args: { Path: repo } } }, 'ag-list'],
+      ]) {
+        const { stdout, reads } = runTraced(host, event, label);
+        if (host === 'claude') assert.equal(stdout, '', label);
+        else assert.deepEqual(JSON.parse(stdout), { decision: 'allow' }, label);
+        assert.deepEqual(reads.filter(forbiddenRead), [], `${label} must not read settings/overrides/ROADMAP/session state`);
+      }
+
+      // Non-install shell command skips session-state read while still allowing
+      const gitStatus = runTraced(
+        'claude',
+        { cwd: repo, session_id: 's-ro', tool_name: 'Bash', tool_input: { command: 'git status' } },
+        'claude-git-status'
+      );
+      assert.equal(gitStatus.stdout, '');
+      assert.equal(gitStatus.reads.some((r) => /state-s-ro\.json$/i.test(r)), false, 'non-install Bash must skip session-state read');
+
+      // Mutating tools and shell writes to protected targets still enforce guards across all 3 hosts
+      const badWrite = runTraced(
+        'claude',
+        {
+          cwd: repo,
+          session_id: 's-ro',
+          tool_name: 'Write',
+          tool_input: { file_path: join(repo, 'src', 'app.js'), content: "import axios from 'axios';\n" },
+        },
+        'claude-write-deny'
+      );
+      const parsedWrite = JSON.parse(badWrite.stdout);
+      assert.equal(parsedWrite?.hookSpecificOutput?.permissionDecision, 'deny');
+      assert.match(parsedWrite?.hookSpecificOutput?.permissionDecisionReason ?? '', /UNDECLARED_IMPORT/);
+
+      const shellRoadmapDeny = runTraced(
+        'antigravity',
+        {
+          conversationId: 's-ro',
+          workspacePaths: [repo],
+          toolCall: { name: 'run_command', args: { CommandLine: 'echo x >> ROADMAP.jsonl' } },
+        },
+        'ag-shell-roadmap-deny'
+      );
+      const parsedShellDeny = JSON.parse(shellRoadmapDeny.stdout);
+      assert.equal(parsedShellDeny.decision, 'deny');
+      assert.equal(JSON.parse(parsedShellDeny.reason).code, 'DIRECT_ROADMAP_EDIT_BLOCKED');
+
+      const codexShellDeny = runTraced(
+        'codex',
+        {
+          cwd: repo,
+          turn_id: 't-ro',
+          tool_name: 'Bash',
+          tool_input: { command: 'npm install axios' },
+        },
+        'codex-shell-dep-deny'
+      );
+      const parsedCodex = JSON.parse(codexShellDeny.stdout);
+      assert.equal(parsedCodex?.hookSpecificOutput?.permissionDecision, 'deny');
+      assert.match(parsedCodex?.hookSpecificOutput?.permissionDecisionReason ?? '', /NEW_DEPENDENCY_INSTALL/);
+    } finally {
+      rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(traceDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  it('enforces opt-in dep_policy: strict in .foundry.json across dep-guard, manifest-guard, and import-guard', () => {
+    const repo = makeTempDir('foundry-strict-dep-');
+    const dataDir = makeTempDir('foundry-strict-dep-data-');
+    const prevData = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      writeFileSync(join(repo, 'package.json'), JSON.stringify({ name: 'strict-demo', dependencies: { fastify: '^5.0.0' } }, null, 2));
+      writeFileSync(join(repo, 'src', 'index.js'), 'export const ok = true;\n');
+      writeFileSync(join(repo, '.foundry.json'), JSON.stringify({ dep_policy: 'strict' }));
+
+      // 1. dep-guard: blocks first attempt AND retries, never mutates state, respects declared deps & foundry allow
+      const depState = { deniedDeps: { 'npm:lodash': true }, deniedImports: { 'node:lodash': true } };
+      const installCall = { tool: 'Bash', cwd: repo, input: { command: 'npm install lodash' } };
+      const d1 = checkDepGuard(installCall, depState, repo);
+      assert.equal(d1?.code, 'NEW_DEPENDENCY_INSTALL');
+      assert.equal(d1?.once, false);
+      assert.equal(d1?.policy, 'strict');
+      assert.match(d1?.fix ?? '', /foundry allow dep-guard/);
+
+      const freshState = {};
+      assert.equal(checkDepGuard(installCall, freshState, repo)?.policy, 'strict');
+      assert.deepEqual(freshState, {}, 'strict mode must not record checkpoint state');
+      assert.equal(checkDepGuard(installCall, freshState, repo)?.policy, 'strict', 'retry must remain blocked under dep_policy: strict');
+      assert.equal(checkDepGuard({ tool: 'Bash', cwd: repo, input: { command: 'npm install fastify' } }, freshState, repo), null);
+
+      executeCli(['allow', 'dep-guard', '--once', '--why', 'owner approved lodash install'], repo);
+      assert.equal(checkDepGuard(installCall, freshState, repo), null, 'explicit owner allow must unlock strict dep-guard');
+      assert.equal(checkDepGuard(installCall, freshState, repo)?.policy, 'strict', 'subsequent install after --once must block again');
+
+      // 2. manifest-guard: blocks first attempt AND retries under strict, unlocked only by owner allow
+      const manifestCall = {
+        tool: 'Edit',
+        cwd: repo,
+        input: {
+          file_path: join(repo, 'package.json'),
+          old_string: '"fastify": "^5.0.0"',
+          new_string: '"fastify": "^5.0.0",\n    "zod": "^3.23.0"',
+        },
+      };
+      const mState = {};
+      const m1 = checkManifestGuard(manifestCall, mState, repo);
+      assert.equal(m1?.code, 'NEW_MANIFEST_DEPENDENCY');
+      assert.equal(m1?.once, false);
+      assert.equal(m1?.policy, 'strict');
+      assert.match(m1?.fix ?? '', /foundry allow manifest-guard --file "package\.json"/);
+      assert.deepEqual(mState, {});
+      assert.equal(checkManifestGuard(manifestCall, mState, repo)?.policy, 'strict', 'manifest-guard retry must stay blocked');
+
+      executeCli(['allow', 'manifest-guard', '--file', 'package.json', '--once', '--why', 'owner approved zod'], repo);
+      assert.equal(checkManifestGuard(manifestCall, mState, repo), null);
+      assert.equal(checkManifestGuard(manifestCall, mState, repo)?.policy, 'strict');
+
+      // 3. import-guard: blocks first attempt AND retries under strict, passes declared deps, unlocked by owner allow
+      const importCall = {
+        tool: 'Write',
+        cwd: repo,
+        input: { file_path: join(repo, 'src', 'index.js'), content: "import axios from 'axios';\nexport default axios;\n" },
+      };
+      const iState = {};
+      const i1 = checkImportGuard(importCall, iState, repo);
+      assert.equal(i1?.code, 'UNDECLARED_IMPORT');
+      assert.equal(i1?.once, false);
+      assert.equal(i1?.policy, 'strict');
+      assert.match(i1?.fix ?? '', /foundry allow import-guard --file "src\/index\.js"/);
+      assert.deepEqual(iState, {});
+      assert.equal(checkImportGuard(importCall, iState, repo)?.policy, 'strict', 'import-guard retry must stay blocked');
+      assert.equal(
+        checkImportGuard(
+          { tool: 'Write', cwd: repo, input: { file_path: join(repo, 'src', 'index.js'), content: "import Fastify from 'fastify';\n" } },
+          iState,
+          repo
+        ),
+        null
+      );
+
+      executeCli(['allow', 'import-guard', '--file', 'src/index.js', '--once', '--why', 'owner approved axios'], repo);
+      assert.equal(checkImportGuard(importCall, iState, repo), null);
+      assert.equal(checkImportGuard(importCall, iState, repo)?.policy, 'strict');
+
+      // 4. End-to-end hooks/pre-tool.mjs blocks repeated installs across turns for the same session
+      const runHook = () =>
+        JSON.parse(
+          execFileSync(process.execPath, [join(FOUNDRY_ROOT, 'hooks', 'pre-tool.mjs'), 'claude'], {
+            cwd: repo,
+            env: { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir },
+            encoding: 'utf8',
+            input: JSON.stringify({
+              cwd: repo,
+              session_id: 'strict-sess-1',
+              tool_name: 'Bash',
+              tool_input: { command: 'npm install chalk' },
+            }),
+          })
+        );
+      const hook1 = runHook();
+      const hook2 = runHook();
+      assert.equal(hook1?.hookSpecificOutput?.permissionDecision, 'deny');
+      assert.equal(hook2?.hookSpecificOutput?.permissionDecision, 'deny');
+      assert.equal(JSON.parse(hook2.hookSpecificOutput.permissionDecisionReason).policy, 'strict');
+
+      // 5. Default (non-strict) dep_policy preserves one-shot checkpoint retry behavior
+      writeFileSync(join(repo, '.foundry.json'), JSON.stringify({ dep_policy: 'checkpoint' }));
+      const cpState = {};
+      assert.equal(checkDepGuard(installCall, cpState, repo)?.once, true);
+      assert.equal(checkDepGuard(installCall, cpState, repo), null, 'checkpoint policy must still allow retry');
+    } finally {
+      if (prevData === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevData;
+      rmSync(repo, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      rmSync(dataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
   });
 });

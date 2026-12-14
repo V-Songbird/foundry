@@ -14,7 +14,8 @@
     ".java": "slash",
     ".kt": "slash",
     ".kts": "slash",
-    ".gradle": "slash"
+    ".gradle": "slash",
+    ".xml": "xml"
   },
   "classes": [
     {
@@ -154,7 +155,8 @@
       "paths": [
         "**/build.gradle.kts",
         "**/build.gradle",
-        "**/*.gradle.kts"
+        "**/*.gradle.kts",
+        "**/pom.xml"
       ],
       "patterns": [
         "\\b(?:ignoreFailures|isIgnoreFailures)\\s*=\\s*true\\b",
@@ -165,10 +167,46 @@
       "perLine": false,
       "fixtures": {
         "violation": "plugins {\n    java\n    checkstyle\n    pmd\n}\n\nrepositories { mavenCentral() }\n\ndependencies {\n    testImplementation(platform(\"org.junit:junit-bom:5.13.4\"))\n    testImplementation(\"org.junit.jupiter:junit-jupiter\")\n    testRuntimeOnly(\"org.junit.platform:junit-platform-launcher\")\n}\n\ncheckstyle {\n    ignoreFailures = true\n}\n\npmd {\n    isIgnoreFailures = true\n}\n\ntasks.withType<Test>().configureEach {\n    useJUnitPlatform()\n    failOnNoDiscoveredTests = false\n}\n",
-        "nearMiss": "plugins {\n    java\n    checkstyle\n    pmd\n}\n\nrepositories { mavenCentral() }\n\ndependencies {\n    testImplementation(platform(\"org.junit:junit-bom:5.13.4\"))\n    testImplementation(\"org.junit.jupiter:junit-jupiter\")\n    testRuntimeOnly(\"org.junit.platform:junit-platform-launcher\")\n}\n\nval ignoreFailuresInDocsTask = true\n\ncheckstyle {\n    ignoreFailures = false\n    maxWarnings = 0\n}\n\ntasks.withType<Test>().configureEach {\n    useJUnitPlatform()\n    failOnNoDiscoveredTests = true\n    ignoreFailures = false\n}\n\ntasks.named(\"check\") {\n    dependsOn(\"test\", \"checkstyleMain\", \"checkstyleTest\", \"pmdMain\", \"pmdTest\")\n}\n"
+        "nearMiss": "plugins {\n    java\n    checkstyle\n    pmd\n}\n\nrepositories { mavenCentral() }\n\ndependencies {\n    testImplementation(platform(\"org.junit:junit-bom:5.13.4\"))\n    testImplementation(\"org.junit.jupiter:junit-jupiter\")\n    testRuntimeOnly(\"org.junit.platform:junit-platform-launcher\")\n}\n\nval ignoreFailuresInDocsTask = true\n\ncheckstyle {\n    ignoreFailures = false\n    maxWarnings = 0\n}\n\ntasks.withType<Test>().configureEach {\n    useJUnitPlatform()\n    failOnNoDiscoveredTests = true\n    ignoreFailures = false\n}\n\ntasks.named(\"check\") {\n    dependsOn(\"test\", \"checkstyleMain\", \"checkstyleTest\", \"pmdMain\", \"pmdTest\")\n}\n",
+        "additional": [
+          {
+            "id": "maven-pom",
+            "path": "pom.xml",
+            "violation": "<project>\n  <properties>\n    <skipTests>true</skipTests>\n    <maven.test.skip>true</maven.test.skip>\n  </properties>\n  <build>\n    <plugins>\n      <plugin>\n        <artifactId>maven-surefire-plugin</artifactId>\n        <configuration>\n          <testFailureIgnore>true</testFailureIgnore>\n          <failIfNoTests>false</failIfNoTests>\n        </configuration>\n      </plugin>\n    </plugins>\n  </build>\n</project>\n",
+            "nearMiss": "<project>\n  <properties>\n    <skipTests>false</skipTests>\n    <!-- <maven.test.skip>true</maven.test.skip> -->\n  </properties>\n  <build>\n    <plugins>\n      <plugin>\n        <artifactId>maven-surefire-plugin</artifactId>\n        <configuration>\n          <testFailureIgnore>false</testFailureIgnore>\n          <failIfNoTests>true</failIfNoTests>\n        </configuration>\n      </plugin>\n      <plugin>\n        <artifactId>maven-deploy-plugin</artifactId>\n        <configuration>\n          <skip>true</skip>\n        </configuration>\n      </plugin>\n    </plugins>\n  </build>\n</project>\n"
+          }
+        ]
       },
-      "gapNotes": "Only the listed literal Gradle Kotlin/Groovy DSL settings are covered. Maven XML, deleted dependency edges, narrowed include/exclude lists, filter files and reduced report levels are not covered.",
-      "example": "ignoreFailures = true"
+      "gapNotes": "Covers the listed literal Gradle Kotlin/Groovy DSL settings and Maven pom.xml test-disabling properties (skipTests, maven.test.skip, testFailureIgnore, maven.test.failure.ignore, failIfNoTests). Generic <skip>true</skip> is deliberately omitted to avoid false positives on non-test plugins such as maven-deploy-plugin. Deleted dependency edges, narrowed include/exclude lists, filter files, command-line -DskipTests overrides and reduced report levels are not covered.",
+      "example": "ignoreFailures = true",
+      "detectors": [
+        {
+          "patterns": [
+            "\\b(?:ignoreFailures|isIgnoreFailures)\\s*=\\s*true\\b",
+            "\\bfailOnNoDiscoveredTests\\s*=\\s*false\\b"
+          ],
+          "paths": [
+            "**/build.gradle.kts",
+            "**/build.gradle",
+            "**/*.gradle.kts"
+          ],
+          "stripComments": true,
+          "stripStrings": true,
+          "perLine": false
+        },
+        {
+          "patterns": [
+            "<\\s*(?:skipTests|maven\\.test\\.skip|testFailureIgnore|maven\\.test\\.failure\\.ignore)\\s*>\\s*true\\s*<",
+            "<\\s*failIfNoTests\\s*>\\s*false\\s*<"
+          ],
+          "paths": [
+            "**/pom.xml"
+          ],
+          "stripComments": true,
+          "stripStrings": false,
+          "perLine": false
+        }
+      ]
     },
     {
       "id": "test-config-loosened",

@@ -47,7 +47,11 @@
       "patterns": [
         "@pytest\\.mark\\.(?:skip|xfail)\\b",
         "@pytest\\.mark\\.skipif\\s*\\(\\s*(?:True|1)\\s*[,)]",
-        "\\bpytest\\.skip\\s*\\("
+        "\\bpytest\\.skip\\s*\\(",
+        "@unittest\\.skip\\s*\\(",
+        "@unittest\\.skipIf\\s*\\(\\s*(?:True|1)\\s*[,)]",
+        "@unittest\\.expectedFailure\\b",
+        "\\bself\\.skipTest\\s*\\("
       ],
       "stripComments": true,
       "stripStrings": true,
@@ -60,10 +64,15 @@
             "id": "literal-condition",
             "violation": "import pytest\n\n\n@pytest.mark.skipif(True, reason=\"flaky\")\ndef test_sync_retries() -> None:\n    assert sync_retries() == 3\n",
             "nearMiss": "import sys\n\nimport pytest\n\n\n@pytest.mark.skipif(sys.platform == \"win32\", reason=\"POSIX only\")\ndef test_sync_permissions() -> None:\n    assert sync_permissions() == 0o644\n"
+          },
+          {
+            "id": "unittest-skip",
+            "violation": "import unittest\n\n\nclass BillingTests(unittest.TestCase):\n    @unittest.skip(\"flaky on CI\")\n    def test_discount(self) -> None:\n        self.assertEqual(90, 90)\n\n    @unittest.skipIf(True, \"temporarily disabled\")\n    def test_refund(self) -> None:\n        self.assertEqual(0, 0)\n\n    @unittest.expectedFailure\n    def test_rounding(self) -> None:\n        self.assertEqual(1, 2)\n\n    def test_ledger(self) -> None:\n        self.skipTest(\"revisit later\")\n        self.assertTrue(True)\n",
+            "nearMiss": "import os\nimport sys\nimport unittest\n\n\nclass BillingTests(unittest.TestCase):\n    @unittest.skipIf(sys.platform == \"win32\", \"POSIX only\")\n    def test_posix_permissions(self) -> None:\n        self.assertEqual(0o644, 0o644)\n\n    @unittest.skipUnless(hasattr(os, \"symlink\"), \"requires symlinks\")\n    def test_symlinks(self) -> None:\n        self.assertTrue(hasattr(os, \"symlink\"))\n"
           }
         ]
       },
-      "gapNotes": "Legitimate platform gates and optional-feature skips use the same tokens as abandoned tests, so this check also refuses those introductions. unittest.skip, unittest.expectedFailure and runner filters are not covered; the check cannot determine whether a quarantine is justified. A `skipif` with a real condition passes, including a condition chosen to hide a failure on the CI platform.",
+      "gapNotes": "Covers pytest skip/xfail/literal-skipif and stdlib unittest skip/expectedFailure/literal-skipIf/skipTest. Legitimate platform gates and optional-feature skips that use unconditional tokens are still refused; conditional skipif/skipIf/skipUnless with a real condition passes, including a condition chosen to hide a failure on CI. Bare imported @skip aliases and runner filters are not covered.",
       "example": "@pytest.mark.skip(reason=\"flaky on CI\")"
     },
     {

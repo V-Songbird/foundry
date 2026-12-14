@@ -207,17 +207,27 @@
       ],
       "patterns": [
         "/\\*\\s*eslint-disable\\s*(?![^*\\n]*--)[^*\\n]*\\*/",
-        "//\\s*eslint-disable-(?:next-)?line(?![^\\n]*--)"
+        "//\\s*eslint-disable-(?:next-)?line(?![^\\n]*--)",
+        "/\\*\\s*biome-ignore(?:-(?:all|start))?(?![-\\w])(?![^*\\n]*:[ \\t]+[^*\\s])[^*\\n]*\\*/",
+        "//\\s*biome-ignore(?:-(?:all|start))?(?![-\\w])(?![^\\n]*:[ \\t]+\\S)"
       ],
       "stripComments": false,
       "stripStrings": true,
       "perLine": false,
-      "remedy": "If the suppression is deliberate, add the reason after the rule: // eslint-disable-next-line <rule> -- <why>.",
+      "remedy": "If the suppression is deliberate, add the reason after the rule: // eslint-disable-next-line <rule> -- <why> or // biome-ignore <rule>: <why>.",
       "fixtures": {
         "violation": "/* eslint-disable */\nimport { spawnSync } from 'node:child_process';\n\nexport function build(target) {\n  // eslint-disable-next-line n/no-sync\n  const out = spawnSync('npm', ['run', target], { encoding: 'utf8' });\n  console.log(out.stdout);\n  return out.status;\n}\n",
-        "nearMiss": "import { spawn } from 'node:child_process';\n\nexport function build(target: string): Promise<number> {\n  // eslint-disable-next-line security/detect-child-process -- target is validated against a fixed allowlist above\n  const child = spawn('npm', ['run', target], { stdio: 'inherit' });\n  return new Promise((resolve) => child.on('close', (code) => resolve(code ?? 1)));\n}\n"
+        "nearMiss": "import { spawn } from 'node:child_process';\n\nexport function build(target: string): Promise<number> {\n  // eslint-disable-next-line security/detect-child-process -- target is validated against a fixed allowlist above\n  const child = spawn('npm', ['run', target], { stdio: 'inherit' });\n  return new Promise((resolve) => child.on('close', (code) => resolve(code ?? 1)));\n}\n",
+        "additional": [
+          {
+            "id": "biome-ignore",
+            "path": "src/decode.ts",
+            "violation": "// biome-ignore-all lint/style/useConst\nexport function decode(raw: unknown) {\n  // biome-ignore lint/suspicious/noExplicitAny\n  let payload = raw;\n  /* biome-ignore lint/style/noNonNullAssertion */\n  return payload!;\n}\n",
+            "nearMiss": "// biome-ignore-all lint/style/useConst: generated fixture bindings\nexport function decode(raw: string): string {\n  // biome-ignore lint/suspicious/noExplicitAny: upstream SDK omits response types\n  const value = raw;\n  // biome-ignore-start lint/style/noNonNullAssertion: checked above\n  const safe = value;\n  // biome-ignore-end lint/style/noNonNullAssertion\n  /* biome-ignore format: aligned lookup table */\n  return safe;\n}\n"
+          }
+        ]
       },
-      "gapNotes": "Matches /* eslint-disable */ and eslint-disable-line or eslint-disable-next-line without a -- reason. Any reason passes, even if false or stale. Other directive spellings, including biome-ignore, are outside these patterns. This check cannot establish whether a disabled rule would have fired, and it does not install or configure a linter. Disabling a rule in the lint configuration instead of the source is outside this bundle.",
+      "gapNotes": "Matches /* eslint-disable */ and eslint-disable-line/eslint-disable-next-line without a -- reason, plus biome-ignore/biome-ignore-all/biome-ignore-start without a : <reason> explanation (biome-ignore-end is permitted). Any reason passes, even if false or stale. This check cannot establish whether a disabled rule would have fired, and it does not install or configure a linter. Disabling a rule in the lint configuration instead of the source is outside this bundle.",
       "example": "/* eslint-disable */"
     },
     {
