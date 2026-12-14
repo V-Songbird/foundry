@@ -17,19 +17,22 @@ import { describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import { blankRegions } from '../lib/code-checks.mjs';
+import { sweepStaleProofWorktrees, writeWorktreeOwner } from '../lib/host-adapter.mjs';
 import {
   measureStateDefect,
   runHolonomySuite,
   verifyHolonomyLoop,
 } from '../lib/stokes/holonomy.mjs';
+import { verifyStokesContract } from '../lib/stokes/index.mjs';
 import {
   createAblationSandboxPool,
   execInAblationSandbox,
+  prepareCleanAblationWorkspace,
   resolveAblationPoolSize,
   runDiffHunkAblation,
   STOKES_WORKTREE_PREFIX,
 } from '../lib/stokes/jacobian.mjs';
-import { runStokesSync } from '../lib/stokes/runner.mjs';
+import { runStokesSync, STOKES_RUNNER_PATH } from '../lib/stokes/runner.mjs';
 import { installRuntimeHook } from '../lib/stokes/runtime-hook.mjs';
 import {
   computeCodeDigest,
@@ -1426,6 +1429,208 @@ describe('Pooled Stokes ablation sandboxes and runner dispatch', () => {
 
       const tmpWtAfter = readdirSync(tmpdir()).filter((n) => n.startsWith(STOKES_WORKTREE_PREFIX) && !tmpWtBefore.has(n));
       assert.deepEqual(tmpWtAfter, []);
+    });
+  });
+
+  test('scopes computeCodeDigest, CowSandbox, and ablation workspaces to non-ignored Git files while preserving untracked non-ignored files', () => {
+    withTempDir((repo) => {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+      execFileSync('git', ['config', 'user.name', 'Stokes Scope Test'], { cwd: repo });
+
+      writeFileSync(join(repo, '.gitignore'), 'ignored-dir/\n*.secret\n');
+      writeFileSync(join(repo, 'app.mjs'), 'export const v = 1;\n');
+      execFileSync('git', ['add', '.gitignore', 'app.mjs'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'seed'], { cwd: repo });
+
+      // Untracked non-ignored source file stays visible; gitignored secrets & artifacts are excluded.
+      writeFileSync(join(repo, 'helper.mjs'), 'export const h = 2;\n');
+      mkdirSync(join(repo, 'ignored-dir'), { recursive: true });
+      writeFileSync(join(repo, 'ignored-dir', 'big.txt'), 'ignored-payload\n');
+      writeFileSync(join(repo, 'local.secret'), 'top-secret\n');
+
+      const digest = computeCodeDigest(repo);
+      assert.deepEqual(
+        digest.files.map((f) => f.path),
+        ['.gitignore', 'app.mjs', 'helper.mjs']
+      );
+
+      const sbx = createCowSandbox({ repoRoot: repo });
+      try {
+        assert.equal(existsSync(join(sbx.workDir, 'app.mjs')), true);
+        assert.equal(existsSync(join(sbx.workDir, 'helper.mjs')), true);
+        assert.equal(existsSync(join(sbx.workDir, 'ignored-dir', 'big.txt')), false);
+        assert.equal(existsSync(join(sbx.workDir, 'local.secret')), false);
+      } finally {
+        sbx.dispose();
+      }
+
+      const ws = prepareCleanAblationWorkspace(repo);
+      try {
+        assert.equal(existsSync(join(ws.wtDir, 'app.mjs')), true);
+        assert.equal(existsSync(join(ws.wtDir, 'helper.mjs')), true);
+        assert.equal(existsSync(join(ws.wtDir, 'ignored-dir', 'big.txt')), false);
+        assert.equal(existsSync(join(ws.wtDir, 'local.secret')), false);
+      } finally {
+        ws.dispose();
+      }
+    });
+  });
+
+  test('wires ablation pool delta-restore into verifyStokesContract, restores shadowed baselines and seed_dir, and cleans timed-out runner sandboxes', async () => {
+    await withTempDir(async (repo) => {
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+      execFileSync('git', ['config', 'user.name', 'Stokes Wire Test'], { cwd: repo });
+      writeFileSync(join(repo, '.gitignore'), 'seed/\n');
+      mkdirSync(join(repo, 'seed'), { recursive: true });
+      writeFileSync(join(repo, 'seed', 'factor.txt'), '2\n');
+      writeFileSync(
+        join(repo, 'calc.mjs'),
+        [
+          "import fs from 'node:fs';",
+          "import path from 'node:path';",
+          'export function a(x) {',
+          '  return 0;',
+          '}',
+          '',
+          'export function deadHelper() {',
+          '  return 1;',
+          '}',
+          '',
+          'if (process.argv[2] !== undefined) {',
+          "  const seedPath = path.join(process.env.STOKES_SEED_DIR, 'factor.txt');",
+          "  const k = Number(fs.readFileSync(seedPath, 'utf8').trim());",
+          "  if (k !== 2) throw new Error('dirty seed: ' + k);",
+          "  if (fs.existsSync('scratch-dir')) throw new Error('dirty scratch-dir');",
+          "  fs.writeFileSync(seedPath, '999\\n');",
+          "  fs.mkdirSync('scratch-dir', { recursive: true });",
+          '  const n = Number(process.argv[2]);',
+          '  console.log(a(n) + k);',
+          '}',
+          '',
+        ].join('\n')
+      );
+      execFileSync('git', ['add', 'calc.mjs', '.gitignore'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'seed'], { cwd: repo });
+
+      writeFileSync(
+        join(repo, 'calc.mjs'),
+        [
+          "import fs from 'node:fs';",
+          "import path from 'node:path';",
+          'export function a(x) {',
+          '  return x * 2;',
+          '}',
+          '',
+          'export function deadHelper() {',
+          '  return 99;',
+          '}',
+          '',
+          'if (process.argv[2] !== undefined) {',
+          "  const seedPath = path.join(process.env.STOKES_SEED_DIR, 'factor.txt');",
+          "  const k = Number(fs.readFileSync(seedPath, 'utf8').trim());",
+          "  if (k !== 2) throw new Error('dirty seed: ' + k);",
+          "  if (fs.existsSync('scratch-dir')) throw new Error('dirty scratch-dir');",
+          "  fs.writeFileSync(seedPath, '999\\n');",
+          "  fs.mkdirSync('scratch-dir', { recursive: true });",
+          '  const n = Number(process.argv[2]);',
+          '  console.log(a(n) + k);',
+          '}',
+          '',
+        ].join('\n')
+      );
+
+      const tmpSbxBefore = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith('foundry-stokes-sbx-')));
+      const tmpWtBefore = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith(STOKES_WORKTREE_PREFIX)));
+
+      const verified = await verifyStokesContract(
+        {
+          id: 'calc.wired.pool',
+          target: { cmd: ['node', 'calc.mjs'], sources: ['calc.mjs'], seed_dir: 'seed' },
+          domain: { x: 'int(1..10)' },
+          laws: [{ id: 'mono', kind: 'monotonic', expr: 'run(x + 1) > run(x)' }],
+        },
+        { repoRoot: repo, ablate: true, baseRef: 'HEAD', maxSamples: 3 }
+      );
+      assert.equal(verified.ok, true, JSON.stringify(verified, null, 2));
+      assert.equal(verified.ablation.result, 'proven');
+      assert.ok(
+        verified.ablation.sandbox_creates >= 1 && verified.ablation.sandbox_creates <= verified.ablation.pool_size,
+        `expected pooled CowSandbox creation, got ${JSON.stringify(verified.ablation)}`
+      );
+      assert.ok(
+        verified.ablation.sandbox_reuses >= 4,
+        `expected executeLawsAndHolonomy to reuse pooled sandboxes via deltaRestore, got ${JSON.stringify(verified.ablation)}`
+      );
+      assert.equal(readFileSync(join(repo, 'seed', 'factor.txt'), 'utf8'), '2\n');
+
+      // Direct pool delta-restore: overwriting an ablated file back to baseline content still restores active hunk!
+      const pool = createAblationSandboxPool(repo, { size: 1 });
+      try {
+        const slot = pool.slots[0];
+        const control = slot.checkoutSandbox();
+        control.release();
+
+        slot.applyHunk({ file: 'calc.mjs', ablatedText: 'export const marker = "ABLATED";\n' });
+        const c1 = slot.checkoutSandbox();
+        writeFileSync(join(c1.sbx.workDir, 'calc.mjs'), readFileSync(join(repo, 'calc.mjs'), 'utf8'));
+        mkdirSync(join(c1.sbx.workDir, 'empty-leak'), { recursive: true });
+        c1.release();
+
+        const c2 = slot.checkoutSandbox();
+        try {
+          assert.equal(readFileSync(join(c2.sbx.workDir, 'calc.mjs'), 'utf8'), 'export const marker = "ABLATED";\n');
+          assert.equal(existsSync(join(c2.sbx.workDir, 'empty-leak')), false);
+        } finally {
+          c2.release();
+          slot.restoreHunk();
+        }
+      } finally {
+        pool.dispose();
+      }
+
+      // Runner timeout during non-ablation verify cleans up foundry-stokes-sbx-* dirs and child processes
+      writeFileSync(join(repo, 'hang.mjs'), 'setTimeout(() => console.log(1), 30000);\n');
+      const hungVerify = runStokesSync(
+        {
+          action: 'verify',
+          repoRoot: repo,
+          timeoutMs: 600,
+          runnerTimeoutMs: 600,
+          contract: {
+            id: 'hang.verify',
+            target: { cmd: ['node', 'hang.mjs'], sources: ['hang.mjs'] },
+            domain: { x: 'int(1..2)' },
+            laws: [{ id: 'mono', kind: 'monotonic', expr: 'run(x + 1) >= run(x)' }],
+          },
+        },
+        { timeoutMs: 600 }
+      );
+      assert.equal(hungVerify.ok, false);
+      assert.ok(existsSync(STOKES_RUNNER_PATH));
+
+      const tmpSbxAfter = readdirSync(tmpdir()).filter((n) => n.startsWith('foundry-stokes-sbx-') && !tmpSbxBefore.has(n));
+      const tmpWtAfter = readdirSync(tmpdir()).filter((n) => n.startsWith(STOKES_WORKTREE_PREFIX) && !tmpWtBefore.has(n));
+      assert.deepEqual(tmpSbxAfter, []);
+      assert.deepEqual(tmpWtAfter, []);
+    });
+
+    // Dead-PID foundry-stokes-sbx-* with work/node_modules junction is swept safely without touching target
+    withTempDir((fakeTmp) => {
+      const deadSbx = join(fakeTmp, 'foundry-stokes-sbx-dead1');
+      const realTarget = join(fakeTmp, 'real-nm');
+      mkdirSync(join(deadSbx, 'work'), { recursive: true });
+      mkdirSync(realTarget, { recursive: true });
+      writeFileSync(join(realTarget, 'keep.txt'), 'safe\n');
+      symlinkSync(realTarget, join(deadSbx, 'work', 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+      writeWorktreeOwner(deadSbx, null, { gitWorktree: false });
+      const owner = JSON.parse(readFileSync(join(deadSbx, '.foundry-owner.json'), 'utf8'));
+      owner.pid = 99999999;
+      writeFileSync(join(deadSbx, '.foundry-owner.json'), JSON.stringify(owner));
+      assert.equal(sweepStaleProofWorktrees(24 * 60 * 60 * 1000, fakeTmp), 1);
+      assert.equal(existsSync(deadSbx), false);
+      assert.equal(readFileSync(join(realTarget, 'keep.txt'), 'utf8'), 'safe\n');
     });
   });
 });

@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { executeCli } from '../cli/foundry.mjs';
-import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
-import { buildVerifyEnv, spawnShellBounded } from '../lib/proof.mjs';
+import { FOUNDRY_ROOT, sweepStaleProofWorktrees, unlinkWorktreeJunctions, writeWorktreeOwner } from '../lib/host-adapter.mjs';
+import { buildVerifyEnv, captureInPlaceSnapshots, closeTempWorktree, openTempWorktree, spawnShellBounded } from '../lib/proof.mjs';
 
 function withPolyglotRepo(fn) {
   const repo = mkdtempSync(join(tmpdir(), 'foundry-poly-'));
@@ -285,5 +285,91 @@ describe('polyglot 6-ecosystem proof worktree caches and --in-place atomic verif
       }
       rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
     }
+  });
+
+  it('batches captureInPlaceSnapshots across multi-file diffs, prunes missing temp worktrees on closeTempWorktree, and sweeps dead sandbox dirs safely', () => {
+    withPolyglotRepo((repo) => {
+      // 1. Batch captureInPlaceSnapshots across modified, deleted, binary, empty, and untracked files
+      const baseFiles = {};
+      for (let i = 0; i < 12; i++) {
+        const rel = `batch-${i}.txt`;
+        const content = i === 0 ? '' : `base-line-${i}\n`;
+        baseFiles[rel] = Buffer.from(content, 'utf8');
+        writeFileSync(join(repo, rel), baseFiles[rel]);
+      }
+      const binBase = Buffer.from([0x00, 0x0d, 0x0a, 0x89, 0x50, 0x4e, 0x47, 0xff]);
+      writeFileSync(join(repo, 'blob.bin'), binBase);
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'batch baseline'], { cwd: repo });
+      const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+
+      for (let i = 0; i < 11; i++) {
+        writeFileSync(join(repo, `batch-${i}.txt`), `edited-${i}\n`);
+      }
+      rmSync(join(repo, 'batch-11.txt'));
+      writeFileSync(join(repo, 'blob.bin'), Buffer.from([0x01, 0x02, 0x03]));
+      writeFileSync(join(repo, 'untracked-new.txt'), 'new-work\n');
+
+      const { applyOverlay, restore } = captureInPlaceSnapshots(repo, baseSha);
+      applyOverlay([]);
+      for (let i = 0; i < 12; i++) {
+        assert.deepEqual(readFileSync(join(repo, `batch-${i}.txt`)), baseFiles[`batch-${i}.txt`]);
+      }
+      assert.deepEqual(readFileSync(join(repo, 'blob.bin')), binBase);
+      assert.equal(existsSync(join(repo, 'untracked-new.txt')), false);
+
+      restore();
+      for (let i = 0; i < 11; i++) {
+        assert.equal(readFileSync(join(repo, `batch-${i}.txt`), 'utf8'), `edited-${i}\n`);
+      }
+      assert.equal(existsSync(join(repo, 'batch-11.txt')), false);
+      assert.deepEqual(readFileSync(join(repo, 'blob.bin')), Buffer.from([0x01, 0x02, 0x03]));
+      assert.equal(readFileSync(join(repo, 'untracked-new.txt'), 'utf8'), 'new-work\n');
+
+      // Assert proof.mjs uses batched cat-file --batch instead of per-file blob spawns
+      const proofSrc = readFileSync(join(FOUNDRY_ROOT, 'lib', 'proof.mjs'), 'utf8');
+      assert.match(proofSrc, /['"]cat-file['"],\s*['"]--batch['"]/);
+
+      // 2. closeTempWorktree prunes .git/worktrees even when wtDir was deleted externally before close
+      const wtParent = mkdtempSync(join(tmpdir(), 'foundry-closewt-test-'));
+      try {
+        const wtDir = join(wtParent, 'wt');
+        openTempWorktree(repo, wtDir, baseSha);
+        assert.equal(
+          execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repo, encoding: 'utf8' })
+            .split('\n')
+            .filter((l) => l.startsWith('worktree ')).length,
+          2
+        );
+        unlinkWorktreeJunctions(wtDir);
+        rmSync(wtDir, { recursive: true, force: true });
+        closeTempWorktree(repo, wtDir);
+        assert.equal(
+          execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd: repo, encoding: 'utf8' })
+            .split('\n')
+            .filter((l) => l.startsWith('worktree ')).length,
+          1
+        );
+      } finally {
+        rmSync(wtParent, { recursive: true, force: true });
+      }
+
+      // 3. sweepStaleProofWorktrees sweeps dead foundry-stokes-sbx-* dirs and preserves junction targets
+      const fakeTmp = mkdtempSync(join(tmpdir(), 'foundry-sbx-sweep-'));
+      try {
+        const deadSbx = join(fakeTmp, 'foundry-stokes-sbx-dead9');
+        mkdirSync(join(deadSbx, 'work'), { recursive: true });
+        symlinkSync(join(repo, 'vendor'), join(deadSbx, 'work', 'vendor'), process.platform === 'win32' ? 'junction' : 'dir');
+        writeWorktreeOwner(deadSbx, repo, { gitWorktree: false });
+        const owner = JSON.parse(readFileSync(join(deadSbx, '.foundry-owner.json'), 'utf8'));
+        owner.pid = 99999999;
+        writeFileSync(join(deadSbx, '.foundry-owner.json'), JSON.stringify(owner));
+        assert.equal(sweepStaleProofWorktrees(24 * 60 * 60 * 1000, fakeTmp), 1);
+        assert.equal(existsSync(deadSbx), false);
+        assert.equal(readFileSync(join(repo, 'vendor', 'mod.txt'), 'utf8'), 'go-vendor\n');
+      } finally {
+        rmSync(fakeTmp, { recursive: true, force: true });
+      }
+    });
   });
 });
