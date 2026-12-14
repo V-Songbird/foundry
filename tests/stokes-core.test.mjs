@@ -1,0 +1,831 @@
+import assert from 'node:assert/strict';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { blankRegions } from '../lib/code-checks.mjs';
+import {
+  measureStateDefect,
+  runHolonomySuite,
+  verifyHolonomyLoop,
+} from '../lib/stokes/holonomy.mjs';
+import { installRuntimeHook } from '../lib/stokes/runtime-hook.mjs';
+import {
+  computeCodeDigest,
+  createCowSandbox,
+  snapshotSeedDir,
+} from '../lib/stokes/sandbox.mjs';
+import {
+  canonicalizeJson,
+  checkInlineEvalFlags,
+  formatSigmaCompact,
+  hashSigma,
+  hmacSigma,
+  parseSigmaCompact,
+  sealSigma,
+  STOKES_HMAC_ENV_KEY,
+  stripStokesEnv,
+  validateSigma,
+  verifySigmaSeal,
+} from '../lib/stokes/sigma.mjs';
+
+const requireBuiltin = createRequire(import.meta.url);
+const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
+
+function makeTempDir(prefix = 'stokes-test-') {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function withTempDir(fn, prefix = 'stokes-test-') {
+  const dir = makeTempDir(prefix);
+  const cleanup = () => rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  try {
+    const out = fn(dir);
+    if (out && typeof out.then === 'function') {
+      return out.finally(cleanup);
+    }
+    cleanup();
+    return out;
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Roadmap Independence & Zero-Dynamic-Import Invariant
+// ---------------------------------------------------------------------------
+
+describe('lib/stokes architectural invariants', () => {
+  test('all lib/stokes modules are roadmap-independent and contain zero dynamic import()', () => {
+    const files = [
+      'lib/stokes/sigma.mjs',
+      'lib/stokes/sandbox.mjs',
+      'lib/stokes/runtime-hook.mjs',
+      'lib/stokes/holonomy.mjs',
+    ];
+    for (const rel of files) {
+      const src = readFileSync(join(REPO_ROOT, rel), 'utf8');
+      const codeOnly = blankRegions(src, rel, { stripComments: true, stripStrings: true });
+      assert.doesNotMatch(codeOnly, /\bimport\s*\(/, `${rel} must not use dynamic import()`);
+      assert.doesNotMatch(src, /from\s+['"][^'"]*(?:ledger|roadmap-reader)\.mjs['"]/, `${rel} must stay roadmap-independent`);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2. Sigma Compact DSL, Anti-Point-Assertion / Anti-Vacuity, and Sealer
+// ---------------------------------------------------------------------------
+
+describe('Sigma Compact DSL, anti-vacuity validator, and canonical SHA-256/HMAC sealer', () => {
+  const SAMPLE_DSL = `
+# Differential ledger contract
+sigma v1 ledger-conservation
+desc Verify transfer monotonicity and closed-loop reversibility
+target node src/ledger.mjs
+cwd .
+seed seed
+sources src/ledger.mjs
+timeout 15000
+domain amount: int(1..1000)
+domain mode: oneof("fast", "safe")
+sensor out: stdout
+sensor total: json("state.json", "$.total")
+law monotone [monotonic]: run(amount + 1) >= run(amount)
+law conserve [conservation]: post.total == pre.total
+holonomy roundtrip: deposit -> withdraw == id
+holonomy commute [diamond]: add_a -> add_b == add_b -> add_a
+holonomy mass: conserve(total) across xfer_ab -> xfer_bc tol=0
+`;
+
+  test('Sigma Compact DSL roundtrips with identical canonical SHA-256 across CRLF/LF and key order', () => {
+    const parsedLF = parseSigmaCompact(SAMPLE_DSL);
+    assert.equal(parsedLF.ok, true);
+
+    const parsedCRLF = parseSigmaCompact(SAMPLE_DSL.replace(/\n/g, '\r\n'));
+    assert.equal(parsedCRLF.ok, true);
+
+    const formatted = formatSigmaCompact(parsedLF.sigma);
+    const reparsed = parseSigmaCompact(formatted);
+    assert.equal(reparsed.ok, true);
+
+    const hash1 = hashSigma(parsedLF.sigma);
+    const hash2 = hashSigma(parsedCRLF.sigma);
+    const hash3 = hashSigma(reparsed.sigma);
+    assert.match(hash1, /^[0-9a-f]{64}$/);
+    assert.equal(hash1, hash2);
+    assert.equal(hash1, hash3);
+
+    // Permuted JSON object key order yields the exact same canonical hash.
+    const permuted = {
+      holonomy: [...parsedLF.sigma.holonomy],
+      laws: [...parsedLF.sigma.laws],
+      sensors: { total: parsedLF.sigma.sensors.total, out: parsedLF.sigma.sensors.out },
+      domain: { mode: parsedLF.sigma.domain.mode, amount: parsedLF.sigma.domain.amount },
+      target: {
+        allow_net: false,
+        timeout_ms: 15000,
+        env: {},
+        seed_dir: 'seed',
+        sources: ['src/ledger.mjs'],
+        runtime: 'node',
+        cwd: '.',
+        cmd: ['node', 'src/ledger.mjs'],
+      },
+      description: parsedLF.sigma.description,
+      id: parsedLF.sigma.id,
+      version: 1,
+    };
+    assert.equal(hashSigma(permuted), hash1);
+  });
+
+  test('parser fails closed on malformed syntax, NaN bounds, empty branches, and unknown directives', () => {
+    const badInputs = [
+      ['', 'EMPTY_SIGMA'],
+      ['sigma v2 bad\ntarget node a.mjs\n', 'UNSUPPORTED_VERSION'],
+      ['sigma v1 bad\nbogus_directive foo\n', 'UNKNOWN_DIRECTIVE'],
+      ['sigma v1 bad\ntarget node "unclosed\n', 'UNCLOSED_QUOTE'],
+      ['sigma v1 bad\ndomain x: int(NaN..10)\n', 'NON_FINITE_BOUND'],
+      ['sigma v1 bad\ndomain x: oneof()\n', 'EMPTY_DOMAIN_ARGS'],
+      ['sigma v1 bad\nholonomy h: a ->  == id\n', 'INVALID_HOLONOMY'],
+    ];
+    for (const [text, expectedCode] of badInputs) {
+      const res = parseSigmaCompact(text);
+      assert.equal(res.ok, false, `expected failure for ${expectedCode}`);
+      assert.equal(res.code, expectedCode);
+    }
+  });
+
+  test('anti-point-assertion and anti-vacuity validator blocks vacuous, tautological, and single-point contracts', () => {
+    // 1. Vacuous contract (no laws, no holonomy)
+    const vacuous = validateSigma({
+      version: 1,
+      id: 'empty-laws',
+      target: { cmd: 'node app.mjs' },
+      domain: { x: 'int(1..10)' },
+      laws: [],
+      holonomy: [],
+    });
+    assert.equal(vacuous.ok, false);
+    assert.equal(vacuous.code, 'VACUOUS_CONTRACT');
+
+    // 2. Degenerate single-point domains
+    for (const badDomain of ['int(5..5)', 'int(10..2)', 'oneof(only)', 'oneof("a", "a")']) {
+      const r = validateSigma({
+        version: 1,
+        id: 'deg-dom',
+        target: { cmd: 'node app.mjs' },
+        domain: { x: badDomain },
+        laws: [{ id: 'l1', kind: 'monotonic', expr: 'run(x + 1) >= run(x)' }],
+      });
+      assert.equal(r.ok, false, `expected degenerate domain rejection for ${badDomain}`);
+      assert.equal(r.code, 'DEGENERATE_DOMAIN');
+    }
+
+    // 3. Forbidden point-assertion law kinds & constant/tautology/weak predicates
+    const badLaws = [
+      [{ id: 'p1', kind: 'point', expr: 'run(x) == 42' }, 'POINT_ASSERTION_FORBIDDEN'],
+      [{ id: 'p2', kind: 'differential', expr: 'run(5) == 10' }, 'POINT_ASSERTION_FORBIDDEN'],
+      [{ id: 'p3', kind: 'differential', expr: 'out == 42' }, 'POINT_ASSERTION_FORBIDDEN'],
+      [{ id: 't1', kind: 'invariant', expr: 'true' }, 'TAUTOLOGICAL_LAW'],
+      [{ id: 't2', kind: 'invariant', expr: 'run(x) === run(x)' }, 'TAUTOLOGICAL_LAW'],
+      [{ id: 't3', kind: 'invariant', expr: 'out - out == 0' }, 'TAUTOLOGICAL_LAW'],
+      [{ id: 'w1', kind: 'invariant', expr: 'typeof out === "string"' }, 'VACUOUS_LAW'],
+      [{ id: 'w2', kind: 'invariant', expr: 'out !== undefined' }, 'VACUOUS_LAW'],
+      [{ id: 'w3', kind: 'invariant', expr: 'out.length >= 0' }, 'VACUOUS_LAW'],
+      [{ id: 's1', kind: 'monotonic', expr: 'run(x + 1) >= run(x)', skip: true }, 'LAW_DISABLED'],
+    ];
+    for (const [law, expectedCode] of badLaws) {
+      const r = validateSigma({
+        version: 1,
+        id: 'bad-law-test',
+        target: { cmd: 'node app.mjs' },
+        domain: { x: 'int(0..10)' },
+        sensors: { out: 'stdout' },
+        laws: [law],
+      });
+      assert.equal(r.ok, false, `expected ${expectedCode} for ${law.expr}`);
+      assert.equal(r.code, expectedCode);
+    }
+
+    // 4. Vacuous & tautological holonomy
+    const tautDiamond = validateSigma({
+      version: 1,
+      id: 'taut-diamond',
+      target: { cmd: 'node app.mjs' },
+      holonomy: [{ id: 'd1', kind: 'diamond', pathA: ['a', 'b'], pathB: ['a', 'b'] }],
+    });
+    assert.equal(tautDiamond.ok, false);
+    assert.equal(tautDiamond.code, 'TAUTOLOGICAL_HOLONOMY');
+
+    const oneStepLoop = validateSigma({
+      version: 1,
+      id: 'short-loop',
+      target: { cmd: 'node app.mjs' },
+      holonomy: [{ id: 'l1', kind: 'loop', steps: ['only_one'] }],
+    });
+    assert.equal(oneStepLoop.ok, false);
+    assert.equal(oneStepLoop.code, 'VACUOUS_HOLONOMY');
+  });
+
+  test('blocks inline eval flags, forbidden HMAC env key, missing repo sources, and path escapes', () => {
+    const evalCmds = [
+      ['node', '-e', 'console.log(1)'],
+      ['node', '--eval=1+1'],
+      ['node', '-p', 'process.env'],
+      ['node', '-'],
+      ['python3', '-c', 'print(1)'],
+      ['bash', '-c', 'echo hi'],
+      ['pwsh', '-Command', 'Write-Host 1'],
+      ['env', 'FOO=1', 'node', '-e', '1'],
+    ];
+    for (const argv of evalCmds) {
+      const check = checkInlineEvalFlags(argv);
+      assert.equal(check.ok, false, `should reject ${argv.join(' ')}`);
+      assert.equal(check.code, 'INLINE_EVAL_FORBIDDEN');
+    }
+
+    // Rejects STOKES_SIGMA_HMAC_KEY in target.env
+    const envLeak = validateSigma({
+      version: 1,
+      id: 'env-leak',
+      target: { cmd: 'node app.mjs', env: { [STOKES_HMAC_ENV_KEY]: 'leaked' } },
+      domain: { x: 'int(1..10)' },
+      laws: [{ id: 'l1', kind: 'monotonic', expr: 'run(x + 1) >= run(x)' }],
+    });
+    assert.equal(envLeak.ok, false);
+    assert.equal(envLeak.code, 'FORBIDDEN_ENV_KEY');
+
+    // Requires >= 1 resolved repo source when repoRoot is supplied
+    withTempDir((repo) => {
+      const noSrc = validateSigma(
+        {
+          version: 1,
+          id: 'missing-src',
+          target: { cmd: 'node missing.mjs' },
+          domain: { x: 'int(1..10)' },
+          laws: [{ id: 'l1', kind: 'monotonic', expr: 'run(x + 1) >= run(x)' }],
+        },
+        { repoRoot: repo }
+      );
+      assert.equal(noSrc.ok, false);
+      assert.equal(noSrc.code, 'NO_RESOLVED_SOURCE');
+
+      writeFileSync(join(repo, 'app.mjs'), 'console.log("ok");\n');
+      const withSrc = validateSigma(
+        {
+          version: 1,
+          id: 'real-src',
+          target: { cmd: 'node app.mjs' },
+          domain: { x: 'int(1..10)' },
+          laws: [{ id: 'l1', kind: 'monotonic', expr: 'run(x + 1) >= run(x)' }],
+        },
+        { repoRoot: repo }
+      );
+      assert.equal(withSrc.ok, true);
+      assert.deepEqual(withSrc.resolved_sources, ['app.mjs']);
+    });
+  });
+
+  test('sealSigma and verifySigmaSeal enforce SHA-256 and HMAC-SHA256 integrity fail-closed', () => {
+    withTempDir((repo) => {
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      mkdirSync(join(repo, 'seed'), { recursive: true });
+      writeFileSync(join(repo, 'src', 'ledger.mjs'), 'console.log(0);\n');
+
+      const key = 'super-secret-repo-hmac-key-32bytes';
+      const sealed = sealSigma(SAMPLE_DSL, {
+        key,
+        keyId: 'repo-key-1',
+        provenance: 'owner-sealed',
+        repoRoot: repo,
+        sealedPreCode: 'deadbeef1234',
+      });
+      assert.equal(sealed.ok, true);
+      assert.equal(sealed.alg, 'hmac-sha256');
+      assert.equal(sealed.provenance, 'owner-sealed');
+      assert.deepEqual(sealed.resolved_sources, ['src/ledger.mjs']);
+      assert.equal(sealed.digest, hmacSigma(sealed.manifest.sigma, key));
+
+      // Valid verification
+      const okRes = verifySigmaSeal(sealed.manifest, { key, requireHmac: true, repoRoot: repo });
+      assert.equal(okRes.ok, true);
+      assert.equal(okRes.sigma_sha256, sealed.sigma_sha256);
+      assert.equal(okRes.sealed_pre_code, 'deadbeef1234');
+
+      // Wrong key fails closed
+      const wrongKey = verifySigmaSeal(sealed.manifest, { key: 'wrong-key', requireHmac: true, repoRoot: repo });
+      assert.equal(wrongKey.ok, false);
+      assert.equal(wrongKey.code, 'HMAC_MISMATCH');
+
+      // Missing key fails closed
+      const noKey = verifySigmaSeal(sealed.manifest, { repoRoot: repo });
+      assert.equal(noKey.ok, false);
+      assert.equal(noKey.code, 'HMAC_KEY_MISSING');
+
+      // Tampering with law expression fails closed
+      const tampered = structuredClone(sealed.manifest);
+      tampered.sigma.laws[0].expr = 'run(amount + 2) >= run(amount)';
+      const tamperRes = verifySigmaSeal(tampered, { key, repoRoot: repo });
+      assert.equal(tamperRes.ok, false);
+      assert.equal(tamperRes.code, 'SIGMA_HASH_MISMATCH');
+
+      // Plain SHA-256 seal is accepted when requireHmac=false, rejected when requireHmac=true
+      const shaOnly = sealSigma(SAMPLE_DSL, { provenance: 'agent-write-once', repoRoot: repo });
+      assert.equal(shaOnly.ok, true);
+      assert.equal(shaOnly.alg, 'sha256');
+      assert.equal(verifySigmaSeal(shaOnly.manifest, { repoRoot: repo }).ok, true);
+      const reqHmac = verifySigmaSeal(shaOnly.manifest, { requireHmac: true, repoRoot: repo });
+      assert.equal(reqHmac.ok, false);
+      assert.equal(reqHmac.code, 'HMAC_REQUIRED');
+    });
+
+    // stripStokesEnv strips key case-insensitively
+    const cleaned = stripStokesEnv({ PATH: '/bin', stokes_sigma_hmac_key: 'x', STOKES_SIGMA_HMAC_KEY: 'y', OK: '1' });
+    assert.deepEqual(cleaned, { PATH: '/bin', OK: '1' });
+
+    // canonicalizeJson rejects non-finite numbers and cycles
+    assert.throws(() => canonicalizeJson({ a: NaN }), { code: 'CANONICAL_NON_FINITE' });
+    const cyc = {};
+    cyc.self = cyc;
+    assert.throws(() => canonicalizeJson(cyc), { code: 'CANONICAL_CYCLE' });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 3. LF-Normalized codeDigest & WAL-Safe seed_dir Snapshotting
+// ---------------------------------------------------------------------------
+
+describe('LF-normalized codeDigest and WAL-safe ephemeral seed_dir snapshotting', () => {
+  test('computeCodeDigest produces identical digest for CRLF vs LF text files while preserving binary fidelity', () => {
+    withTempDir((base) => {
+      const dirLF = join(base, 'repo-lf');
+      const dirCRLF = join(base, 'repo-crlf');
+      mkdirSync(join(dirLF, 'src'), { recursive: true });
+      mkdirSync(join(dirCRLF, 'src'), { recursive: true });
+
+      const text = 'line1\nline2\nline3\n';
+      const bin = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x00, 0x01]);
+      writeFileSync(join(dirLF, 'src', 'a.mjs'), text, 'utf8');
+      writeFileSync(join(dirCRLF, 'src', 'a.mjs'), text.replace(/\n/g, '\r\n'), 'utf8');
+      writeFileSync(join(dirLF, 'asset.png'), bin);
+      writeFileSync(join(dirCRLF, 'asset.png'), bin);
+      // Ignored files must not alter codeDigest
+      writeFileSync(join(dirLF, 'ROADMAP.jsonl'), '{"id":"1"}\n');
+      mkdirSync(join(dirLF, '.git'), { recursive: true });
+      writeFileSync(join(dirLF, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+
+      const dLF = computeCodeDigest(dirLF);
+      const dCRLF = computeCodeDigest(dirCRLF);
+      assert.equal(dLF.digest, dCRLF.digest);
+      assert.equal(dLF.file_count, 2);
+
+      // Binary byte change (\r\n -> \n inside binary) MUST change digest!
+      writeFileSync(join(dirCRLF, 'asset.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0a, 0x00, 0x01]));
+      const dBinChanged = computeCodeDigest(dirCRLF);
+      assert.notEqual(dBinChanged.digest, dLF.digest);
+    });
+  });
+
+  test('snapshotSeedDir folds live uncommitted SQLite WAL frames safely without mutating source seed_dir', () => {
+    withTempDir((base) => {
+      const { DatabaseSync } = requireBuiltin('node:sqlite');
+      const seedSrc = join(base, 'seed');
+      const seedDst = join(base, 'ephemeral-seed');
+      mkdirSync(seedSrc, { recursive: true });
+
+      const srcDbPath = join(seedSrc, 'ledger.db');
+      const liveDb = new DatabaseSync(srcDbPath);
+      try {
+        liveDb.exec(
+          "PRAGMA journal_mode=WAL; CREATE TABLE accounts(id TEXT PRIMARY KEY, bal INTEGER); INSERT INTO accounts VALUES ('a', 100);"
+        );
+        // Uncheckpointed WAL transaction while liveDb remains open!
+        liveDb.exec("INSERT INTO accounts VALUES ('b', 250);");
+        writeFileSync(join(seedSrc, 'meta.json'), '{"version":1}\n', 'utf8');
+        assert.equal(existsSync(`${srcDbPath}-wal`), true, 'expected active -wal file while DB is open');
+
+        const snap = snapshotSeedDir(seedSrc, seedDst, { repoRoot: base });
+        assert.equal(snap.ok, true);
+        assert.deepEqual(snap.sqlite_files, ['ledger.db']);
+        assert.equal(existsSync(join(seedDst, 'ledger.db-wal')), false, 'ephemeral copy must not carry stale -wal');
+        assert.equal(existsSync(join(seedDst, 'ledger.db-shm')), false, 'ephemeral copy must not carry stale -shm');
+
+        // Verify ephemeral DB contains BOTH committed and WAL rows, and mutations do not touch source!
+        const dstDb = new DatabaseSync(join(seedDst, 'ledger.db'));
+        try {
+          const rows = dstDb.prepare('SELECT id, bal FROM accounts ORDER BY id').all();
+          assert.deepEqual(
+            rows.map((r) => ({ id: r.id, bal: r.bal })),
+            [
+              { id: 'a', bal: 100 },
+              { id: 'b', bal: 250 },
+            ]
+          );
+          dstDb.exec("UPDATE accounts SET bal = 9999 WHERE id = 'a';");
+        } finally {
+          dstDb.close();
+        }
+
+        // Source DB remains completely untouched!
+        const srcRows = liveDb.prepare('SELECT id, bal FROM accounts ORDER BY id').all();
+        assert.deepEqual(
+          srcRows.map((r) => ({ id: r.id, bal: r.bal })),
+          [
+            { id: 'a', bal: 100 },
+            { id: 'b', bal: 250 },
+          ]
+        );
+      } finally {
+        liveDb.close();
+      }
+    });
+  });
+
+  test('snapshotSeedDir rejects symlinks escaping seed_dir boundary', () => {
+    withTempDir((base) => {
+      const outside = join(base, 'secret.txt');
+      const seedSrc = join(base, 'repo', 'seed');
+      mkdirSync(seedSrc, { recursive: true });
+      writeFileSync(outside, 'top-secret');
+      let linked = false;
+      try {
+        symlinkSync(outside, join(seedSrc, 'escape.txt'));
+        linked = true;
+      } catch {
+        // Windows without Developer Mode may disallow file symlinks; test directory junction escape instead.
+        const outsideDir = join(base, 'outside-dir');
+        mkdirSync(outsideDir, { recursive: true });
+        writeFileSync(join(outsideDir, 's.txt'), 'secret');
+        symlinkSync(outsideDir, join(seedSrc, 'escape-dir'), process.platform === 'win32' ? 'junction' : 'dir');
+        linked = true;
+      }
+      assert.equal(linked, true);
+      assert.throws(() => snapshotSeedDir(seedSrc, join(base, 'out'), { repoRoot: join(base, 'repo') }), {
+        code: 'SYMLINK_ESCAPE',
+      });
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4. Copy-on-Write Polyglot Sandbox & Node Runtime Hook
+// ---------------------------------------------------------------------------
+
+describe('Copy-on-Write polyglot sandbox and Node runtime hook', () => {
+  test('isolates writes to CoW workspace, blocks host writes & network, scrubs HMAC key, and preserves junction realpaths', async () => {
+    await withTempDir(async (repo) => {
+      mkdirSync(join(repo, 'node_modules', 'demo-dep'), { recursive: true });
+      writeFileSync(
+        join(repo, 'node_modules', 'demo-dep', 'package.json'),
+        JSON.stringify({ name: 'demo-dep', type: 'module', main: 'index.mjs' })
+      );
+      writeFileSync(join(repo, 'node_modules', 'demo-dep', 'index.mjs'), 'export const MAGIC = 777;\n');
+      writeFileSync(join(repo, 'host-guard.txt'), 'original-host-content\n');
+
+      // Script tries: (1) reading linked junction dep, (2) writing inside sandbox, (3) writing host repo (must fail),
+      // (4) outbound fetch (must fail), (5) reading STOKES_SIGMA_HMAC_KEY (must be absent), (6) deterministic PRNG/clock.
+      writeFileSync(
+        join(repo, 'probe.mjs'),
+        `
+import fs from 'node:fs';
+import { MAGIC } from 'demo-dep';
+
+const hostTarget = process.env.TEST_HOST_TARGET;
+fs.writeFileSync('sandbox-artifact.txt', 'written-in-cow-' + MAGIC);
+
+let hostWriteCode = null;
+try {
+  fs.writeFileSync(hostTarget, 'PWNED');
+} catch (err) {
+  hostWriteCode = err.code || err.message;
+}
+
+let netCode = null;
+try {
+  await fetch('https://example.com/');
+} catch (err) {
+  netCode = err.code || err.message;
+}
+
+console.log(JSON.stringify({
+  magic: MAGIC,
+  hostWriteCode,
+  netCode,
+  hmacPresent: Object.keys(process.env).some((k) => k.toUpperCase() === 'STOKES_SIGMA_HMAC_KEY'),
+  rand: [Math.random(), Math.random()],
+  now: Date.now(),
+}));
+`.trimStart()
+      );
+
+      const sbx = createCowSandbox({
+        repoRoot: repo,
+        allowNet: false,
+        deterministicSeed: 123456,
+        fixedTimeMs: 1700000000000,
+      });
+      try {
+        assert.equal(sbx.junctionRealpaths.length >= 1, true, 'should record node_modules junction realpath');
+        const hostGuardPath = join(repo, 'host-guard.txt');
+        const run1 = await sbx.exec(['node', 'probe.mjs'], {
+          env: {
+            TEST_HOST_TARGET: hostGuardPath,
+            [STOKES_HMAC_ENV_KEY]: 'must-be-scrubbed',
+          },
+        });
+        assert.equal(run1.ok, true, `probe failed: ${run1.stderr}`);
+        const out1 = JSON.parse(run1.stdout.trim());
+        assert.equal(out1.magic, 777);
+        assert.ok(
+          out1.hostWriteCode === 'ERR_ACCESS_DENIED' || out1.hostWriteCode === 'ERR_STOKES_FS_WRITE_BLOCKED',
+          `expected host write block, got ${out1.hostWriteCode}`
+        );
+        assert.equal(out1.netCode, 'ERR_STOKES_NET_BLOCKED');
+        assert.equal(out1.hmacPresent, false);
+        assert.equal(out1.now, 1700000000000);
+        assert.equal(run1.hook_telemetry?.hook_active, true);
+        assert.equal(run1.hook_telemetry?.blocked_net.length >= 1, true);
+
+        // Host file untouched; sandbox diff sees only sandbox-artifact.txt
+        assert.equal(readFileSync(hostGuardPath, 'utf8'), 'original-host-content\n');
+        const diff = sbx.diffWorkspace();
+        assert.equal(diff.clean, false);
+        assert.deepEqual(diff.added, ['sandbox-artifact.txt']);
+
+        // Reset restores clean CoW workspace and deterministic run2 matches run1 PRNG exactly
+        sbx.reset();
+        assert.equal(sbx.diffWorkspace().clean, true);
+        const run2 = await sbx.exec(['node', 'probe.mjs'], { env: { TEST_HOST_TARGET: hostGuardPath } });
+        assert.equal(run2.ok, true);
+        const out2 = JSON.parse(run2.stdout.trim());
+        assert.deepEqual(out2.rand, out1.rand);
+      } finally {
+        sbx.dispose();
+      }
+      // Dispose must NOT delete the host repo's real node_modules!
+      assert.equal(existsSync(join(repo, 'node_modules', 'demo-dep', 'index.mjs')), true);
+    });
+  });
+
+  test('kills runaway child processes cleanly at timeoutMs', async () => {
+    await withTempDir(async (repo) => {
+      writeFileSync(join(repo, 'hang.mjs'), 'setTimeout(() => console.log("late"), 60000);\n');
+      const sbx = createCowSandbox({ repoRoot: repo });
+      try {
+        const res = await sbx.exec(['node', 'hang.mjs'], { timeoutMs: 350 });
+        assert.equal(res.ok, false);
+        assert.equal(res.timed_out, true);
+        assert.equal(res.exit_code, 124);
+      } finally {
+        sbx.dispose();
+      }
+    });
+  });
+
+  test('in-process runtime hook install/uninstall blocks unauthorized FS writes and network cleanly', () => {
+    withTempDir((allowed) => {
+      const outside = join(tmpdir(), `stokes-outside-${Date.now()}.txt`);
+      const handle = installRuntimeHook({
+        allowNet: false,
+        allowedWriteRoots: [allowed],
+        deterministicSeed: 99,
+        fixedTimeMs: 424242,
+      });
+      try {
+        assert.equal(Date.now(), 424242);
+        const r1 = Math.random();
+        assert.equal(typeof r1, 'number');
+        assert.throws(() => writeFileSync(outside, 'nope'), { code: 'ERR_STOKES_FS_WRITE_BLOCKED' });
+        assert.equal(handle.telemetry.blocked_fs.length, 1);
+      } finally {
+        handle.uninstall();
+        rmSync(outside, { force: true });
+      }
+      assert.notEqual(Date.now(), 424242);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. Closed-Loop Holonomy Checks
+// ---------------------------------------------------------------------------
+
+describe('Closed-loop holonomy verification engine', () => {
+  function setupLedgerRepo(repo, { leakOnWithdraw = false, noop = false } = {}) {
+    writeFileSync(join(repo, 'state.json'), JSON.stringify({ a: 100, b: 50, total: 150, log: [] }, null, 2) + '\n');
+    writeFileSync(
+      join(repo, 'ledger.mjs'),
+      `
+import fs from 'node:fs';
+const [op, arg1, arg2] = process.argv.slice(2);
+const state = JSON.parse(fs.readFileSync('state.json', 'utf8'));
+if (${noop}) {
+  // Intentional vacuous no-op stub
+} else if (op === 'deposit') {
+  const n = Number(arg1);
+  state.a += n;
+  state.total += n;
+} else if (op === 'withdraw') {
+  const n = Number(arg1) - (${leakOnWithdraw} ? 1 : 0);
+  state.a -= n;
+  state.total -= n;
+} else if (op === 'add_a') {
+  const n = Number(arg1);
+  state.a += n;
+  state.total += n;
+} else if (op === 'add_b') {
+  const n = Number(arg1);
+  state.b += n;
+  state.total += n;
+} else if (op === 'mul_a') {
+  const k = Number(arg1);
+  state.a *= k;
+  state.total = state.a + state.b;
+} else if (op === 'xfer') {
+  const n = Number(arg1);
+  if (arg2 === 'ab') { state.a -= n; state.b += n; }
+  else if (arg2 === 'ba') { state.b -= n; state.a += n; }
+  state.total = state.a + state.b;
+} else if (op === 'sort_log') {
+  state.log = [...new Set([...state.log, 'z', 'a'])].sort();
+} else if (op === 'push_log') {
+  state.log.push('tick');
+}
+fs.writeFileSync('state.json', JSON.stringify(state, null, 2) + '\\n');
+`.trimStart()
+    );
+  }
+
+  test('passes closed loop, commuting diamond, idempotence, and conservation in isolated CoW sandboxes', async () => {
+    await withTempDir(async (repo) => {
+      setupLedgerRepo(repo);
+      const baseSbx = createCowSandbox({ repoRoot: repo });
+      try {
+        const suite = await runHolonomySuite(
+          [
+            {
+              id: 'deposit-withdraw-loop',
+              kind: 'loop',
+              steps: ['node ledger.mjs deposit 40', 'node ledger.mjs withdraw 40'],
+              observe_file: 'state.json',
+              check_fs: true,
+            },
+            {
+              id: 'independent-credits-commute',
+              kind: 'diamond',
+              pathA: ['node ledger.mjs add_a 10', 'node ledger.mjs add_b 25'],
+              pathB: ['node ledger.mjs add_b 25', 'node ledger.mjs add_a 10'],
+              observe_file: 'state.json',
+              check_fs: true,
+            },
+            {
+              id: 'sort-idempotent',
+              kind: 'idempotent',
+              steps: ['node ledger.mjs sort_log'],
+              observe_file: 'state.json',
+              check_fs: true,
+            },
+            {
+              id: 'transfer-conserves-total',
+              kind: 'conserve',
+              observable: 'total',
+              steps: ['node ledger.mjs xfer 30 ab', 'node ledger.mjs xfer 10 ba'],
+              observe_file: 'state.json',
+              require_state_transition: true,
+            },
+          ],
+          { sandbox: baseSbx }
+        );
+
+        assert.equal(suite.ok, true, JSON.stringify(suite, null, 2));
+        assert.equal(suite.loops_checked, 4);
+        assert.equal(suite.passed, 4);
+        assert.equal(suite.failed, 0);
+        assert.match(suite.holonomy_digest, /^[0-9a-f]{64}$/);
+        assert.equal(suite.results[0].intermediate_displaced, true);
+        assert.equal(suite.results[0].defect, 0);
+        assert.equal(suite.results[3].state_transitioned, true);
+        // Host repo state.json never mutated!
+        assert.equal(JSON.parse(readFileSync(join(repo, 'state.json'), 'utf8')).a, 100);
+      } finally {
+        baseSbx.dispose();
+      }
+    });
+  });
+
+  test('catches holonomy leak, vacuous no-op loop, non-commuting diamond, non-idempotent op, and conservation violation', async () => {
+    // 1. Leaky closed loop -> HOLONOMY_DEFECT
+    await withTempDir(async (repo) => {
+      setupLedgerRepo(repo, { leakOnWithdraw: true });
+      const sbx = createCowSandbox({ repoRoot: repo });
+      try {
+        const res = await verifyHolonomyLoop(
+          {
+            id: 'leaky-loop',
+            kind: 'loop',
+            steps: ['node ledger.mjs deposit 40', 'node ledger.mjs withdraw 40'],
+            observe_file: 'state.json',
+          },
+          { sandbox: sbx }
+        );
+        assert.equal(res.ok, false);
+        assert.equal(res.code, 'HOLONOMY_DEFECT');
+        assert.equal(res.defect, 1);
+      } finally {
+        sbx.dispose();
+      }
+    });
+
+    // 2. Vacuous no-op loop -> VACUOUS_NOOP_LOOP
+    await withTempDir(async (repo) => {
+      setupLedgerRepo(repo, { noop: true });
+      const sbx = createCowSandbox({ repoRoot: repo });
+      try {
+        const res = await verifyHolonomyLoop(
+          {
+            id: 'noop-loop',
+            kind: 'loop',
+            steps: ['node ledger.mjs deposit 40', 'node ledger.mjs withdraw 40'],
+            observe_file: 'state.json',
+          },
+          { sandbox: sbx }
+        );
+        assert.equal(res.ok, false);
+        assert.equal(res.code, 'VACUOUS_NOOP_LOOP');
+        assert.equal(res.intermediate_displaced, false);
+      } finally {
+        sbx.dispose();
+      }
+    });
+
+    // 3. Non-commuting diamond, non-idempotent op, and leaky conservation
+    await withTempDir(async (repo) => {
+      setupLedgerRepo(repo);
+      const sbx = createCowSandbox({ repoRoot: repo });
+      try {
+        const nonCommute = await verifyHolonomyLoop(
+          {
+            id: 'non-commute',
+            kind: 'diamond',
+            pathA: ['node ledger.mjs add_a 10', 'node ledger.mjs mul_a 2'],
+            pathB: ['node ledger.mjs mul_a 2', 'node ledger.mjs add_a 10'],
+            observe_file: 'state.json',
+          },
+          { sandbox: sbx }
+        );
+        assert.equal(nonCommute.ok, false);
+        assert.equal(nonCommute.code, 'HOLONOMY_PATH_DIVERGENCE');
+        assert.equal(nonCommute.defect, 10);
+
+        const nonIdem = await verifyHolonomyLoop(
+          {
+            id: 'non-idem',
+            kind: 'idempotent',
+            steps: ['node ledger.mjs push_log'],
+            observe_file: 'state.json',
+          },
+          { sandbox: sbx }
+        );
+        assert.equal(nonIdem.ok, false);
+        assert.equal(nonIdem.code, 'HOLONOMY_NOT_IDEMPOTENT');
+
+        const badConserve = await verifyHolonomyLoop(
+          {
+            id: 'bad-conserve',
+            kind: 'conserve',
+            observable: 'total',
+            steps: ['node ledger.mjs add_a 25'],
+            observe_file: 'state.json',
+          },
+          { sandbox: sbx }
+        );
+        assert.equal(badConserve.ok, false);
+        assert.equal(badConserve.code, 'HOLONOMY_CONSERVATION_VIOLATION');
+        assert.equal(badConserve.defect, 25);
+      } finally {
+        sbx.dispose();
+      }
+    });
+
+    // 4. NaN observables and empty suite fail closed
+    const nanDefect = measureStateDefect({ x: 1 }, { x: Number.NaN });
+    assert.equal(nanDefect.ok, false);
+    assert.equal(nanDefect.code, 'NON_FINITE_OBSERVABLE');
+
+    const emptySuite = await runHolonomySuite([]);
+    assert.equal(emptySuite.ok, false);
+    assert.equal(emptySuite.code, 'VACUOUS_HOLONOMY_SUITE');
+  });
+});
