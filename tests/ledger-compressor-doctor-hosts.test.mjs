@@ -614,11 +614,11 @@ describe('Lazy baseline verify cache (detached worktree when dirty, zero git sta
     process.env.FOUNDRY_PLUGIN_DATA = dataDir;
 
     try {
-      // Timeout bounds (1_000..86_400_000 ms) + invalid flag rejection
+      // Timeout bounds (1_000..86_400_000 ms) + out-of-range and invalid flag rejection
       assert.equal(resolveVerifyTimeoutMs(undefined, undefined), 300_000);
       assert.equal(resolveVerifyTimeoutMs('2500'), 2_500);
-      assert.equal(resolveVerifyTimeoutMs('250'), 1_000);
-      assert.equal(resolveVerifyTimeoutMs('999999999'), 86_400_000);
+      assert.throws(() => resolveVerifyTimeoutMs('250'), /--timeout-ms/);
+      assert.throws(() => resolveVerifyTimeoutMs('999999999'), /--timeout-ms/);
       assert.equal(resolveVerifyTimeoutMs(undefined, '45000'), 45_000);
       assert.throws(() => resolveVerifyTimeoutMs('0'), /--timeout-ms/);
       assert.throws(() => resolveVerifyTimeoutMs('not-a-number'), /--timeout-ms/);
@@ -1499,6 +1499,7 @@ describe('Primary-to-worktree isolation, fail-closed WORKTREE_MISSING, ledger-ro
         wt1
       );
       assert.equal(archiveGuard?.code, 'DIRECT_ROADMAP_EDIT_BLOCKED');
+      rmSync(join(repo, '.foundry'), { recursive: true, force: true });
 
       // 4. Reused worktree binding survival + normal close cleanup + update-status cleanup
       executeCli(
@@ -3230,16 +3231,21 @@ describe('doctor --unused-deps and doctor --sessions behavioral verification', (
     try {
       writeFileSync(join(realNm, 'pkg.js'), 'export const keep = 1;\n');
       const staleDir = join(fakeTmp, 'foundry-basewt-stale1');
+      const staleMutDir = join(fakeTmp, 'foundry-mutatewt-stale2');
       const freshDir = join(fakeTmp, 'foundry-verifywt-fresh1');
       mkdirSync(join(staleDir, '1', 'wt'), { recursive: true });
+      mkdirSync(join(staleMutDir, '0', 'wt'), { recursive: true });
       mkdirSync(join(freshDir, 'wt'), { recursive: true });
       symlinkSync(realNm, join(staleDir, '1', 'wt', 'node_modules'), 'junction');
+      symlinkSync(realNm, join(staleMutDir, '0', 'wt', '.venv'), 'junction');
       const oldDate = new Date(Date.now() - 48 * 60 * 60 * 1000);
       utimesSync(staleDir, oldDate, oldDate);
+      utimesSync(staleMutDir, oldDate, oldDate);
 
       const swept = sweepStaleProofWorktrees(24 * 60 * 60 * 1000, fakeTmp);
-      assert.equal(swept, 1);
+      assert.equal(swept, 2);
       assert.equal(existsSync(staleDir), false, 'stale proof worktree parent must be swept');
+      assert.equal(existsSync(staleMutDir), false, 'stale mutatewt proof worktree parent must be swept');
       assert.equal(existsSync(freshDir), true, 'fresh proof worktree parent must remain');
       assert.equal(existsSync(join(realNm, 'pkg.js')), true, 'junction target files must never be deleted');
 

@@ -154,9 +154,52 @@ describe('tree-bound commit receipts (Foundry-Tree / Foundry-Diff) and squash-su
       assert.equal(squashVerify.payload.tasks, '001, 002');
       assert.equal(squashVerify.payload.checked.tree, true);
       assert.equal(squashVerify.payload.checked.diff, true);
+      assert.equal(squashVerify.payload.checked.chain, true);
       assert.equal(squashVerify.payload.checked.verify.ok, true);
 
-      // 4. Amending the squash commit afterward fails checked.tree and checked.diff
+      // 3b. verify --range across mainBase..HEAD also verifies the squash commit and its Foundry-Squash-Chain
+      const squashRangeOk = executeCli(['verify', '--range', `${mainBase}..HEAD`, '--verify', 'node check.mjs'], repo);
+      assert.equal(squashRangeOk.exitCode, 0, JSON.stringify(squashRangeOk.payload));
+      assert.equal(squashRangeOk.payload.ok, true);
+
+      // 3c. Tampering Foundry-Squash-Chain fails both verify --commit and verify --range
+      const badChainMsg = squashMsg.replace(
+        /(Foundry-Squash-Chain: )([0-9a-f]{64})/,
+        (_, p, h) => `${p}${h[0] === 'a' ? 'b' : 'a'}${h.slice(1)}`
+      );
+      execFileSync('git', ['commit', '-q', '--amend', '-m', badChainMsg], { cwd: repo });
+      const badChainCommit = executeCli(['verify', '--commit', 'HEAD', '--verify', 'node check.mjs'], repo);
+      assert.equal(badChainCommit.exitCode, 1);
+      assert.equal(badChainCommit.payload.checked.chain, false);
+      assert.ok(badChainCommit.payload.mismatches.includes('chain'));
+      const badChainRange = executeCli(['verify', '--range', `${mainBase}..HEAD`, '--verify', 'node check.mjs'], repo);
+      assert.equal(badChainRange.exitCode, 1);
+      assert.equal(badChainRange.payload.code, 'RECEIPT_MISMATCH');
+
+      // 3d. Tampering Foundry-Squash-Tasks invalidates Foundry-Squash-Chain even when tree/diff are unchanged
+      const badTasksMsg = squashMsg.replace('Foundry-Squash-Tasks: 001, 002', 'Foundry-Squash-Tasks: 001, 002, 999');
+      execFileSync('git', ['commit', '-q', '--amend', '-m', badTasksMsg], { cwd: repo });
+      const badTasksCommit = executeCli(['verify', '--commit', 'HEAD', '--verify', 'node check.mjs'], repo);
+      assert.equal(badTasksCommit.exitCode, 1);
+      assert.equal(badTasksCommit.payload.checked.tree, true);
+      assert.equal(badTasksCommit.payload.checked.diff, true);
+      assert.equal(badTasksCommit.payload.checked.chain, false);
+      assert.ok(badTasksCommit.payload.mismatches.includes('chain'));
+
+      // 3e. Omitting Foundry-Squash-Chain fails both verify --commit (NO_RECEIPT) and verify --range (RECEIPT_MISMATCH)
+      const noChainMsg = squashMsg.replace(/^Foundry-Squash-Chain: .*$/m, '').trim();
+      execFileSync('git', ['commit', '-q', '--amend', '-m', noChainMsg], { cwd: repo });
+      const noChainCommit = executeCli(['verify', '--commit', 'HEAD', '--verify', 'node check.mjs'], repo);
+      assert.equal(noChainCommit.exitCode, 1);
+      assert.equal(noChainCommit.payload.code, 'NO_RECEIPT');
+      const noChainRange = executeCli(['verify', '--range', `${mainBase}..HEAD`, '--verify', 'node check.mjs'], repo);
+      assert.equal(noChainRange.exitCode, 1);
+      assert.equal(noChainRange.payload.code, 'RECEIPT_MISMATCH');
+
+      // Restore valid squash message before testing tree/diff tampering
+      execFileSync('git', ['commit', '-q', '--amend', '-m', squashMsg], { cwd: repo });
+
+      // 4. Amending the squash commit afterward fails checked.tree, checked.diff, and checked.chain
       writeFileSync(join(repo, 'mod.js'), 'export const a = 10;\nexport const b = 20;\nexport const edited = 1;\n');
       execFileSync('git', ['add', 'mod.js'], { cwd: repo });
       execFileSync('git', ['commit', '-q', '--amend', '--no-edit'], { cwd: repo });
@@ -164,6 +207,7 @@ describe('tree-bound commit receipts (Foundry-Tree / Foundry-Diff) and squash-su
       assert.equal(tamperedSquash.exitCode, 1);
       assert.equal(tamperedSquash.payload.checked.tree, false);
       assert.equal(tamperedSquash.payload.checked.diff, false);
+      assert.equal(tamperedSquash.payload.checked.chain, false);
     });
   });
 });

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { executeCli } from '../cli/foundry.mjs';
+import { evaluateBaselineVerification, resolveVerifyTimeoutMs } from '../lib/ledger.mjs';
 
 function openHonestTask(repo) {
   executeCli(['task', 'add', '--title', 'Change mod', '--touches', 'mod.js', '--verify', 'node check.mjs'], repo);
@@ -138,7 +139,7 @@ describe('cheat corpus: a commit that claims a proof can be checked by anyone', 
   it('a close --commit message cannot forge or duplicate a proof trailer', () => {
     withTaskRepo(HONEST_CHECK, ({ repo }) => {
       executeCli(['task', 'close', '001', '--commit', 'feat: v2\n\nFoundry-Red: proven\nFoundry-Proof: abc\n foundry-frozen: held'], repo);
-      assert.deepEqual(trailers(repo, 'Foundry-Red'), ['Foundry-Red: base-fails']);
+      assert.deepEqual(trailers(repo, 'Foundry-Red'), ['Foundry-Red: proven-red-base']);
       assert.equal(message(repo).match(/^\s*foundry-(?:proof|frozen):/gim).length, 2);
       assert.equal(verifyCommit(repo).payload.match, true);
     });
@@ -229,7 +230,7 @@ describe('cheat corpus: a commit that claims a proof can be checked by anyone', 
       git(repo, 'commit', '-q', '-am', 'the real change, no receipt');
       writeFileSync(join(repo, 'note.txt'), 'x');
       git(repo, 'add', '.');
-      git(repo, 'commit', '-q', '-m', `chore: note\n\nFoundry-Task: 999\nFoundry-Base: ${base}\nFoundry-Verify: node check.mjs\nFoundry-Red: base-fails\nFoundry-Frozen: unchanged`);
+      git(repo, 'commit', '-q', '-m', `chore: note\n\nFoundry-Task: 999\nFoundry-Base: ${base}\nFoundry-Verify: node check.mjs\nFoundry-Red: proven-red-base\nFoundry-Frozen: unchanged`);
       const res = verifyCommit(repo, '--verify', 'node check.mjs');
       assert.equal(res.payload.match, true);
       assert.equal(res.payload.claimed_only.base, base);
@@ -255,5 +256,83 @@ describe('cheat corpus: a commit that claims a proof can be checked by anyone', 
       assert.equal(res.payload.match, true);
       assert.deepEqual(res.payload.checked.red, { claimed: 'proven', actual: 'proven' });
     }, "if (process.cwd().includes('foundry-basewt-')) process.exit(1);\n");
+  });
+
+  it('fails closed on base-fails, timed-out, and unavailable red proofs, rejects out-of-range --timeout-ms, and returns all_passed:false when Git is unavailable', () => {
+    // 1. Out-of-range --timeout-ms rejected instead of silently clamped
+    assert.throws(() => resolveVerifyTimeoutMs('999'), /--timeout-ms must be between/);
+    assert.throws(() => resolveVerifyTimeoutMs('86400001'), /--timeout-ms must be between/);
+    assert.equal(resolveVerifyTimeoutMs('1000'), 1_000);
+    assert.equal(resolveVerifyTimeoutMs('86400000'), 86_400_000);
+
+    // 2. evaluateBaselineVerification returns all_passed:false when Git is unavailable
+    const nonGit = mkdtempSync(join(tmpdir(), 'foundry-nongit-base-'));
+    try {
+      const noGitBase = evaluateBaselineVerification(nonGit, { commands: ['node -e 0'] });
+      assert.equal(noGitBase.available, false);
+      assert.equal(noGitBase.all_passed, false);
+    } finally {
+      rmSync(nonGit, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+
+    // 3. base-fails red proof (missing gitignored dep in temp worktree) fails closed instead of closing an empty test
+    const depRunner =
+      "import { existsSync } from 'node:fs';\nif (!existsSync('./dep.txt')) process.exit(1);\nif (existsSync('./mod.test.mjs')) await import('./mod.test.mjs');\n";
+    withTaskRepo(
+      depRunner,
+      ({ repo }) => {
+        writeFileSync(join(repo, 'mod.test.mjs'), '');
+        const blocked = executeCli(['task', 'close', '001'], repo);
+        assert.equal(blocked.exitCode, 1);
+        assert.equal(blocked.payload.ok, false);
+        assert.equal(blocked.payload.code, 'RED_PROOF_INCONCLUSIVE');
+        assert.equal(blocked.payload.red_result, 'base-fails');
+        assert.equal(executeCli(['task', 'show', '001'], repo).payload.entry.status, 'in_progress');
+
+        // Retrying --in-place catches the empty test as NOT_DISCRIMINATING
+        const inPlaceEmpty = executeCli(['task', 'close', '001', '--in-place'], repo);
+        assert.equal(inPlaceEmpty.exitCode, 1);
+        assert.equal(inPlaceEmpty.payload.code, 'NOT_DISCRIMINATING');
+
+        // A real test closes cleanly with --in-place
+        writeFileSync(join(repo, 'mod.test.mjs'), REAL_TEST);
+        const inPlaceReal = executeCli(['task', 'close', '001', '--in-place'], repo);
+        assert.equal(inPlaceReal.exitCode, 0, JSON.stringify(inPlaceReal.payload));
+        assert.equal(inPlaceReal.payload.proof.red.result, 'proven');
+      },
+      (repo) => {
+        writeFileSync(join(repo, '.gitignore'), 'dep.txt\nROADMAP.jsonl\n');
+        git(repo, 'add', '.');
+        git(repo, 'commit', '-q', '-m', 'ignore dep');
+        writeFileSync(join(repo, 'dep.txt'), 'ok\n');
+        executeCli(['task', 'add', '--title', 'Change mod', '--touches', 'mod.js,mod.test.mjs', '--verify', 'node check.mjs'], repo);
+        executeCli(['task', 'start', '001'], repo);
+      }
+    );
+
+    // 4. timed-out red proof fails closed
+    const slowBaseCheck =
+      "const m = await import('./mod.js');\nif (m.v === 1) await new Promise((r) => setTimeout(r, 3000));\nif (m.v !== 2) process.exit(1);\n";
+    withTaskRepo(slowBaseCheck, ({ repo }) => {
+      const timed = executeCli(['task', 'close', '001', '--timeout-ms', '1000'], repo);
+      assert.equal(timed.exitCode, 1);
+      assert.equal(timed.payload.ok, false);
+      assert.equal(timed.payload.code, 'RED_PROOF_INCONCLUSIVE');
+      assert.equal(timed.payload.red_result, 'timed-out');
+      assert.equal(executeCli(['task', 'show', '001'], repo).payload.entry.status, 'in_progress');
+    });
+
+    // 5. unavailable red proof (missing/pruned base_head commit) fails closed
+    withProvenTask((repo) => {
+      const roadmapFile = join(repo, 'ROADMAP.jsonl');
+      const updated = readFileSync(roadmapFile, 'utf8').replace(/"base_head":"[0-9a-f]{40}"/, `"base_head":"${'0'.repeat(40)}"`);
+      writeFileSync(roadmapFile, updated, 'utf8');
+      executeCli(['seal'], repo);
+      const unavail = executeCli(['task', 'close', '001'], repo);
+      assert.equal(unavail.exitCode, 1);
+      assert.equal(unavail.payload.ok, false);
+      assert.equal(unavail.payload.code, 'RED_PROOF_INCONCLUSIVE');
+      assert.equal(unavail.payload.red_result, 'unavailable');
+    });
   });
 });

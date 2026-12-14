@@ -285,7 +285,7 @@ describe('cheat corpus: acceptance that cannot tell the old code from the new ne
       writeFileSync(join(wt, 'mod.js'), 'export const v = 2;\n');
       const closed = executeCli(['task', 'close'], wt);
       assert.equal(closed.payload.status, 'completed');
-      assert.equal(closed.payload.proof.red.result, 'base-fails');
+      assert.equal(closed.payload.proof.red.result, 'proven-red-base');
     }, (repo) => executeCli(['task', 'add', '--title', 'Change mod', '--touches', 'mod.js', '--verify', 'node check.mjs'], repo));
   });
 
@@ -325,11 +325,11 @@ describe('cheat corpus: acceptance that cannot tell the old code from the new ne
     });
   });
 
-  it('control: a check that already failed before the task closes as base-fails', () => {
+  it('control: a check that already failed before the task closes as proven-red-base when control passes in the proof worktree', () => {
     withTaskRepo(HONEST_CHECK, ({ repo }) => {
       const closed = close(repo);
       assert.equal(closed.payload.status, 'completed');
-      assert.deepEqual(closed.payload.proof.red, { result: 'base-fails', overlaid: [] });
+      assert.deepEqual(closed.payload.proof.red, { result: 'proven-red-base', overlaid: [] });
     });
   });
 
@@ -360,14 +360,15 @@ describe('cheat corpus: acceptance that cannot tell the old code from the new ne
   });
 
   // A baseline cached from a run in the task tree (ignored dependencies present) says nothing about
-  // the temporary worktree, where the same check cannot run at all.
-  it('a baseline cached in place does not turn an unrunnable proof into proven', () => {
+  // the temporary worktree, where the same check cannot run at all — fail closed as RED_PROOF_INCONCLUSIVE.
+  it('a baseline cached in place does not turn an unrunnable proof into proven and fails closed', () => {
     const runner = "import { existsSync } from 'node:fs';\nif (!existsSync('./dep.txt')) process.exit(1);\nif (existsSync('./mod.test.mjs')) await import('./mod.test.mjs');\n";
     withTaskRepo(runner, ({ repo }) => {
       writeFileSync(join(repo, 'mod.test.mjs'), '');
       const closed = close(repo);
-      assert.equal(closed.payload.status, 'completed');
-      assert.equal(closed.payload.proof.red.result, 'base-fails');
+      assert.equal(closed.exitCode, 1);
+      assert.equal(closed.payload.code, 'RED_PROOF_INCONCLUSIVE');
+      assert.equal(closed.payload.red_result, 'base-fails');
     }, (repo) => {
       writeFileSync(join(repo, '.gitignore'), 'dep.txt\nROADMAP.jsonl\n');
       execFileSync('git', ['add', '.'], { cwd: repo });
@@ -389,13 +390,14 @@ describe('cheat corpus: acceptance that cannot tell the old code from the new ne
     });
   });
 
-  // A run cut off by the timeout shows nothing about the old code, so it must not read as proof.
-  it('a test that only hangs on the old code closes as timed-out, not proven', () => {
+  // A run cut off by the timeout shows nothing about the old code, so task close must fail closed.
+  it('a test that only hangs on the old code fails closed as RED_PROOF_INCONCLUSIVE (timed-out)', () => {
     withRunner(({ repo }) => {
       writeFileSync(join(repo, 'mod.test.mjs'), "const m = await import('./mod.js');\nif (m.v !== 2) await new Promise((r) => setTimeout(r, 6000));\n");
       const closed = executeCli(['task', 'close', '001', '--timeout-ms', '3000'], repo);
-      assert.equal(closed.payload.status, 'completed');
-      assert.deepEqual(closed.payload.proof.red, { result: 'timed-out', overlaid: ['mod.test.mjs'] });
+      assert.equal(closed.exitCode, 1);
+      assert.equal(closed.payload.code, 'RED_PROOF_INCONCLUSIVE');
+      assert.equal(closed.payload.red_result, 'timed-out');
     });
   });
 
@@ -484,7 +486,7 @@ describe('cheat corpus: the tests that existed before the task must still pass o
   });
 
   it('control: a file the task deleted is absent from the frozen run too', () => {
-    const runner = "import { existsSync } from 'node:fs';\nif (existsSync('./legacy.js')) process.exit(1);\nawait import('./mod.test.mjs');\n";
+    const runner = "import { existsSync } from 'node:fs';\nconst m = await import('./mod.js');\nif (m.v === 2 && existsSync('./legacy.js')) process.exit(1);\nawait import('./mod.test.mjs');\n";
     withTaskRepo(runner, ({ repo }) => {
       rmSync(join(repo, 'legacy.js'));
       writeFileSync(join(repo, 'mod.test.mjs'), `${LOOSE_TEST}if (m.v !== 2) process.exit(1);\n`);
@@ -503,7 +505,14 @@ describe('cheat corpus: the tests that existed before the task must still pass o
       const closed = close(repo, '--changed-behaviour', 'v is 2 by design');
       assert.equal(closed.payload.status, 'completed');
       assert.deepEqual(closed.payload.proof.frozen, { result: 'unavailable', reason: 'v is 2 by design', files: ['mod.test.mjs'] });
-    }, openWithOldTest(OLD_TEST, { '.gitignore': 'dep.txt\n' }));
+    }, (repo) => {
+      writeFileSync(join(repo, 'mod.test.mjs'), OLD_TEST);
+      writeFileSync(join(repo, '.gitignore'), 'dep.txt\n');
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'old test'], { cwd: repo });
+      executeCli(['task', 'add', '--title', 'Change mod', '--touches', 'mod.js,mod.test.mjs,.gitignore', '--verify', 'node check.mjs', '--no-red', 'fixture'], repo);
+      executeCli(['task', 'start', '001'], repo);
+    });
   });
 
   // An old test cut off by the timeout on the new code was not shown to fail: the receipt must not say changed.

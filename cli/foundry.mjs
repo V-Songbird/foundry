@@ -90,7 +90,7 @@ const COMMAND_HELP = {
       baseline: 'run verify[] on the base ref',
       refresh: 'with --baseline: ignore the cache',
       mutate: 'run diff micro-mutation proof against verify[]',
-      'in-place': 'with --baseline: swap working-tree files atomically at the canonical directory',
+      'in-place': 'with --baseline or --mutate: run atomically at the canonical directory',
       cmd: 'command(s) instead of verify[]',
       verify: 'same as --cmd',
       commit: 'check the receipt of this commit',
@@ -489,6 +489,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
         commands: mutCommands,
         timeoutMs,
         noRed: task?.no_red ?? null,
+        inPlace: Boolean(flags['in-place']),
       });
     }
     const baseOrLiveOk = baseline ? baseline.available && baseline.all_passed : code.ok && !scope.fires;

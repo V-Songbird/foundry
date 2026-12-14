@@ -1,11 +1,18 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { executeCli } from '../cli/foundry.mjs';
-import { collectFileMutants, parseUnifiedChangedLines, sampleMutantsDeterministically } from '../lib/mutator.mjs';
+import { sweepStaleProofWorktrees } from '../lib/host-adapter.mjs';
+import {
+  collectFileMutants,
+  evaluateDiffMutations,
+  formatMutationClaim,
+  parseUnifiedChangedLines,
+  sampleMutantsDeterministically,
+} from '../lib/mutator.mjs';
 
 function withTempRepo(fn) {
   const repo = mkdtempSync(join(tmpdir(), 'foundry-mut-'));
@@ -172,5 +179,202 @@ describe('diff-scoped deterministic micro-mutation engine (lib/mutator.mjs & --m
         commitVerify.payload.checked.mutation.actual
       );
     });
+  });
+
+  it('runs an unmutated control baseline in mutator worktrees and propagates --in-place cleanly', () => {
+    withTempRepo((repo) => {
+      writeFileSync(join(repo, '.gitignore'), 'ROADMAP.jsonl\nlocal.flag\n');
+      writeFileSync(
+        join(repo, 'check.mjs'),
+        "import { existsSync } from 'node:fs';\nif (!existsSync('./local.flag')) process.exit(1);\nawait import('./mod.test.mjs');\n"
+      );
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'require ignored local.flag'], { cwd: repo });
+      writeFileSync(join(repo, 'local.flag'), 'present\n');
+
+      executeCli(
+        ['task', 'add', '--title', 'Add w export', '--touches', 'mod.js,mod.test.mjs', '--verify', 'node check.mjs'],
+        repo
+      );
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'mod.js'), 'export const v = 1;\nexport const w = 2;\n');
+      writeFileSync(
+        join(repo, 'mod.test.mjs'),
+        "const m = await import('./mod.js');\nif (m.v !== 1 || m.w !== 2) process.exit(1);\n"
+      );
+
+      // Without --in-place, temp worktree lacks ignored local.flag -> unmutated control fails -> unavailable (NOT false score 1.0)
+      const wtMut = executeCli(['verify', '--mutate'], repo);
+      assert.equal(wtMut.payload.mutation.result, 'unavailable');
+      assert.equal(wtMut.payload.mutation.reason, 'control-failed');
+      assert.equal(wtMut.payload.mutation.score, null);
+      assert.equal(wtMut.payload.mutation.evaluated, 0);
+      assert.equal(wtMut.payload.mutation.hollow, false);
+      assert.equal(wtMut.payload.mutation.inconclusive, true);
+      assert.equal(formatMutationClaim(wtMut.payload.mutation), 'unavailable');
+
+      // With --in-place, runs in repo where local.flag exists -> control passes and kills mutant without leaving mod.js mutated
+      const inPlaceMut = executeCli(['verify', '--mutate', '--in-place'], repo);
+      assert.equal(inPlaceMut.exitCode, 0, JSON.stringify(inPlaceMut.payload));
+      assert.equal(inPlaceMut.payload.mutation.result, 'proven');
+      assert.ok(inPlaceMut.payload.mutation.killed >= 1);
+      assert.equal(inPlaceMut.payload.mutation.score, 1);
+      assert.equal(inPlaceMut.payload.mutation.inconclusive, false);
+      assert.equal(readFileSync(join(repo, 'mod.js'), 'utf8'), 'export const v = 1;\nexport const w = 2;\n');
+
+      // task close --mutate --in-place propagates --in-place into mutation proof and seals in_place: true
+      const closed = executeCli(['task', 'close', '001', '--mutate', '--in-place'], repo);
+      assert.equal(closed.exitCode, 0, JSON.stringify(closed.payload));
+      assert.equal(closed.payload.proof.in_place, true);
+      assert.equal(closed.payload.proof.mutation.result, 'proven');
+      assert.equal(closed.payload.proof.mutation.score, 1);
+    });
+  });
+
+  it('classifies all-timeout mutants without false hollow verdicts, excludes timeouts from score denominator, preserves caller timeoutMs, and parallelizes via runBatch', () => {
+    withTempRepo((repo) => {
+      writeFileSync(
+        join(repo, 'mod.js'),
+        [
+          'export const v = 1;',
+          'export function calc(a, b) {',
+          '  if (a >= b && a !== 0) return a + b;',
+          '  return false;',
+          '}',
+        ].join('\n') + '\n'
+      );
+
+      // 1. All mutants time out (after passing unmutated control) -> timed-out, hollow:false, inconclusive:true, preserves 90_000 timeoutMs
+      const seenBudgets = [];
+      let callCount = 0;
+      const allTimeout = evaluateDiffMutations(repo, {
+        baseRef: 'HEAD',
+        changedFiles: ['mod.js'],
+        commands: ['node check.mjs'],
+        timeoutMs: 90_000,
+        inPlace: true,
+        runStep: (_cmd, _cwd, budget) => {
+          seenBudgets.push(budget);
+          callCount++;
+          if (callCount === 1) return { ok: true, timed_out: false };
+          return { ok: false, timed_out: true };
+        },
+      });
+      assert.equal(allTimeout.result, 'timed-out');
+      assert.equal(allTimeout.hollow, false);
+      assert.equal(allTimeout.inconclusive, true);
+      assert.equal(allTimeout.score, null);
+      assert.ok(allTimeout.timed_out >= 3);
+      assert.equal(allTimeout.timed_out, allTimeout.evaluated);
+      assert.equal(formatMutationClaim(allTimeout), 'timed-out');
+      assert.ok(seenBudgets.every((b) => b === 90_000), `caller timeoutMs must not truncate to 30_000: ${seenBudgets}`);
+
+      // 2. Mixed killed + timed-out (0 survived) -> score denominator excludes timeouts (score = 1, proven)
+      let mixedIdx = 0;
+      const mixed = evaluateDiffMutations(repo, {
+        baseRef: 'HEAD',
+        changedFiles: ['mod.js'],
+        commands: ['node check.mjs'],
+        timeoutMs: 45_000,
+        inPlace: true,
+        runStep: () => {
+          mixedIdx++;
+          if (mixedIdx === 1) return { ok: true, timed_out: false }; // control
+          return mixedIdx % 2 === 0 ? { ok: false, timed_out: false } : { ok: false, timed_out: true };
+        },
+      });
+      assert.equal(mixed.result, 'proven');
+      assert.equal(mixed.hollow, false);
+      assert.equal(mixed.inconclusive, false);
+      assert.ok(mixed.killed >= 1);
+      assert.ok(mixed.timed_out >= 1);
+      assert.equal(mixed.survived, 0);
+      assert.equal(mixed.score, 1);
+      assert.equal(formatMutationClaim(mixed), `${mixed.killed}/${mixed.killed}`);
+
+      // 3. Parallel waves via runBatch + retry-alone on concurrent timeout (null)
+      const openedDirs = [];
+      const closedDirs = [];
+      const batchCalls = [];
+      let soloRetries = 0;
+      const parallel = evaluateDiffMutations(repo, {
+        baseRef: 'HEAD',
+        changedFiles: ['mod.js'],
+        commands: ['node check.mjs'],
+        timeoutMs: 45_000,
+        openWorktree: (_r, dir) => {
+          mkdirSync(dir, { recursive: true });
+          openedDirs.push(dir);
+        },
+        closeWorktree: (_r, dir) => {
+          closedDirs.push(dir);
+        },
+        runStep: () => {
+          // Control passes; solo retry for timed-out mutant kills it
+          if (openedDirs.length === 1 && batchCalls.length === 0) return { ok: true, timed_out: false };
+          soloRetries++;
+          return { ok: false, timed_out: false };
+        },
+        getJobLimit: () => 2,
+        runBatch: (specs, limit) => {
+          batchCalls.push({ count: specs.length, limit });
+          return Object.fromEntries(specs.map((s, idx) => [s.name, idx === 0 && batchCalls.length === 1 ? null : false]));
+        },
+      });
+      assert.equal(parallel.result, 'proven');
+      assert.equal(parallel.killed, parallel.evaluated);
+      assert.equal(parallel.timed_out, 0);
+      assert.equal(openedDirs.length, 2, 'should open at most workerCount worktrees and reuse them across waves');
+      assert.equal(closedDirs.length, 2);
+      assert.ok(batchCalls.length >= 2, 'mutants should run across parallel waves');
+      assert.equal(soloRetries, 1, 'a concurrent null timeout must retry once alone');
+
+      // 4. End-to-end CLI parallel proof-runner on multi-mutant file leaves zero stale worktrees
+      writeFileSync(
+        join(repo, 'mod.test.mjs'),
+        "const m = await import('./mod.js');\nif (m.v !== 1 || m.calc(3, 2) !== 5 || m.calc(1, 2) !== false || m.calc(0, 0) !== false) process.exit(1);\n"
+      );
+      const realParallel = executeCli(['verify', '--mutate', '--verify', 'node check.mjs'], repo);
+      assert.equal(realParallel.exitCode, 0, JSON.stringify(realParallel.payload));
+      assert.equal(realParallel.payload.mutation.result, 'proven');
+      assert.ok(realParallel.payload.mutation.evaluated >= 4);
+      assert.ok(realParallel.payload.mutation.killed >= 3);
+      assert.equal(execFileSync('git', ['worktree', 'list'], { cwd: repo, encoding: 'utf8' }).trim().split('\n').length, 1);
+    });
+  });
+
+  it('sweeps expired foundry-mutatewt-* directories and unlinks polyglot dependency junctions without touching targets', () => {
+    const fakeTmp = mkdtempSync(join(tmpdir(), 'foundry-mut-sweep-'));
+    const realVenv = mkdtempSync(join(tmpdir(), 'foundry-real-venv-'));
+    const realVendor = mkdtempSync(join(tmpdir(), 'foundry-real-vendor-'));
+    const realTarget = mkdtempSync(join(tmpdir(), 'foundry-real-target-'));
+    const realNuget = mkdtempSync(join(tmpdir(), 'foundry-real-nuget-'));
+    const realWsNm = mkdtempSync(join(tmpdir(), 'foundry-real-wsnm-'));
+    try {
+      for (const dir of [realVenv, realVendor, realTarget, realNuget, realWsNm]) {
+        writeFileSync(join(dir, 'sentinel.txt'), 'keep\n');
+      }
+      const staleMut = join(fakeTmp, 'foundry-mutatewt-old1');
+      mkdirSync(join(staleMut, '0', 'wt', 'apps', 'web'), { recursive: true });
+      mkdirSync(join(staleMut, '1', 'wt'), { recursive: true });
+      symlinkSync(realVenv, join(staleMut, '0', 'wt', '.venv'), 'junction');
+      symlinkSync(realVendor, join(staleMut, '0', 'wt', 'vendor'), 'junction');
+      symlinkSync(realTarget, join(staleMut, '0', 'wt', 'target'), 'junction');
+      symlinkSync(realWsNm, join(staleMut, '0', 'wt', 'apps', 'web', 'node_modules'), 'junction');
+      symlinkSync(realNuget, join(staleMut, '1', 'wt', 'packages'), 'junction');
+      const oldDate = new Date(Date.now() - 48 * 60 * 60 * 1000);
+      utimesSync(staleMut, oldDate, oldDate);
+
+      const swept = sweepStaleProofWorktrees(24 * 60 * 60 * 1000, fakeTmp);
+      assert.equal(swept, 1);
+      assert.equal(existsSync(staleMut), false, 'expired foundry-mutatewt-* must be removed');
+      for (const dir of [realVenv, realVendor, realTarget, realNuget, realWsNm]) {
+        assert.equal(existsSync(join(dir, 'sentinel.txt')), true, `junction target ${dir} must stay intact`);
+      }
+    } finally {
+      for (const dir of [fakeTmp, realVenv, realVendor, realTarget, realNuget, realWsNm]) {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      }
+    }
   });
 });
