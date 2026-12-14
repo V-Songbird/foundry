@@ -3,12 +3,13 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { AGENT_MARKERS, checkLiveScope, collectOverridesForAudit, liveCodeChecks, readOverrides, receiptRequired, recordOverride, revokeOverride, setReceiptRequired, untouchedPreexisting } from '../lib/code-checks.mjs';
+import { AGENT_MARKERS, checkLiveScope, collectOverridesForAudit, liveCodeChecks, readOverrides, readProjectCheckSettings, receiptRequired, recordOverride, revokeOverride, setReceiptRequired, untouchedPreexisting } from '../lib/code-checks.mjs';
 import { compressText } from '../lib/compressor.mjs';
 import { computeImpact, computeImpactMap, runDoctor } from '../lib/doctor.mjs';
 import { FOUNDRY_CLI, FOUNDRY_ROOT, foundryIdentity, resolveProjectRoot } from '../lib/host-adapter.mjs';
 import {
   codedError,
+  configureAcceptanceSeal,
   configureRepoSeal,
   evaluateBaselineVerification,
   evaluateTaskVerification,
@@ -20,6 +21,7 @@ import {
   resolveLedgerRoot,
   resolveTaskTargetRoot,
   resolveVerifyTimeoutMs,
+  runAdhocCommit,
   runDiffMutationProof,
   runTaskCommand,
   spawnShellBounded,
@@ -32,6 +34,8 @@ import {
   verifyCommitRange,
   verifyRepoSeal,
 } from '../lib/ledger.mjs';
+import { verifyAcceptanceOracleRed } from '../lib/proof.mjs';
+import { roadmapHasCorruptLines } from '../lib/roadmap-reader.mjs';
 
 const GLOBAL_FLAGS = {
   repo: 'repository root (default: from --cwd or the current folder)',
@@ -44,12 +48,30 @@ const ACCEPTED_ANYWHERE = new Set([...Object.keys(GLOBAL_FLAGS), 'payload', 'hel
 // One row per command: what --help prints and which flags the CLI accepts.
 const COMMAND_HELP = {
   task: { usage: 'task <subcommand> [flags]', about: 'Read and change the ROADMAP.jsonl ledger; task --help lists every subcommand.', flags: {} },
+  commit: {
+    usage: 'commit -m "<msg>" [--verify "<cmd>"] [--base <ref>] [--files <a,b>] [--mutate] [--in-place] [--strict] [--timeout-ms <ms>] [--changed-behaviour "<why>"] [--no-red "<why>"] [--dry-run]',
+    about: 'Ticketless verified commit without ROADMAP.jsonl; runs live code checks, verify[], and red/frozen proofs.',
+    flags: {
+      message: 'commit message (or -m "<msg>")',
+      verify: 'verification command(s) (default: .foundry.json default_verify)',
+      base: 'base ref to prove against (default: HEAD)',
+      files: 'limit staged and proven files, comma-separated',
+      mutate: 'also run diff micro-mutation proof (refuses hollow oracles)',
+      'in-place': 'run red, frozen, and mutation proofs atomically at the canonical directory',
+      strict: 'require mutation proof, zero waivers, zero overrides, and full edited-test coverage',
+      'timeout-ms': 'timeout per verify command',
+      'changed-behaviour': '"<why>": tests from base may now fail on purpose',
+      'no-red': '"<why>": declare no behaviour change (agent allowed on pure docs/assets only)',
+      'dry-run': 'run all checks and proofs and emit receipt preview without committing',
+    },
+  },
   allow: {
-    usage: 'allow <check> --why "<reason>" [--file <rel>] [--once] [--permanent] | allow --list | allow --revoke <check>',
+    usage: 'allow <check> --why "<reason>" [--file <rel>] [--task <id>] [--once] [--permanent] | allow --list | allow --revoke <check>',
     about: 'Record, list or revoke a guard override. Human-only except --list.',
     flags: {
       why: 'reason (required to record)',
       file: 'limit the override to one file or glob',
+      task: 'limit the override to the planned_touches snapshot of this task id (KF9)',
       once: 'consumed by its first use',
       permanent: 'not tied to the active task',
       list: 'list active overrides',
@@ -59,12 +81,17 @@ const COMMAND_HELP = {
   },
   'require-receipt': { usage: 'require-receipt [on|off]', about: 'Read the require-receipt switch; on|off is human-only.', flags: {} },
   seal: {
-    usage: 'seal [<globs...>] [--list] [--check] [--clear]',
-    about: 'Seal control-plane files and golden-fixture globs, or check seal integrity. Human-only except --list and --check.',
+    usage: 'seal [<globs...>] [--accept <test-file>] [--verify "<cmd>"] [--base <ref>] [--timeout-ms <ms>] [--in-place] [--list] [--check] [--clear]',
+    about: 'Seal control-plane files, golden-fixture globs, or owner acceptance oracles, or check seal integrity. Human-only except --list and --check.',
     flags: {
       globs: 'fixture or snapshot globs, comma-separated (or positional)',
-      list: 'list configured fixture globs and active task seal summary',
-      check: 'verify sealed control-plane and fixture hashes now',
+      accept: 'seal an owner-authored acceptance test after verifying it fails on base_head (KF11)',
+      verify: 'with --accept: command(s) to prove the acceptance test fails on base_head',
+      base: 'with --accept: base ref to prove against (default: active task base_head or HEAD)',
+      'timeout-ms': 'with --accept: timeout per command',
+      'in-place': 'with --accept: run the base_head red check atomically in place',
+      list: 'list configured fixture globs, acceptance oracles, and active task seal summary',
+      check: 'verify sealed control-plane, acceptance-oracle, and fixture hashes now',
       clear: 'clear configured seal state',
     },
   },
@@ -150,6 +177,9 @@ const BOOLEAN_FLAGS = new Set([
   'in-place',
   'attest-squash',
   'worktree',
+  'start',
+  'strict',
+  'dry-run',
   'help',
   'h',
 ]);
@@ -157,7 +187,7 @@ const BOOLEAN_FLAGS = new Set([
 // Text flags: the next token is the value even when it starts with -- (a note may read "--help").
 const VALUE_FLAGS = new Set(['title', 'summary', 'notes', 'note', 'why', 'verify', 'cmd']);
 // Repeating these adds to the list; the value stays a string so every consumer reads it as before.
-const LIST_JOIN = { touches: ',', add: ',', depends: ',', files: ',', verify: ' && ', cmd: ' && ' };
+const LIST_JOIN = { touches: ',', add: ',', depends: ',', files: ',', accept: ',', verify: ' && ', cmd: ' && ' };
 const isHelpToken = (arg) => arg === '--help' || arg === '-h' || arg === '--h';
 // A text flag followed by another flag the CLI knows (--summary --notes) is left bare; --help there is text.
 let flagNames;
@@ -214,6 +244,19 @@ export function parseCliArgs(argv) {
     }
     if (arg === '-h') {
       flags.help = true;
+      continue;
+    }
+    if (arg === '-m') {
+      const next = argv[i + 1];
+      if (next !== undefined && next !== '--' && !isHelpToken(next)) {
+        set('message', argv[++i]);
+      } else {
+        flags.message = true;
+      }
+      continue;
+    }
+    if (arg.startsWith('-m=')) {
+      set('message', arg.slice(3));
       continue;
     }
     flags._.push(arg);
@@ -279,7 +322,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
         ok: true,
         name: 'foundry',
         version: pkgVersion,
-        commands: ['task', 'allow', 'require-receipt', 'seal', 'doctor', 'verify', 'impact', 'run'],
+        commands: ['task', 'commit', 'allow', 'require-receipt', 'seal', 'doctor', 'verify', 'impact', 'run'],
         help: Object.fromEntries(Object.entries(COMMAND_HELP).map(([name, row]) => [name, { ...row, usage: `foundry ${row.usage}` }])),
         global_flags: GLOBAL_FLAGS,
       },
@@ -317,6 +360,55 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
     return { exitCode: payload.ok === false ? 1 : 0, payload };
   }
 
+  if (cmd === 'commit') {
+    if (roadmapHasCorruptLines(root)) {
+      return {
+        exitCode: 1,
+        payload: {
+          ok: false,
+          code: 'CORRUPT_ROADMAP_LEDGER',
+          error: 'Blocked foundry commit: ROADMAP.jsonl contains unparseable JSON lines that could hide an open task.',
+          fix: 'Run foundry task check to locate the corrupt line in ROADMAP.jsonl and ask the owner to repair it before committing.',
+        },
+      };
+    }
+    const active = openTask(root);
+    if (active) {
+      return {
+        exitCode: 1,
+        payload: {
+          ok: false,
+          code: 'TASK_OPEN_USE_CLOSE',
+          id: active.id,
+          error: `Task ${active.id} is open in ROADMAP.jsonl; use foundry task close --commit instead of foundry commit so task scope and ledger state stay intact.`,
+          fix: `Run foundry task close ${active.id} --commit "<msg>" (or foundry task checkpoint --commit "<msg>" for an unverified mid-task commit).`,
+        },
+      };
+    }
+    if (flags['no-red'] !== undefined && (flags['no-red'] === true || !String(flags['no-red']).trim())) {
+      throw new UsageError('foundry commit --no-red requires a reason: --no-red "<why>"');
+    }
+    if (flags['changed-behaviour'] !== undefined && (flags['changed-behaviour'] === true || !String(flags['changed-behaviour']).trim())) {
+      throw new UsageError('foundry commit --changed-behaviour requires a reason: --changed-behaviour "<why>"');
+    }
+    const started = Date.now();
+    const payload = runAdhocCommit(root, {
+      message: typeof flags.message === 'string' ? flags.message : (rest[0] ?? ''),
+      verify: typeof flags.verify === 'string' ? flags.verify : null,
+      base: typeof flags.base === 'string' && flags.base.trim() ? flags.base.trim() : 'HEAD',
+      files: typeof flags.files === 'string' ? flags.files : null,
+      mutate: Boolean(flags.mutate),
+      inPlace: Boolean(flags['in-place']),
+      strict: Boolean(flags.strict),
+      timeoutMs: resolveVerifyTimeoutMs(flags['timeout-ms']),
+      changedBehaviour: typeof flags['changed-behaviour'] === 'string' ? flags['changed-behaviour'].trim() : '',
+      noRed: typeof flags['no-red'] === 'string' ? flags['no-red'].trim() : null,
+      dryRun: Boolean(flags['dry-run']),
+    });
+    payload.duration_ms = Date.now() - started;
+    return { exitCode: payload.ok ? 0 : 1, payload };
+  }
+
   if (cmd === 'allow') {
     if (flags.list) {
       return {
@@ -338,18 +430,41 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
       return { exitCode: 0, payload: { ok: true, ...revoked } };
     }
     if (!check) {
-      throw new UsageError('foundry allow requires <check> --why "<reason>" [--file <rel>] [--once] [--permanent] (or --list | --revoke)');
+      throw new UsageError('foundry allow requires <check> --why "<reason>" [--file <rel>] [--task <id>] [--once] [--permanent] (or --list | --revoke)');
     }
     if (!flags.why || typeof flags.why !== 'string') {
       throw new UsageError('foundry allow requires --why "<reason>"');
     }
-    const active = openTask(root);
+    if (flags.task !== undefined && (flags.task === true || !String(flags.task).trim())) {
+      throw new UsageError('foundry allow --task requires a task id: --task <id>');
+    }
+    if (flags.task && flags.permanent) {
+      throw new UsageError('foundry allow cannot combine --task with --permanent');
+    }
+    let taskId = null;
+    let scopeFiles = null;
+    if (typeof flags.task === 'string' && flags.task.trim()) {
+      const targetId = flags.task.trim();
+      const entry = readEntries(resolveLedgerRoot(root)).find((e) => String(e.id) === targetId);
+      if (!entry) throw codedError('ENTRY_NOT_FOUND', `Entry ${targetId} not found in ROADMAP.jsonl`, { id: targetId });
+      scopeFiles = (entry.planned_touches ?? entry.scope ?? [])
+        .map((p) => String(p || '').trim().replace(/\\/g, '/').replace(/^\.\//, ''))
+        .filter(Boolean);
+      if (!scopeFiles.length) {
+        throw new UsageError(`Task ${targetId} has empty planned_touches; cannot create a task-scoped override`);
+      }
+      taskId = targetId;
+    } else {
+      const active = openTask(root);
+      taskId = flags.permanent ? null : (active?.id ?? null);
+    }
     const override = recordOverride({
       check,
       why: flags.why,
       repo: root,
       file: normalizeOverrideFile(flags.file, root, effectiveCwd),
-      taskId: flags.permanent ? null : (active?.id ?? null),
+      taskId,
+      scopeFiles,
       once: Boolean(flags.once),
       permanent: Boolean(flags.permanent),
     });
@@ -373,6 +488,56 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
     }
     if (flags.clear) {
       return { exitCode: 0, payload: configureRepoSeal(root, { clear: true }) };
+    }
+    if (flags.accept !== undefined) {
+      if (flags.accept === true || !String(flags.accept).trim()) {
+        throw new UsageError('foundry seal --accept requires <test-file>: --accept <path>');
+      }
+      const acceptFiles = String(flags.accept)
+        .split(',')
+        .map((f) => normalizeOverrideFile(f, root, effectiveCwd))
+        .filter(Boolean);
+      if (!acceptFiles.length) {
+        throw new UsageError('foundry seal --accept requires at least one valid test file path inside the repository');
+      }
+      for (const rel of acceptFiles) {
+        if (!existsSync(join(root, rel))) {
+          return {
+            exitCode: 1,
+            payload: {
+              ok: false,
+              code: 'ACCEPTANCE_FILE_MISSING',
+              file: rel,
+              error: `Acceptance oracle file does not exist: ${rel}`,
+            },
+          };
+        }
+      }
+      const active = openTask(root);
+      const baseRef = typeof flags.base === 'string' && flags.base.trim() ? flags.base.trim() : (active?.base_head || 'HEAD');
+      const settings = readProjectCheckSettings(root);
+      const steps = splitVerifySteps(
+        typeof flags.verify === 'string' ? flags.verify : (active?.verify?.length ? active.verify : (settings?.default_verify ?? []))
+      );
+      if (!steps.length) {
+        throw new UsageError('foundry seal --accept requires an active task with verify[] or --verify "<cmd>"');
+      }
+      const redCheck = verifyAcceptanceOracleRed(root, {
+        files: acceptFiles,
+        baseRef,
+        commands: steps,
+        timeoutMs: resolveVerifyTimeoutMs(flags['timeout-ms']),
+        inPlace: Boolean(flags['in-place']),
+      });
+      if (!redCheck.ok) {
+        return { exitCode: 1, payload: redCheck };
+      }
+      const sealed = configureAcceptanceSeal(root, {
+        files: acceptFiles,
+        taskId: active?.id ?? null,
+        baseHead: redCheck.base_head,
+      });
+      return { exitCode: 0, payload: sealed };
     }
     const globs = [
       ...(typeof flags.globs === 'string' ? flags.globs.split(',') : []),
@@ -583,7 +748,7 @@ export function executeCli(argv, defaultCwd = process.cwd()) {
     return { exitCode, rawOutput, payload: null };
   }
 
-  throw new UsageError(`Unknown command '${cmd}'. Expected task|allow|require-receipt|seal|doctor|verify|impact|run.`);
+  throw new UsageError(`Unknown command '${cmd}'. Expected task|commit|allow|require-receipt|seal|doctor|verify|impact|run.`);
 }
 
 // Each host sets an agent marker in the shells its agent runs, not in the owner's terminal. The harness

@@ -1,0 +1,317 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { executeCli } from '../cli/foundry.mjs';
+import { AGENT_MARKERS, checkPreCommitGate, setReceiptRequired } from '../lib/code-checks.mjs';
+import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
+import { captureInPlaceSnapshots, evaluateBaselineVerification, proveChange, readBaselineCache } from '../lib/proof.mjs';
+import { runAdhocCommit, verifyCommit, verifyCommitRange } from '../lib/receipt.mjs';
+
+const CLI_PATH = join(FOUNDRY_ROOT, 'cli', 'foundry.mjs');
+const PROOF_URL = pathToFileURL(join(FOUNDRY_ROOT, 'lib', 'proof.mjs')).href;
+const RECEIPT_URL = pathToFileURL(join(FOUNDRY_ROOT, 'lib', 'receipt.mjs')).href;
+
+const FORBID_LEDGER_HOOK =
+  'data:text/javascript,' +
+  encodeURIComponent(
+    "import mod from 'node:module';" +
+      "if (typeof mod.registerHooks !== 'function') { process.stderr.write('REGISTER_HOOKS_UNAVAILABLE\\n'); process.exit(2); }" +
+      'mod.registerHooks({ resolve(spec, ctx, next) {' +
+      "  const parent = String(ctx?.parentURL || '');" +
+      "  if (spec.includes('ledger.mjs')) { process.stderr.write('FORBIDDEN_IMPORT:' + spec + '\\n'); throw new Error('FORBIDDEN_IMPORT:' + spec); }" +
+      "  if (spec.includes('roadmap-reader.mjs') && (parent.endsWith('/proof.mjs') || parent.endsWith('/receipt.mjs'))) { process.stderr.write('FORBIDDEN_DIRECT_ROADMAP:' + spec + '\\n'); throw new Error('FORBIDDEN_DIRECT_ROADMAP:' + spec); }" +
+      '  return next(spec, ctx);' +
+      '} });'
+  );
+
+function ownerEnv(dataDir) {
+  const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+  for (const key of AGENT_MARKERS) delete env[key];
+  return env;
+}
+
+function withTicketlessRepo(fn) {
+  const repo = mkdtempSync(join(tmpdir(), 'foundry-adhoc-'));
+  const dataDir = mkdtempSync(join(tmpdir(), 'foundry-adhoc-data-'));
+  const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+  const savedMarkers = {};
+  for (const key of AGENT_MARKERS) {
+    savedMarkers[key] = process.env[key];
+    delete process.env[key];
+  }
+  process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+  try {
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    execFileSync('git', ['config', 'user.name', 'Foundry Test'], { cwd: repo });
+    writeFileSync(join(repo, 'mod.js'), 'export const calc = (x) => x + 1;\n');
+    writeFileSync(
+      join(repo, 'check.mjs'),
+      "import { existsSync } from 'node:fs';\nimport { calc } from './mod.js';\nif (calc(1) !== 2) process.exit(1);\nif (existsSync('./mod.test.mjs')) await import('./mod.test.mjs');\n"
+    );
+    writeFileSync(join(repo, 'README.md'), '# Demo\n');
+    execFileSync('git', ['add', '.'], { cwd: repo });
+    execFileSync('git', ['commit', '-q', '-m', 'initial'], { cwd: repo });
+    return fn(repo, dataDir);
+  } finally {
+    if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+    else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+    for (const [k, v] of Object.entries(savedMarkers)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    for (const dir of [repo, dataDir]) {
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 15, retryDelay: 200 });
+      } catch {
+        /* best-effort temp cleanup on Windows */
+      }
+    }
+  }
+}
+
+const git = (repo, ...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+
+describe('lib/proof.mjs and lib/receipt.mjs isolation & ticketless foundry commit', () => {
+  it('loads lib/proof.mjs and lib/receipt.mjs with zero dependency on lib/ledger.mjs or direct roadmap-reader.mjs', () => {
+    const res = spawnSync(
+      process.execPath,
+      [
+        '--import',
+        FORBID_LEDGER_HOOK,
+        '-e',
+        `const p = await import(${JSON.stringify(PROOF_URL)}); const r = await import(${JSON.stringify(RECEIPT_URL)}); console.log(JSON.stringify({ proof: typeof p.proveChange, receipt: typeof r.runAdhocCommit, verify: typeof r.verifyCommit }));`,
+      ],
+      { encoding: 'utf8' }
+    );
+    assert.equal(res.status, 0, res.stderr);
+    assert.deepEqual(JSON.parse(res.stdout.trim()), { proof: 'function', receipt: 'function', verify: 'function' });
+  });
+
+  it('commits without ROADMAP.jsonl using -m and --verify, writes verifiable trailers, and supports verify --range', () => {
+    withTicketlessRepo((repo) => {
+      assert.equal(existsSync(join(repo, 'ROADMAP.jsonl')), false);
+      const base = git(repo, 'rev-parse', 'HEAD');
+
+      writeFileSync(join(repo, 'mod.js'), 'export const calc = (x) => x + 1;\nexport const mul = (a, b) => a * b;\n');
+      writeFileSync(
+        join(repo, 'mod.test.mjs'),
+        "import { mul } from './mod.js';\nif (mul(3, 4) !== 12) process.exit(1);\n"
+      );
+
+      // Dry-run emits preview without committing
+      const dry = executeCli(['commit', '-m', 'feat: add mul', '--verify', 'node check.mjs', '--dry-run'], repo);
+      assert.equal(dry.exitCode, 0, JSON.stringify(dry.payload));
+      assert.equal(dry.payload.dry_run, true);
+      assert.equal(dry.payload.committed, false);
+      assert.equal(git(repo, 'rev-parse', 'HEAD'), base);
+      assert.ok(dry.payload.trailers.includes('Foundry-Task: adhoc'));
+      assert.ok(dry.payload.trailers.includes('Foundry-Red: proven'));
+
+      // Real ticketless commit
+      const res = executeCli(['commit', '-m', 'feat: add mul', '--verify', 'node check.mjs'], repo);
+      assert.equal(res.exitCode, 0, JSON.stringify(res.payload));
+      assert.equal(res.payload.committed, true);
+      assert.equal(existsSync(join(repo, 'ROADMAP.jsonl')), false, 'foundry commit must not create ROADMAP.jsonl');
+
+      const msg = git(repo, 'log', '-1', '--format=%B');
+      assert.match(msg, /^Foundry-Task: adhoc$/m);
+      assert.match(msg, new RegExp(`^Foundry-Base: ${base}$`, 'm'));
+      assert.match(msg, /^Foundry-Red: proven$/m);
+      assert.match(msg, /^Foundry-Tree: [0-9a-f]{40}$/m);
+      assert.match(msg, /^Foundry-Diff: [0-9a-f]{64}$/m);
+
+      // Standalone verifyCommit from lib/receipt.mjs (no ledger) matches
+      const verified = verifyCommit(repo, { commit: 'HEAD', commands: 'node check.mjs' });
+      assert.equal(verified.ok, true, JSON.stringify(verified));
+      assert.equal(verified.match, true);
+      assert.equal(verified.commands_from, 'caller');
+      assert.equal(verified.checked.tree, true);
+      assert.equal(verified.checked.diff, true);
+
+      // Standalone verifyCommitRange covers the adhoc commit cleanly
+      const range = verifyCommitRange(repo, { range: `${base}..HEAD`, commands: 'node check.mjs', attestSquash: true });
+      assert.equal(range.ok, true, JSON.stringify(range));
+      assert.equal(range.chain_continuous, true);
+      assert.ok(Array.isArray(range.squash_trailers) && range.squash_trailers.some((l) => l.startsWith('Foundry-Squash-Chain:')));
+    });
+  });
+
+  it('uses .foundry.json default_verify when --verify is omitted, stages only --files, and fails with NO_ACCEPTANCE if neither exists', () => {
+    withTicketlessRepo((repo) => {
+      writeFileSync(join(repo, 'mod.js'), 'export const calc = (x) => x + 1;\nexport const add2 = (x) => x + 2;\n');
+      writeFileSync(join(repo, 'mod.test.mjs'), "import { add2 } from './mod.js';\nif (add2(2) !== 4) process.exit(1);\n");
+      writeFileSync(join(repo, 'unrelated.txt'), 'leave me unstaged\n');
+
+      // Missing --verify and no default_verify -> NO_ACCEPTANCE
+      const noVerify = executeCli(['commit', '-m', 'feat: add2'], repo);
+      assert.equal(noVerify.exitCode, 1);
+      assert.equal(noVerify.payload.code, 'NO_ACCEPTANCE');
+
+      // Configure default_verify in .foundry.json
+      writeFileSync(join(repo, '.foundry.json'), JSON.stringify({ default_verify: 'node check.mjs' }));
+      execFileSync('git', ['add', '.foundry.json'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'chore: set default_verify'], { cwd: repo });
+
+      const committed = executeCli(['commit', '-m', 'feat: add2', '--files', 'mod.js,mod.test.mjs'], repo);
+      assert.equal(committed.exitCode, 0, JSON.stringify(committed.payload));
+      assert.deepEqual(committed.payload.commit.files.sort(), ['mod.js', 'mod.test.mjs']);
+      assert.match(git(repo, 'status', '--short'), /\?\? unrelated\.txt/);
+    });
+  });
+
+  it('blocks foundry commit when a ROADMAP.jsonl task is open (TASK_OPEN_USE_CLOSE) and updates RECEIPT_REQUIRED guidance', () => {
+    withTicketlessRepo((repo) => {
+      setReceiptRequired(repo, true);
+      const receiptGate = checkPreCommitGate({
+        call: { tool: 'Bash', cwd: repo, input: { command: 'git commit -m raw' } },
+        root: repo,
+        task: null,
+      });
+      assert.equal(receiptGate?.code, 'RECEIPT_REQUIRED');
+      assert.match(receiptGate?.fix ?? '', /foundry commit -m/);
+
+      // Open a ROADMAP task -> foundry commit must refuse with TASK_OPEN_USE_CLOSE
+      executeCli(['task', 'add', '--title', 'Scoped task', '--touches', 'mod.js,mod.test.mjs', '--verify', 'node check.mjs', '--start'], repo);
+      const headBefore = git(repo, 'rev-parse', 'HEAD');
+      writeFileSync(join(repo, 'mod.js'), 'export const calc = (x) => x + 1;\nexport const z = 9;\n');
+      writeFileSync(join(repo, 'mod.test.mjs'), "import { z } from './mod.js';\nif (z !== 9) process.exit(1);\n");
+
+      const blocked = executeCli(['commit', '-m', 'bypass attempt', '--verify', 'node check.mjs'], repo);
+      assert.equal(blocked.exitCode, 1);
+      assert.equal(blocked.payload.code, 'TASK_OPEN_USE_CLOSE');
+      assert.equal(blocked.payload.id, '001');
+      assert.equal(git(repo, 'rev-parse', 'HEAD'), headBefore);
+    });
+  });
+
+  it('enforces HUMAN_ONLY_WAIVER for agent --no-red on executable diffs while allowing pure docs/assets and owner waivers', () => {
+    withTicketlessRepo((repo, dataDir) => {
+      const agentEnv = { ...ownerEnv(dataDir), CLAUDECODE: '1' };
+
+      // 1. Agent --no-red on executable code diff -> HUMAN_ONLY_WAIVER
+      writeFileSync(join(repo, 'mod.js'), 'export const calc = (x) => x + 1;\n// touched code\n');
+      const agentCode = spawnSync(
+        process.execPath,
+        [CLI_PATH, 'commit', '-m', 'refactor: touch mod', '--verify', 'node check.mjs', '--no-red', 'refactor only'],
+        { cwd: repo, env: agentEnv, encoding: 'utf8' }
+      );
+      assert.equal(agentCode.status, 1);
+      const agentCodeJson = JSON.parse(agentCode.stdout);
+      assert.equal(agentCodeJson.code, 'HUMAN_ONLY_WAIVER');
+      assert.deepEqual(agentCodeJson.executable_files, ['mod.js']);
+
+      // 2. Owner terminal --no-red on executable diff -> allowed
+      const ownerCode = spawnSync(
+        process.execPath,
+        [CLI_PATH, 'commit', '-m', 'refactor: owner touch mod', '--verify', 'node check.mjs', '--no-red', 'owner refactor'],
+        { cwd: repo, env: ownerEnv(dataDir), encoding: 'utf8' }
+      );
+      assert.equal(ownerCode.status, 0, ownerCode.stdout + ownerCode.stderr);
+      assert.equal(JSON.parse(ownerCode.stdout).committed, true);
+
+      // 3. Agent --no-red on pure docs + static asset diff -> allowed
+      mkdirSync(join(repo, 'assets'), { recursive: true });
+      writeFileSync(join(repo, 'README.md'), '# Demo\n\nUpdated docs.\n');
+      writeFileSync(join(repo, 'assets', 'icon.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+      const agentDocs = spawnSync(
+        process.execPath,
+        [CLI_PATH, 'commit', '-m', 'docs: update readme and icon', '--verify', 'node check.mjs', '--no-red', 'docs and asset only'],
+        { cwd: repo, env: agentEnv, encoding: 'utf8' }
+      );
+      assert.equal(agentDocs.status, 0, agentDocs.stdout + agentDocs.stderr);
+      assert.equal(JSON.parse(agentDocs.stdout).committed, true);
+    });
+  });
+
+  it('enforces --mutate, --strict, --changed-behaviour, and --in-place cleanly', () => {
+    withTicketlessRepo((repo) => {
+      // Hollow existence-only test fails --strict / --mutate with HOLLOW_TEST_ORACLE
+      writeFileSync(join(repo, 'mod.js'), 'export const calc = (x) => x + 1;\nexport const double = (x) => x + x;\n');
+      writeFileSync(join(repo, 'mod.test.mjs'), "import * as m from './mod.js';\nif (typeof m.double !== 'function') process.exit(1);\n");
+
+      const strictWaiver = runAdhocCommit(repo, {
+        message: 'feat: waiver',
+        verify: 'node check.mjs',
+        noRed: 'skip red',
+        strict: true,
+        isAgent: false,
+      });
+      assert.equal(strictWaiver.ok, false);
+      assert.equal(strictWaiver.code, 'STRICT_PROOF_REQUIRED');
+
+      const hollowStrict = executeCli(['commit', '-m', 'feat: hollow double', '--verify', 'node check.mjs', '--strict'], repo);
+      assert.equal(hollowStrict.exitCode, 1);
+      assert.equal(hollowStrict.payload.code, 'HOLLOW_TEST_ORACLE');
+
+      // Concrete assertion passes --strict with Foundry-Mutation trailer
+      writeFileSync(join(repo, 'mod.test.mjs'), "import { double } from './mod.js';\nif (double(5) !== 10) process.exit(1);\n");
+      const strongStrict = executeCli(['commit', '-m', 'feat: strong double', '--verify', 'node check.mjs', '--strict'], repo);
+      assert.equal(strongStrict.exitCode, 0, JSON.stringify(strongStrict.payload));
+      assert.ok(strongStrict.payload.proof.mutation.killed >= 1);
+      assert.match(git(repo, 'log', '-1', '--format=%B'), /^Foundry-Mutation: \d+\/\d+$/m);
+
+      // Intentional behaviour change on existing test needs --changed-behaviour
+      writeFileSync(join(repo, 'mod.js'), 'export const calc = (x) => x + 1;\nexport const double = (x) => x * 3;\n');
+      writeFileSync(join(repo, 'mod.test.mjs'), "import { double } from './mod.js';\nif (double(5) !== 15) process.exit(1);\n");
+      const blockedBehaviour = executeCli(['commit', '-m', 'feat: triple', '--verify', 'node check.mjs'], repo);
+      assert.equal(blockedBehaviour.exitCode, 1);
+      assert.equal(blockedBehaviour.payload.code, 'BEHAVIOUR_CHANGED');
+
+      const allowedBehaviour = executeCli(
+        ['commit', '-m', 'feat: triple', '--verify', 'node check.mjs', '--changed-behaviour', 'triple by design', '--in-place'],
+        repo
+      );
+      assert.equal(allowedBehaviour.exitCode, 0, JSON.stringify(allowedBehaviour.payload));
+      assert.equal(allowedBehaviour.payload.proof.frozen.result, 'changed');
+      assert.equal(allowedBehaviour.payload.proof.in_place, true);
+    });
+  });
+
+  it('preserves non-file entries in captureInPlaceSnapshots, skips caching baseline timeouts, and surfaces unavailable reason in proveChange', () => {
+    withTicketlessRepo((repo) => {
+      const base = git(repo, 'rev-parse', 'HEAD');
+
+      // 1. proveChange reports diagnostic reason when base_head is unavailable
+      const unavailable = proveChange(
+        repo,
+        { verify: ['node check.mjs'], base_head: '0'.repeat(40) },
+        {},
+        ['mod.js'],
+        5000
+      );
+      assert.equal(unavailable.red.result, 'unavailable');
+      assert.match(unavailable.red.reason ?? '', /unavailable/i);
+
+      // 2. evaluateBaselineVerification does not persist timed_out entries into baseline cache
+      const slowCmd = 'node -e "setTimeout(() => {}, 5000)"';
+      const timedBase = evaluateBaselineVerification(repo, { baseRef: base, commands: [slowCmd], timeoutMs: 1000 });
+      assert.equal(timedBase.steps[0].timed_out, true);
+      assert.equal(readBaselineCache(repo, timedBase.base_head_tree_sha, slowCmd), null);
+
+      // 3. captureInPlaceSnapshots preserves directories and symlinks on restore without deleting them
+      mkdirSync(join(repo, 'subdir'), { recursive: true });
+      writeFileSync(join(repo, 'subdir', 'keep.txt'), 'keep\n');
+      let symlinkCreated = false;
+      const linkPath = join(repo, 'mod-link.js');
+      try {
+        symlinkSync(join(repo, 'mod.js'), linkPath);
+        symlinkCreated = true;
+      } catch {
+        /* symlinks may require elevated privilege on Windows */
+      }
+      const { applyOverlay, restore } = captureInPlaceSnapshots(repo, base, ['subdir', ...(symlinkCreated ? ['mod-link.js'] : [])]);
+      applyOverlay([]);
+      restore();
+      assert.equal(readFileSync(join(repo, 'subdir', 'keep.txt'), 'utf8'), 'keep\n');
+      if (symlinkCreated) {
+        assert.equal(lstatSync(linkPath).isSymbolicLink(), true);
+        assert.equal(readlinkSync(linkPath), join(repo, 'mod.js'));
+      }
+    });
+  });
+});

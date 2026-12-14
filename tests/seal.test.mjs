@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { executeCli } from '../cli/foundry.mjs';
-import { AGENT_MARKERS } from '../lib/code-checks.mjs';
+import { AGENT_MARKERS, checkDeletedTests, checkHarnessGuard } from '../lib/code-checks.mjs';
 import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
 import { listRepoSeal, refreshLedgerSeal, sealFilePath, verifyRepoSeal } from '../lib/seal.mjs';
 
@@ -612,6 +612,226 @@ describe('cryptographic control-plane and golden-fixture seal (lib/seal.mjs, Pos
       assert.equal(refused.exitCode, 1);
       assert.equal(refused.payload.code, 'SEALED_STATE_TAMPERED');
       assert.ok(refused.payload.control_tampered.includes('ROADMAP.jsonl'));
+    });
+  });
+
+  it('KF9: scopes foundry allow deleted-test --task <id> strictly to the planned_touches snapshot and blocks widened or sibling test deletions', () => {
+    withSealRepo((repo, dataDir) => {
+      mkdirSync(join(repo, 'tests'), { recursive: true });
+      writeFileSync(
+        join(repo, 'tests', 'a.test.mjs'),
+        "import { it } from 'node:test';\nit('a1', () => {});\nit('a2', () => {});\n"
+      );
+      writeFileSync(
+        join(repo, 'tests', 'b.test.mjs'),
+        "import { it } from 'node:test';\nit('b1', () => {});\nit('b2', () => {});\n"
+      );
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'seed tests a and b'], { cwd: repo });
+
+      executeCli(
+        [
+          'task',
+          'add',
+          '--title',
+          'Retire redundant test in a',
+          '--touches',
+          'tests/a.test.mjs',
+          '--verify',
+          'node --test tests/a.test.mjs',
+          '--no-red',
+          'test consolidation',
+          '--start',
+        ],
+        repo
+      );
+
+      // Agent shell cannot grant allow --task (HUMAN_ONLY)
+      const agentGrant = spawnSync(
+        process.execPath,
+        [CLI_PATH, 'allow', 'deleted-test', '--task', '001', '--why', 'consolidating duplicate cases in a'],
+        { cwd: repo, env: { ...ownerEnv(dataDir), CLAUDECODE: '1' }, encoding: 'utf8' }
+      );
+      assert.equal(agentGrant.status, 1);
+      assert.equal(JSON.parse(agentGrant.stdout).code, 'HUMAN_ONLY');
+
+      // Cannot combine --task with --permanent
+      assert.throws(
+        () => executeCli(['allow', 'deleted-test', '--task', '001', '--permanent', '--why', 'invalid combo here'], repo),
+        /cannot combine --task with --permanent/
+      );
+
+      // Owner grants task-scoped deleted-test override snapshotting planned_touches: ['tests/a.test.mjs']
+      const granted = executeCli(
+        ['allow', 'deleted-test', '--task', '001', '--why', 'consolidating duplicate cases in a'],
+        repo
+      );
+      assert.equal(granted.exitCode, 0);
+      assert.deepEqual(granted.payload.override.scope_files, ['tests/a.test.mjs']);
+      assert.equal(granted.payload.override.task_id, '001');
+
+      // Deleting a test in tests/a.test.mjs is permitted for task 001
+      const reducedA = "import { it } from 'node:test';\nit('a1', () => {});\n";
+      const allowA = checkDeletedTests({
+        root: repo,
+        call: { tool: 'Write', cwd: repo, input: { file_path: join(repo, 'tests', 'a.test.mjs'), content: reducedA } },
+        taskId: '001',
+      });
+      assert.equal(allowA.fires, false);
+
+      // Same deletion is NOT permitted under a different task id
+      const denyOtherTask = checkDeletedTests({
+        root: repo,
+        call: { tool: 'Write', cwd: repo, input: { file_path: join(repo, 'tests', 'a.test.mjs'), content: reducedA } },
+        taskId: '002',
+      });
+      assert.equal(denyOtherTask.fires, true);
+      assert.equal(denyOtherTask.id, 'deleted-test');
+
+      // Evasion: widening task 001 into tests/b.test.mjs does NOT expand the owner's snapshot override
+      executeCli(['task', 'widen', '--add', 'tests/b.test.mjs', '--why', 'try to widen into b'], repo);
+      const reducedB = "import { it } from 'node:test';\nit('b1', () => {});\n";
+      const denyWidenedB = checkDeletedTests({
+        root: repo,
+        call: { tool: 'Write', cwd: repo, input: { file_path: join(repo, 'tests', 'b.test.mjs'), content: reducedB } },
+        taskId: '001',
+      });
+      assert.equal(denyWidenedB.fires, true, 'task widen must not expand owner allow --task snapshot');
+      assert.equal(denyWidenedB.id, 'deleted-test');
+
+      // Closing task 001 after shrinking only tests/a.test.mjs succeeds and records scope_files in overrides_used
+      writeFileSync(join(repo, 'tests', 'a.test.mjs'), reducedA);
+      const closed = executeCli(['task', 'close', '001'], repo);
+      assert.equal(closed.exitCode, 0, JSON.stringify(closed.payload));
+      assert.ok(
+        closed.payload.overrides_used.some(
+          (ov) => ov.check === 'deleted-test' && ov.task_id === '001' && ov.scope_files?.includes('tests/a.test.mjs')
+        ),
+        JSON.stringify(closed.payload.overrides_used)
+      );
+    });
+  });
+
+  it('KF11: seals owner acceptance oracles after verifying red on base_head, blocks edits & widen, and classifies ancestor vs uncommitted honestly in verify --commit', () => {
+    // Case A: Uncommitted owner-sealed acceptance oracle -> Foundry-Oracle: owner-sealed, classified as claimed_only in verify --commit
+    withSealRepo((repo, dataDir) => {
+      executeCli(
+        [
+          'task',
+          'add',
+          '--title',
+          'Implement v=5',
+          '--touches',
+          'mod.js',
+          '--verify',
+          'node accept.test.mjs',
+          '--start',
+        ],
+        repo
+      );
+
+      // A passing acceptance oracle on base_head is refused with ORACLE_NOT_RED
+      writeFileSync(join(repo, 'accept.test.mjs'), "import { v } from './mod.js';\nif (v !== 1) process.exit(1);\n");
+      const notRed = executeCli(['seal', '--accept', 'accept.test.mjs'], repo);
+      assert.equal(notRed.exitCode, 1);
+      assert.equal(notRed.payload.code, 'ORACLE_NOT_RED');
+
+      // A failing acceptance oracle on base_head is refused for agents (HUMAN_ONLY) and sealed by owner
+      writeFileSync(join(repo, 'accept.test.mjs'), "import { v } from './mod.js';\nif (v !== 5) process.exit(1);\n");
+      const agentSeal = spawnSync(process.execPath, [CLI_PATH, 'seal', '--accept', 'accept.test.mjs'], {
+        cwd: repo,
+        env: { ...ownerEnv(dataDir), CLAUDECODE: '1' },
+        encoding: 'utf8',
+      });
+      assert.equal(agentSeal.status, 1);
+      assert.equal(JSON.parse(agentSeal.stdout).code, 'HUMAN_ONLY');
+
+      const sealed = executeCli(['seal', '--accept', 'accept.test.mjs'], repo);
+      assert.equal(sealed.exitCode, 0, JSON.stringify(sealed.payload));
+      assert.equal(sealed.payload.oracle, 'owner-sealed');
+      assert.deepEqual(sealed.payload.acceptance_oracles, ['accept.test.mjs']);
+      assert.deepEqual(executeCli(['seal', '--list'], repo).payload.acceptance_oracles, ['accept.test.mjs']);
+
+      // PreToolUse harness guard blocks editing the sealed acceptance oracle
+      const editBlocked = checkHarnessGuard(
+        { tool: 'Edit', cwd: repo, input: { file_path: join(repo, 'accept.test.mjs') } },
+        repo
+      );
+      assert.equal(editBlocked?.code, 'ACCEPTANCE_ORACLE_PROTECTED');
+
+      // task widen refuses widening into the sealed acceptance oracle (exact or glob)
+      assert.throws(
+        () => executeCli(['task', 'widen', '--add', 'accept.test.mjs', '--why', 'try edit oracle'], repo),
+        (err) => err?.code === 'ACCEPTANCE_ORACLE_PROTECTED'
+      );
+      assert.throws(
+        () => executeCli(['task', 'widen', '--add', '*.mjs', '--why', 'try glob oracle'], repo),
+        (err) => err?.code === 'ACCEPTANCE_ORACLE_PROTECTED'
+      );
+
+      // Out-of-band oracle tampering is caught at task close even if allow seal exists
+      writeFileSync(join(repo, 'mod.js'), 'export const v = 5;\n');
+      writeFileSync(join(repo, 'accept.test.mjs'), "import { v } from './mod.js';\nif (v !== 5) process.exit(1);\n// tampered\n");
+      executeCli(['allow', 'seal', '--file', 'accept.test.mjs', '--why', 'cannot bypass acceptance oracle'], repo);
+      const tamperedClose = executeCli(['task', 'close', '001'], repo);
+      assert.equal(tamperedClose.exitCode, 1);
+      assert.equal(tamperedClose.payload.code, 'SEALED_STATE_TAMPERED');
+      assert.deepEqual(tamperedClose.payload.oracle_tampered, ['accept.test.mjs']);
+
+      // Restore exact owner-sealed acceptance oracle -> task close --commit succeeds with Foundry-Oracle trailer
+      writeFileSync(join(repo, 'accept.test.mjs'), "import { v } from './mod.js';\nif (v !== 5) process.exit(1);\n");
+      const closed = executeCli(['task', 'close', '001', '--commit', 'feat: set v=5'], repo);
+      assert.equal(closed.exitCode, 0, JSON.stringify(closed.payload));
+      assert.deepEqual(closed.payload.proof.oracle, { mode: 'owner-sealed', files: ['accept.test.mjs'] });
+
+      const commitMsg = execFileSync('git', ['log', '-1', '--format=%B'], { cwd: repo, encoding: 'utf8' });
+      assert.match(commitMsg, /^Foundry-Oracle: owner-sealed \(accept\.test\.mjs\)$/m);
+
+      // Uncommitted oracle was NOT in ancestor base -> verify --commit classifies it honestly as claimed_only
+      const verified = executeCli(['verify', '--commit', 'HEAD'], repo);
+      assert.equal(verified.exitCode, 0, JSON.stringify(verified.payload));
+      assert.equal(verified.payload.match, true);
+      assert.equal(verified.payload.checked.oracle, undefined);
+      assert.equal(verified.payload.claimed_only.oracle, 'owner-sealed (accept.test.mjs)');
+    });
+
+    // Case B: Ancestor-committed owner-sealed acceptance oracle -> verified as checked.oracle in verify --commit
+    withSealRepo((repo) => {
+      writeFileSync(join(repo, 'accept.test.mjs'), "import { v } from './mod.js';\nif (v !== 7) process.exit(1);\n");
+      execFileSync('git', ['add', 'accept.test.mjs'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'test: owner commits acceptance oracle'], { cwd: repo });
+
+      const sealed = executeCli(['seal', '--accept', 'accept.test.mjs', '--verify', 'node accept.test.mjs'], repo);
+      assert.equal(sealed.exitCode, 0, JSON.stringify(sealed.payload));
+
+      executeCli(
+        [
+          'task',
+          'add',
+          '--title',
+          'Satisfy committed oracle',
+          '--touches',
+          'mod.js',
+          '--verify',
+          'node accept.test.mjs',
+          '--start',
+        ],
+        repo
+      );
+      writeFileSync(join(repo, 'mod.js'), 'export const v = 7;\n');
+      const closed = executeCli(['task', 'close', '001', '--commit', 'feat: set v=7'], repo);
+      assert.equal(closed.exitCode, 0, JSON.stringify(closed.payload));
+      assert.equal(closed.payload.proof.red.result, 'proven-red-base');
+
+      const verified = executeCli(['verify', '--commit', 'HEAD'], repo);
+      assert.equal(verified.exitCode, 0, JSON.stringify(verified.payload));
+      assert.equal(verified.payload.match, true);
+      assert.deepEqual(verified.payload.checked.oracle, {
+        claimed: 'owner-sealed',
+        actual: 'ancestor-committed',
+        files: ['accept.test.mjs'],
+      });
+      assert.equal(verified.payload.claimed_only.oracle, undefined);
     });
   });
 });

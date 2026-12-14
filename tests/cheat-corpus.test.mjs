@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { executeCli } from '../cli/foundry.mjs';
-import { isTestFile } from '../lib/code-checks.mjs';
+import { AGENT_MARKERS, isTestFile } from '../lib/code-checks.mjs';
 import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
 
 // Each case is a way an agent could make a task look finished. A cheat must not close;
@@ -304,15 +304,61 @@ describe('cheat corpus: acceptance that cannot tell the old code from the new ne
     }, openWith('node check.mjs', 'mod.js,check.mjs'));
   });
 
-  it('refuses a bare --no-red and cannot gain one through task correct', () => {
-    withTaskRepo('', ({ repo }) => {
+  it('refuses a bare --no-red, blocks agent task correct --no-red, allows owner reclassification stamped [reclassified], and refuses completed tasks', () => {
+    withTaskRepo('', ({ repo, dataDir }) => {
       assert.throws(
         () => executeCli(['task', 'add', '--title', 'Bare', '--verify', 'node -e 0', '--no-red'], repo),
         /--no-red requires a reason/
       );
-      executeCli(['task', 'correct', '--id', '001', '--input', JSON.stringify({ no_red: 'later' })], repo);
+      assert.throws(
+        () => executeCli(['task', 'correct', '--id', '001', '--no-red'], repo),
+        /--no-red requires a reason/
+      );
+
+      // Agent shell is blocked with HUMAN_ONLY
+      const agentEnv = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir, CLAUDECODE: '1' };
+      const agentAttempt = spawnSync(
+        process.execPath,
+        [join(FOUNDRY_ROOT, 'cli', 'foundry.mjs'), 'task', 'correct', '--id', '001', '--no-red', 'docs only'],
+        { cwd: repo, env: agentEnv, encoding: 'utf8' }
+      );
+      assert.equal(agentAttempt.status, 1);
+      assert.equal(JSON.parse(agentAttempt.stdout).code, 'HUMAN_ONLY');
       assert.equal(executeCli(['task', 'show', '001'], repo).payload.entry.no_red, undefined);
-      refused(repo);
+
+      // task close --no-red and NOT_DISCRIMINATING point to task correct --no-red
+      assert.throws(
+        () => executeCli(['task', 'close', '001', '--no-red', 'docs only'], repo),
+        /task correct --id 001 --no-red/
+      );
+      const notDisc = close(repo);
+      assert.equal(notDisc.payload.code, 'NOT_DISCRIMINATING');
+      assert.match(notDisc.payload.fix, /task correct --id 001 --no-red/);
+
+      // Owner terminal reclassifies task 001 preserving base_head and depends_on, stamped [reclassified]
+      const beforeEntry = executeCli(['task', 'show', '001'], repo).payload.entry;
+      const ownerEnv = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+      for (const k of AGENT_MARKERS) delete ownerEnv[k];
+      const ownerCorrect = spawnSync(
+        process.execPath,
+        [join(FOUNDRY_ROOT, 'cli', 'foundry.mjs'), 'task', 'correct', '--id', '001', '--no-red', 'docs only'],
+        { cwd: repo, env: ownerEnv, encoding: 'utf8' }
+      );
+      assert.equal(ownerCorrect.status, 0, ownerCorrect.stdout + ownerCorrect.stderr);
+      const afterEntry = executeCli(['task', 'show', '001'], repo).payload.entry;
+      assert.equal(afterEntry.no_red, 'docs only [reclassified]');
+      assert.equal(afterEntry.base_head, beforeEntry.base_head);
+      assert.deepEqual(afterEntry.depends_on, beforeEntry.depends_on);
+
+      const closed = close(repo);
+      assert.equal(closed.exitCode, 0, JSON.stringify(closed.payload));
+      assert.deepEqual(closed.payload.proof.red, { result: 'none-declared', reason: 'docs only [reclassified]' });
+
+      // Completed task refuses --no-red mutation
+      assert.throws(
+        () => executeCli(['task', 'correct', '--id', '001', '--no-red', 'too late'], repo),
+        /Cannot modify planned_touches, verify\[\], or no_red of a completed task/
+      );
     });
   });
 
@@ -604,5 +650,86 @@ describe('cheat corpus: the tests that existed before the task must still pass o
       assert.ok(refused.payload.control_tampered.includes('ROADMAP.jsonl'));
       assert.equal(executeCli(['task', 'show', '001'], repo).payload.entry.status, 'in_progress');
     });
+  });
+
+  it('cancelled tasks do not unblock dependent tasks in pick/pick-batch and are flagged by task check', () => {
+    withTaskRepo(
+      HONEST_CHECK,
+      ({ repo }) => {
+        executeCli(['task', 'add', '--id', '101', '--title', 'Dep task', '--touches', 'mod.js', '--verify', 'node check.mjs'], repo);
+        executeCli(
+          ['task', 'add', '--id', '102', '--title', 'Waiter', '--depends', '101', '--touches', 'mod.js', '--verify', 'node check.mjs'],
+          repo
+        );
+        executeCli(['task', 'update-status', '--id', '101', '--status', 'cancelled'], repo);
+
+        // Cancelled dependency must NOT unblock 102 in pick or pick-batch
+        const picked = executeCli(['task', 'pick'], repo);
+        assert.deepEqual(
+          picked.payload.candidates.map((c) => c.id),
+          [],
+          `cancelled 101 must not unblock 102: ${JSON.stringify(picked.payload.candidates)}`
+        );
+        const batch = executeCli(['task', 'pick-batch'], repo);
+        assert.deepEqual(batch.payload.selected, []);
+        assert.throws(
+          () => executeCli(['task', 'pick-batch', '--ids', '102'], repo),
+          /unmet dependencies: 101/
+        );
+
+        // task check flags CANCELLED_DEPENDENCY
+        const health = executeCli(['task', 'check'], repo);
+        assert.equal(health.payload.ok, false);
+        assert.ok(
+          health.payload.findings.some((f) => f.code === 'CANCELLED_DEPENDENCY' && f.id === '102' && f.dependency === '101'),
+          JSON.stringify(health.payload.findings)
+        );
+      },
+      () => {}
+    );
+  });
+
+  it('unifies task add --start and task add --input status in_progress via activateTaskEntry and seals preexisting and task seal', () => {
+    withTaskRepo(
+      HONEST_CHECK,
+      ({ repo }) => {
+        // Pre-existing out-of-scope file changed before task add --start
+        writeFileSync(join(repo, 'stray.txt'), 'preexisting\n');
+
+        // 1. task add --start seals base_head, preexisting, and task seal
+        const added = executeCli(
+          ['task', 'add', '--title', 'Unified start', '--touches', 'mod.js', '--verify', 'node check.mjs', '--start'],
+          repo
+        );
+        assert.equal(added.exitCode, 0, JSON.stringify(added.payload));
+        assert.equal(added.payload.started, true);
+        assert.equal(added.payload.entry.status, 'in_progress');
+        assert.ok(/^[0-9a-f]{40}$/.test(added.payload.entry.base_head));
+        assert.deepEqual(added.payload.preexisting, ['stray.txt']);
+        assert.equal(executeCli(['seal', '--check'], repo).payload.ok, true);
+
+        // 2. Second task add --start or --input status in_progress is blocked by TASK_ALREADY_ACTIVE without writing ROADMAP.jsonl
+        const secondFlag = executeCli(
+          ['task', 'add', '--title', 'Second flag', '--touches', 'mod.js', '--verify', 'node check.mjs', '--start'],
+          repo
+        );
+        assert.equal(secondFlag.exitCode, 1);
+        assert.equal(secondFlag.payload.code, 'TASK_ALREADY_ACTIVE');
+
+        const secondJson = executeCli(
+          [
+            'task',
+            'add',
+            '--input',
+            JSON.stringify({ title: 'Second json', planned_touches: ['mod.js'], verify: ['node check.mjs'], status: 'in_progress' }),
+          ],
+          repo
+        );
+        assert.equal(secondJson.exitCode, 1);
+        assert.equal(secondJson.payload.code, 'TASK_ALREADY_ACTIVE');
+        assert.equal(executeCli(['task', 'list'], repo).payload.total, 1);
+      },
+      () => {}
+    );
   });
 });
