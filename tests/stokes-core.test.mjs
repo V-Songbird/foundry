@@ -252,6 +252,11 @@ holonomy mass: conserve(total) across xfer_ab -> xfer_bc tol=0
       ['node', '--title', 'x', '-e', '1'],
       ['node', '--unknown-opt', 'val', '-e', '1'],
       ['node', '--foo', 'x.json', '-e', '1'],
+      ['node', '--import', 'data:text/javascript,console.log(1)', 'app.mjs'],
+      ['node', '--import=data:text/javascript,1', 'app.mjs'],
+      ['node', '--loader', 'https://evil.test/x.mjs', 'app.mjs'],
+      ['node', '-r', '/tmp/evil.cjs', 'app.mjs'],
+      ['node', '--env-file', '../secret.env', 'app.mjs'],
       ['nodejs20', '-e', '1'],
       ['tsx', '-e', '1'],
       ['ts-node', '-e', '1'],
@@ -282,11 +287,14 @@ holonomy mass: conserve(total) across xfer_ab -> xfer_bc tol=0
       ['env', '-u', 'HOME', 'node', '-pe', '1'],
       ['env', '-S', 'node -e 1'],
       ['env', '-iS', 'node -e 1'],
+      ['stdbuf', '-o0', 'node', '-e', '1'],
+      ['setsid', 'node', '-e', '1'],
       ['busybox', 'sh', '-c', 'echo 1'],
       ['timeout', '10', 'node', '-e', '1'],
       ['nohup', 'python3.12', '-c', '1'],
       ['sudo', '-u', 'nobody', 'bash', '-c', 'echo 1'],
       ['npm', 'exec', '-c', 'echo 1'],
+      ['npm', 'exec', '-p', 'pkg', 'node', '-e', '1'],
       ['pnpm', 'dlx', '-c', 'echo 1'],
     ];
     for (const argv of evalCmds) {
@@ -333,6 +341,31 @@ holonomy mass: conserve(total) across xfer_ab -> xfer_bc tol=0
     assert.equal(parseDomainSpec({ kind: 'int', min: '', max: 5 }).ok, false);
     assert.equal(parseDomainSpec({ kind: 'str', minLen: 0, maxLen: 1e9 }).code, 'INVALID_DOMAIN_RANGE');
     assert.equal(parseDomainSpec({ kind: 'list', item: 'int(0..10)', minLen: 0, maxLen: 1e9 }).code, 'INVALID_DOMAIN_RANGE');
+    let deepDomain = 'int(0..10)';
+    for (let d = 0; d < 12; d++) deepDomain = `list(${deepDomain}, 1..2)`;
+    assert.equal(parseDomainSpec(deepDomain).code, 'DOMAIN_TOO_DEEP');
+
+    // Sensor object with missing/non-string path fails closed
+    const badSensorObj = validateSigma({
+      version: 1,
+      id: 'bad-sensor',
+      target: { cmd: 'node app.mjs' },
+      sensors: { f: { kind: 'file', path: ['not-a-string'] } },
+      domain: { x: 'int(1..10)' },
+      laws: [{ id: 'l1', kind: 'monotonic', expr: 'run(x + 1) >= run(x)' }],
+    });
+    assert.equal(badSensorObj.ok, false);
+    assert.equal(badSensorObj.code, 'INVALID_SENSOR');
+
+    // Benign env vars like RUST_BACKTRACE and GOOGLE_REGION are allowed while DENO_*, OPENSSL_CONF, HTTPS_PROXY are blocked
+    const benignEnv = validateSigma({
+      version: 1,
+      id: 'benign-env',
+      target: { cmd: 'node app.mjs', env: { RUST_BACKTRACE: '1', GOOGLE_REGION: 'us' } },
+      domain: { x: 'int(1..10)' },
+      laws: [{ id: 'l1', kind: 'monotonic', expr: 'run(x + 1) >= run(x)' }],
+    });
+    assert.equal(benignEnv.ok, true);
 
     // Invalid holonomy tol=, prototype pollution identifiers, and env directive guards
     const dslGuards = [
@@ -351,6 +384,9 @@ holonomy mass: conserve(total) across xfer_ab -> xfer_bc tol=0
       ['sigma v1 t\ntarget node a.mjs\nenv LD_PRELOAD=/tmp/a.so\n', 'FORBIDDEN_ENV_KEY'],
       ['sigma v1 t\ntarget node a.mjs\nenv PYTHONSTARTUP=/tmp/x.py\n', 'FORBIDDEN_ENV_KEY'],
       ['sigma v1 t\ntarget node a.mjs\nenv SHELLOPTS=xtrace\n', 'FORBIDDEN_ENV_KEY'],
+      ['sigma v1 t\ntarget node a.mjs\nenv DENO_DIR=/tmp/d\n', 'FORBIDDEN_ENV_KEY'],
+      ['sigma v1 t\ntarget node a.mjs\nenv OPENSSL_CONF=/tmp/o.cnf\n', 'FORBIDDEN_ENV_KEY'],
+      ['sigma v1 t\ntarget node a.mjs\nenv HTTPS_PROXY=http://127.0.0.1:8080\n', 'FORBIDDEN_ENV_KEY'],
       ['sigma v1 t\ntarget node a.mjs\nenv 1BAD=val\n', 'INVALID_ENV'],
     ];
     for (const [text, code] of dslGuards) {
@@ -378,6 +414,21 @@ holonomy mass: conserve(total) across xfer_ab -> xfer_bc tol=0
       const cwdEscape = resolveTargetSources({ target: { cwd: 'linkdir', cmd: ['node', 'evil.mjs'] } }, repo);
       assert.equal(cwdEscape.ok, false);
       assert.equal(cwdEscape.code, 'PATH_ESCAPE');
+
+      // Out-of-repo script argument in target.cmd is rejected even if target.sources has a valid repo file
+      const absEscape = resolveTargetSources(
+        { target: { cmd: ['node', join(outside, 'evil.mjs')], sources: ['..cache/app.mjs'] } },
+        repo
+      );
+      assert.equal(absEscape.ok, false);
+      assert.equal(absEscape.code, 'PATH_ESCAPE');
+
+      const relEscape = resolveTargetSources(
+        { target: { cmd: ['node', '../outside/evil.mjs'], sources: ['..cache/app.mjs'] } },
+        repo
+      );
+      assert.equal(relEscape.ok, false);
+      assert.equal(relEscape.code, 'PATH_ESCAPE');
     });
 
     // Rejects STOKES_SIGMA_HMAC_KEY in target.env
