@@ -1,0 +1,201 @@
+# Reusable GitHub Actions workflow template for Foundry Proof Receipt verification on pull requests.
+#
+# Copy this file to `.github/workflows/foundry-pr-check.yml` in your repository.
+# It runs in audit-summary mode by default on `pull_request` (writing a Markdown summary
+# table to the GitHub Actions job summary and failing only on tampered or broken receipts),
+# and also exposes `workflow_call` so other workflows in your repo can call it with custom
+# inputs such as `strict: true` or `attest_squash: true`.
+#
+# Example caller workflow once copied into `.github/workflows/foundry-pr-check.yml`:
+#
+#   jobs:
+#     foundry:
+#       uses: ./.github/workflows/foundry-pr-check.yml
+#       with:
+#         verify_command: "node --test"
+#         strict: false
+#         attest_squash: false
+
+name: Foundry PR Proof Check
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_call:
+    inputs:
+      verify_command:
+        description: "Trusted verification command passed to foundry verify --verify (never read from commit messages)"
+        required: true
+        type: string
+      strict:
+        description: "Fail the PR if any commit is unreceipted or the proof chain is incomplete"
+        required: false
+        default: false
+        type: boolean
+      attest_squash:
+        description: "Emit copy-ready Foundry-Squash-* trailers in the job summary when the proof chain is continuous"
+        required: false
+        default: false
+        type: boolean
+      timeout_ms:
+        description: "Per-command verification timeout in milliseconds"
+        required: false
+        default: "300000"
+        type: string
+      node_version:
+        description: "Node.js version for running Foundry CLI (22+)"
+        required: false
+        default: "22"
+        type: string
+      foundry_ref:
+        description: "Git ref (tag or commit SHA) of V-Songbird/foundry to check out"
+        required: false
+        default: "v2.4.0"
+        type: string
+      setup_command:
+        description: "Optional project setup command before verification (for example: npm ci)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify-receipts:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out target repository with full history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          path: repo
+          persist-credentials: false
+
+      - name: Check out Foundry CLI outside target repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: V-Songbird/foundry
+          ref: ${{ inputs.foundry_ref || 'v2.4.0' }}
+          path: foundry-cli
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: ${{ inputs.node_version || '22' }}
+
+      - name: Install project dependencies (optional)
+        if: inputs.setup_command != ''
+        working-directory: repo
+        env:
+          SETUP_CMD: ${{ inputs.setup_command }}
+        run: bash -euo pipefail -c "$SETUP_CMD"
+
+      - name: Verify Foundry receipts across pull request range
+        working-directory: repo
+        env:
+          FOUNDRY_CLI: ${{ github.workspace }}/foundry-cli/cli/foundry.mjs
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          VERIFY_CMD: ${{ inputs.verify_command || 'node --test' }}
+          STRICT_MODE: ${{ inputs.strict || false }}
+          ATTEST_SQUASH: ${{ inputs.attest_squash || false }}
+          TIMEOUT_MS: ${{ inputs.timeout_ms || '300000' }}
+        run: |
+          node - <<'EOF'
+          const { spawnSync } = require('node:child_process');
+          const { appendFileSync } = require('node:fs');
+
+          const foundryCli = process.env.FOUNDRY_CLI;
+          const baseSha = (process.env.BASE_SHA || '').trim();
+          const headSha = (process.env.HEAD_SHA || '').trim();
+          const verifyCmd = (process.env.VERIFY_CMD || '').trim();
+          const strict = process.env.STRICT_MODE === 'true';
+          const attestSquash = process.env.ATTEST_SQUASH === 'true';
+          const timeoutMs = (process.env.TIMEOUT_MS || '300000').trim();
+          const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+
+          if (!baseSha || !headSha || /^0+$/.test(baseSha)) {
+            console.log('No valid base..head commit range available; skipping range receipt check.');
+            process.exit(0);
+          }
+
+          const args = [
+            foundryCli,
+            'verify',
+            '--range',
+            `${baseSha}...${headSha}`,
+            '--verify',
+            verifyCmd,
+            '--timeout-ms',
+            timeoutMs,
+            '--json',
+          ];
+          if (attestSquash) args.push('--attest-squash');
+
+          const res = spawnSync(process.execPath, args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+          const rawLine = (res.stdout || '').trim().split(/\r?\n/).pop() || '{}';
+          let payload;
+          try {
+            payload = JSON.parse(rawLine);
+          } catch {
+            console.error('Failed to parse Foundry JSON output:', rawLine);
+            if (res.stderr) console.error(res.stderr);
+            process.exit(res.status || 1);
+          }
+
+          const short = (s) => (typeof s === 'string' && s.length > 12 ? s.slice(0, 12) : String(s || '-'));
+          const commits = Array.isArray(payload.commits) ? payload.commits : [];
+          const integrityMismatches = commits.filter((c) => {
+            if (!c.receipted || c.ok) return false;
+            const list = Array.isArray(c.mismatches) ? c.mismatches : [];
+            if (list.length === 0) return true;
+            return list.some((m) => m !== 'verify-commands');
+          });
+
+          const lines = [
+            `## Foundry Proof Receipt Audit (${strict ? 'strict' : 'audit'} mode)`,
+            '',
+            `- **Range:** \`${short(payload.base || baseSha)}...${short(payload.head || headSha)}\``,
+            `- **Chain continuous:** ${payload.chain_continuous ? 'yes' : 'no'}`,
+            `- **Receipted commits:** ${payload.receipted_commits ?? 0} / ${payload.total_commits ?? commits.length}`,
+            `- **Verify command:** \`${verifyCmd}\``,
+            '',
+            '| Commit | Receipted | Status | Task | Mismatches |',
+            '| --- | --- | --- | --- | --- |',
+          ];
+
+          for (const c of commits) {
+            const status = !c.receipted
+              ? (c.checkpoint ? 'checkpoint (unverified)' : 'unreceipted')
+              : c.ok
+                ? 'verified'
+                : `mismatch (${c.code || 'failed'})`;
+            const mm = Array.isArray(c.mismatches) && c.mismatches.length ? c.mismatches.join(', ') : '-';
+            lines.push(`| \`${short(c.commit)}\` | ${c.receipted ? 'yes' : 'no'} | ${status} | \`${c.task || '-'}\` | ${mm} |`);
+          }
+
+          if (Array.isArray(payload.squash_trailers) && payload.squash_trailers.length) {
+            lines.push('', '### Squash-merge attestation trailers', '', '```text', ...payload.squash_trailers, '```');
+          }
+
+          const md = `${lines.join('\n')}\n`;
+          console.log(md);
+          if (summaryPath) appendFileSync(summaryPath, md, 'utf8');
+
+          if (strict) {
+            if (!payload.ok || !payload.chain_continuous) {
+              console.error(`Strict proof check failed: ${payload.code || 'INCOMPLETE_PROOF_CHAIN'}`);
+              process.exit(1);
+            }
+            process.exit(0);
+          }
+
+          if (integrityMismatches.length > 0) {
+            console.error(
+              `Foundry receipt integrity failure on commit(s): ${integrityMismatches.map((c) => short(c.commit)).join(', ')}`
+            );
+            process.exit(1);
+          }
+          EOF

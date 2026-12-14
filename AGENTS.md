@@ -14,20 +14,25 @@ Foundry is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`) and C
 | `lib/host-adapter.mjs` | 3-host stdin/stdout normalizer (`claude`, `codex`, `antigravity`), `RULESET` / `SUBAGENT_RULESET`, `apply_patch` & `MultiEdit` simulator, state folder `~/.foundry` (`FOUNDRY_PLUGIN_DATA` overrides it) |
 | `lib/unicode-guard.mjs` | Invisible-Unicode guard across `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `*.local.md`, `*.override.md`, `.github/copilot-instructions.md`, and host rule directories |
 | `lib/code-checks.mjs`, `catalogue/*.json` | Static 6-language anti-shortcut checks (`0` dynamic `import()`), `blankRegions`, `checkDeletedTests` against `HEAD`, scope guard, pre-commit gate, human-only guard, and overrides and the `require-receipt` switch in `~/.foundry` |
-| `lib/dep-gates.mjs` | Monorepo-unioned `installedDeps`, `dep-guard`, `manifest-guard`, `blankRegions`-backed `import-guard`, `file-meter`, and `auditUnusedDeps` |
-| `lib/compressor.mjs` | Claude Code `PostToolUse` output compressor, `PostToolUse` / `PostToolUseFailure` outcome unwrapping (wrapped exit marker, `event.exit_code`), 128-bit `sha256` secret-screened sidecars, `PreCompact` summary |
+| `lib/dep-gates.mjs` | Monorepo-unioned `installedDeps`, `dep-guard`, `manifest-guard`, `blankRegions`-backed `import-guard`, opt-in `dep_policy: "strict"`, `file-meter`, and `auditUnusedDeps` |
+| `lib/compressor.mjs` | Claude Code `PostToolUse` output compressor (lazy transcript read), `PostToolUse` / `PostToolUseFailure` outcome unwrapping, 128-bit `sha256` secret-screened sidecars, `PreCompact` summary |
 | `lib/roadmap-reader.mjs` | Lightweight read-only `ROADMAP.jsonl` reader (`openTask`, `checkRoadmapGuard`, worktree bindings) for hot-path hooks |
-| `lib/ledger.mjs`, `lib/proof-runner.mjs`, `lib/verify-runner.mjs` | Single-ledger `ROADMAP.jsonl` engine: bakery lock, `base_head` sealing, `treeState`, `verify[]` run by `task close` with red and frozen proofs against `base_head` (at the timeout each command's process tree is killed on Windows, and in proof jobs on every OS; proof jobs run at once from 4 cores, `FOUNDRY_PROOF_JOBS=<n>` sets how many and `1` runs them one by one), receipt trailers and `verifyCommit`, factual `loop-meter`, DAG/wave `pick-batch --worktree`, `safeCommitTask` |
-| `lib/doctor.mjs`, `lib/doctor-*.mjs`, `lib/impact.mjs` | Modular `foundry doctor` facade (`doctor-hooks`, `doctor-refs`, `doctor-sessions`, `doctor-release`) and `foundry impact [--map]` blob-SHA index |
-| `cli/foundry.mjs` | Unified CLI entrypoint (`task`, `allow`, `require-receipt`, `doctor`, `verify`, `impact`) emitting single-line compact JSON |
+| `lib/proof.mjs`, `lib/proof-runner.mjs`, `lib/verify-runner.mjs` | Pure proof, verification, and worktree engine with zero dependency on `ROADMAP.jsonl`: `treeState`, `proveChange` (red/frozen proofs against `base_head`, `--in-place` atomic delta swaps, polyglot cache linking), `verifyAcceptanceOracleRed`, bounded process-tree termination (`FOUNDRY_PROOF_JOBS=<n>`) |
+| `lib/mutator.mjs` | Diff-scoped deterministic micro-mutation proof engine (`--mutate`) sampling single-operator mutants via `blankRegions` to detect hollow test oracles |
+| `lib/seal.mjs` | Cryptographic SHA-256 seal engine for control-plane files, golden-fixture globs, and owner-authored acceptance oracles (`foundry seal [--accept]`) |
+| `lib/receipt.mjs`, `lib/receipt-format.mjs` | Proof receipt trailers (`Foundry-*`, `Foundry-Squash-*`), `verifyCommit`, `verifyCommitRange`, ticketless `foundry commit`, `--format text\|md\|json` renderers, and `stderr` progress heartbeats |
+| `lib/ledger.mjs` | Single-ledger `ROADMAP.jsonl` engine: bakery lock, `base_head` sealing, `task add --start`, `task close` orchestration, factual `loop-meter`, DAG/wave `pick-batch --worktree`, `safeCommitTask` |
+| `lib/doctor.mjs`, `lib/doctor-*.mjs`, `lib/impact.mjs` | Modular `foundry doctor` facade (`doctor-hooks` + `--link` PATH shim, `doctor-refs`, `doctor-sessions`, `doctor-release`) and `foundry impact [--map]` blob-SHA index |
+| `cli/foundry.mjs` | Unified CLI entrypoint (`task`, `commit`, `allow`, `require-receipt`, `seal`, `doctor`, `verify`, `impact`, `run`) with per-command flag schemas and `--format text\|md\|json` output |
 | `skills/foundry/SKILL.md` | Compact `<2 KB` CLI skill shared by Claude Code, Codex, and Antigravity |
+| `docs/receipt-spec.md`, `docs/ci/foundry-pr-check.yml` | Open Proof Receipt Specification and reusable GitHub Actions PR verification workflow |
 | `ROADMAP.jsonl` | Active single-ledger roadmap (local, gitignored) |
 | `tests/*.test.mjs` | Deterministic unit and multi-host subprocess integration tests |
 
 ## Core Invariants
 
 1. **No target-repo code:** never `import()` or run inspected-repo files; rules are static `catalogue/*.json`.
-2. **One ledger:** change `ROADMAP.jsonl` only via `cli/foundry.mjs task`; `task start` seals `base_head`, `planned_touches` is write scope.
+2. **One ledger:** change `ROADMAP.jsonl` only via `cli/foundry.mjs task`; `task start` seals `base_head`, `planned_touches` is write scope. Ticketless `foundry commit` and `lib/proof.mjs` / `lib/receipt.mjs` stay zero-dependency on `ROADMAP.jsonl`.
 3. **One process per hook event:** `hooks/pre-tool.mjs` clean paths spawn no heavy subprocess (`~30 ms`); fail open, except protected harness/Git baseline targets.
 4. **Version parity:** the 4 manifests share one `"version"` (`doctor --hooks`).
 5. **Skill:** `skills/foundry/SKILL.md` < 2,048 bytes, naming every `--help` command, `task` subcommand and only accepted flags.

@@ -2,7 +2,7 @@
   <img src="assets/banner-light.png#gh-light-mode-only" alt="Foundry" width="900" />
   <img src="assets/banner-dark.png#gh-dark-mode-only" alt="Foundry" width="900" />
   <h1>Foundry</h1>
-  <p><strong>Zero-config deterministic guardrails, context compression, and opt-in task orchestration in one zero-dependency 3-host plugin.</strong></p>
+  <p><strong>Deterministic guardrails, verifiable test receipts, and opt-in task orchestration in one zero-dependency 3-host plugin — with automatic tool-output compression on Claude Code.</strong></p>
 </div>
 
 <p align="center"><strong>Available on</strong></p>
@@ -14,62 +14,40 @@
   </tr>
 </table>
 
-<p align="center"><a href="#install"><strong>Install</strong></a> · <a href="#what-foundry-enforces">What Foundry enforces</a> · <a href="#cli-reference">CLI reference</a> · <a href="#development">Development</a> · <a href="#security-and-license">Security &amp; license</a></p>
+<p align="center"><a href="#proof-that-the-work-is-done"><strong>Proof</strong></a> · <a href="#install"><strong>Install</strong></a> · <a href="#3-command-quickstart"><strong>Quickstart</strong></a> · <a href="#what-foundry-enforces">What Foundry enforces</a> · <a href="#cli-reference">CLI reference</a> · <a href="#development">Development</a> · <a href="#security-and-license">Security &amp; license</a></p>
 
-Foundry is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`, `v2.3.0`) with one CLI (`cli/foundry.mjs`). Install it and code normally with **zero setup or task files**—`ROADMAP.jsonl` activates only when you explicitly start a task. Every hook event runs in one local process with compact JSON diagnostics, zero telemetry, and zero runtime network calls. UI customization for Claude Desktop lives in standalone [Mod Kit](https://github.com/V-Songbird/mod-kit).
+Foundry is a single zero-dependency Node.js 22+ plugin (`name: "foundry"`, `v2.4.0`) with one CLI (`cli/foundry.mjs`). Install it and code normally with **zero setup or task files**—you can prove individual commits in any Git repository right away, and opt into a local task ledger only when you want file-scope enforcement. Every hook event runs in one local process with zero telemetry and zero runtime network calls. UI customization for Claude Desktop lives in standalone [Mod Kit](https://github.com/V-Songbird/mod-kit).
 
 ## Proof that the work is done
 
-An AI coding agent will tell you a task is finished. Foundry checks it instead of taking its word. When the agent closes a task:
+An AI coding agent will gladly tell you a task is finished. Foundry runs the checks itself instead of taking the agent's word, and stamps a verifiable receipt onto the Git commit:
 
-- **Foundry runs the tests itself.** A test run the agent made does not count.
-- **A new test has to mean something.** Foundry runs it against the code as it was before the task, and it must fail there. A test that passes with or without the change proves nothing.
-- **Nothing that worked before may break.** The tests that already existed must still pass on the new code, even if the agent edited them.
-- **The saved change carries a receipt.** When the task is closed with `--commit`, the commit records what was checked and how it came out, and anyone can check it again later with one command.
+- **Foundry runs your test command itself.** A passing run reported by the agent does not count.
+- **A new test has to prove something changed.** Foundry runs your new or edited test against the code *before* the change, where it must fail (`red proof`). A test that passes with or without the change is refused (`NOT_DISCRIMINATING`).
+- **Existing tests must keep passing on the new code.** Foundry puts any edited pre-existing tests back as they were before the change and runs them against the new code (`frozen proof`), catching silent assertion weakening (`BEHAVIOUR_CHANGED`).
+- **The commit carries a portable receipt.** `foundry commit` and `foundry task close --commit` write `Foundry-*` Git trailers binding the commit tree, diff digest, and proof verdicts so anyone—or CI—can re-verify the work later with one command.
 
-You do not have to read the code or the tests to know whether the work was proven. The details are in the [CLI reference](#cli-reference).
+| Proof check | Passing verdicts | What it means |
+| --- | --- | --- |
+| **Red proof** (`Foundry-Red`) | `proven` | New or edited tests failed on the base commit while the unmodified base passed. |
+| **Red proof** (`Foundry-Red`) | `proven-red-base` | The test suite already failed on the base commit and now passes with the change. |
+| **Red proof** (`Foundry-Red`) | `none-declared (<why>)` | Explicitly declared no behaviour change (pure docs/assets on `foundry commit`, or set by the owner). |
+| **Frozen tests** (`Foundry-Frozen`) | `unchanged` / `held` | Either no pre-existing test was edited, or the original pre-existing tests still pass on the new code. |
+| **Frozen tests** (`Foundry-Frozen`) | `changed (<why>)` | Pre-existing test expectations changed on purpose via `--changed-behaviour "<why>"`. |
+
+Inconclusive runs (`base-fails`, `timed-out`, `unavailable`) fail closed instead of silently passing. For the full trailer format, digest algorithms, and squash-merge chain verification, see the [Proof Receipt Specification](docs/receipt-spec.md) and the reusable [GitHub Actions PR check workflow](docs/ci/foundry-pr-check.yml).
 
 ### What the proof does not cover
 
-Foundry proves what running the tests can prove. It cannot tell a good test from a weak one. Nor can it tell whether a test checks what you asked for: if the agent misunderstands the request, a new test written from that misunderstanding fails on the old code, passes on the new code, and counts as proof. The routes below are known, and each one is kept as a test case in [tests/cheat-corpus.test.mjs](tests/cheat-corpus.test.mjs) (search for `known open`):
+Foundry proves what running tests against Git history can prove. It is not an operating-system sandbox, and it cannot read your mind if a request is misunderstood. Every known boundary below is kept as an explicit test case in [tests/cheat-corpus.test.mjs](tests/cheat-corpus.test.mjs) (search for `known open`):
 
-- **A weak new test still counts unless `--mutate` is requested.** By default, a test that only checks that something exists fails on the old code and passes on the new code, so it is accepted as proof; passing `--mutate` to `task close` or `verify` runs up to 8 deterministic single-operator diff mutants and blocks hollow 0%-kill oracles (`HOLLOW_TEST_ORACLE`).
-- **A test can tell where it runs unless `--in-place` is requested.** By default, Foundry runs the old code in a temporary copy of the project (linking `node_modules`, `.venv`/`venv`, `vendor`, `.gradle`, `target`, and workspace package caches); passing `--in-place` swaps only the task's delta files atomically at the canonical working directory and restores them afterward so `process.cwd()` is identical.
-- **Expected results kept outside the test file can move unseen unless sealed with `foundry seal`.** When a test compares against a snapshot or a fixture file, an unsealed fixture change is not flagged; running `foundry seal <globs>` in your terminal records SHA-256 hashes of matching golden fixtures and control-plane files so `PostToolUse` and `task close` refuse unauthorized edits (`SEALED_STATE_TAMPERED`).
-- **The agent can declare an exception.** A task can be added as changing no behaviour (`--no-red`) or closed as changing behaviour on purpose (`--changed-behaviour`). Foundry does not judge the reason; the receipt records it so a reader can.
-- **When the old code gives no clean answer, the task still closes.** If the old code cannot be run or the run times out, the receipt says so (`unavailable`, `timed-out`) instead of `proven`.
-- **Only plain commands are seen before execution, while sealed state is rechecked afterward.** Foundry reads the command an agent sends, not the contents of a script that command runs; however, `task start` and `foundry seal` record SHA-256 digests of `.foundry/*`, `ROADMAP.jsonl`, and `.git/{config,info/exclude,hooks,refs/replace}` so opaque scripts tampering with control-plane files trip `PostToolUse` and `task close` (`SEALED_STATE_TAMPERED`). While a task is open it stops `git commit`, but not `merge`, `cherry-pick`, `revert`, `rebase` or a Git alias. An agent with free rein over the machine is a job for an operating-system sandbox.
-- **A receipt binds its commit tree and diff digest, while its starting base without a ledger remains a range claim.** `task close --commit` writes `Foundry-Tree` (`commit^{tree}`) and `Foundry-Diff` (`diff-tree` SHA-256) so standalone `verify --commit` catches post-close amendments even when `ROADMAP.jsonl` is absent; to check continuous base-to-head ancestry across a whole branch (or emit squash-surviving `Foundry-Squash-*` trailers before a squash merge), run `foundry verify --range <base..head> [--attest-squash]`.
-
-## What Foundry enforces
-
-### Always-on, zero-config (no `ROADMAP.jsonl` needed)
-
-- **Minimalism & dependency checkpoints:** Injects a compact least-action ruleset at `SessionStart` (`1128` chars / `~282` tokens; `693` chars / `~173` tokens on coding subagents plus a short note on how to report back, skipped at `0` tokens for read-only `Explore`/`Plan`/`research` subagents) that batches reads, prefers existing code and built-in platform tools over new dependencies, keeps diffs small without sacrificing clarity or boundary safety, and verifies once. It also checkpoints undeclared imports (JavaScript/TypeScript and Python), new manifest packages, shell installs, and opt-in turn file-creation bursts (`FOUNDRY_FILE_BUDGET` / `.foundry.json`, automatically exempting `planned_touches`; `PreToolUse`: `~30 ms` in-process check time, `~67 ms` p50 subprocess on Windows including `~37 ms` Node startup). A dependency checkpoint stops each new package once per session and lets the retry through: it asks the agent to reconsider, it does not ban the package. Monorepo ancestor manifests are unioned automatically, comments/strings/docstrings are blanked before import scanning, and conversation scratchpads stay exempt.
-- **6-language anti-shortcut, test-deletion & pre-commit guards:** Covers `Write`, `Edit`, `MultiEdit`, `apply_patch` and the code cells of Python notebooks (`NotebookEdit`). Blocks skipped tests, emptied test bodies, assertions swapped for ones that cannot fail (`expect(true).toBe(true)`), blanket lint and type-check suppressions, loosened test configuration, deleted tests against `HEAD`, and pre-commit `HEAD` laundering (a commit in another repository is checked against that repository) across JavaScript/TypeScript, Python, Go, Rust, JVM, and .NET—while allowing legitimate platform/short-mode guards (`skipIf`, `@DisabledOnOs`, `testing.Short()`). The rules differ by language (skipped tests and loosened test configuration are covered in all six) and match known shapes instead of judging intent: an assertion weakened to a looser check that can still fail passes. The TypeScript rule against widening a type to `any` is off until `.foundry.json` lists `javascript-typescript.type-widened-to-any` under `enabled_checks`. Static JSON catalogues execute with zero dynamic `import()` from target repositories.
-- **Human-terminal overrides & Git baseline integrity:** Blocks agent-side `foundry allow` mutations at the tool-call boundary (`foundry allow --list` remains read-only). The CLI also refuses `allow`, `require-receipt on|off`, `task correct` and `task update-status` when it runs in a shell that Claude Code, Codex or Antigravity started for its agent, so a command that hides the CLI's path in a variable still stops; run them from your own terminal. The hosts mark their agent shells with environment variables, and the hooks refuse commands that clear them, except to start another host's agent. An older Foundry CLI, such as a previous version left in the plugin cache, has no such check and writes weaker proofs, so the hooks refuse any command that runs one (`STALE_CLI`) and name the current CLI's path. It also protects Foundry's state folder (`~/.foundry`), `.foundry/*`, and `.git` hooks/diff drivers (failing closed on malformed or harness-targeted errors while keeping ordinary checks fail-open), runs Git plumbing with `--no-replace-objects` and `--no-ext-diff`, and detects `assume-unchanged` / `skip-worktree` index hiding.
-- **Invisible-Unicode guard & section-aware output compression:** Blocks zero-width characters, bidi overrides and isolates, and Unicode tag characters across `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `*.local.md`, `*.override.md`, and `.github/copilot-instructions.md` on all three hosts (the single direction marks `U+200E`, `U+200F` and `U+061C` are not blocked). Compresses noisy tool outputs on Claude Code (`PostToolUse`) while preserving warning/error lines (the first and last 10 of them once an output is long enough to be cut to a digest), section boundaries (`===`, `##`, `---`), chained `ls -la` tabular listings, prompt-cache sentinels across `--resume`, and 128-bit `sha256` secret-screened recovery sidecars. To see one command's output uncut, start it with `FOUNDRY_RAW=1 ` (PowerShell: `$env:FOUNDRY_RAW=1; `); a Grep with context (`-C 0`) is never cut. `FOUNDRY_GREP_KEEP` (default `3` matches per file) and `FOUNDRY_CAP_PASS` (default `60` lines) widen the cut views for a whole session.
-
-### Opt-in task orchestration (active only when a `ROADMAP.jsonl` task is `in_progress`)
-
-- **Single-ledger `ROADMAP.jsonl` scope & verification:** Repositories without `ROADMAP.jsonl` (or with no `in_progress` task) impose zero file-scope restrictions. Starting a task (`foundry task start <id>`) seals `base_head` to `HEAD`, restricts writes to `planned_touches` (expandable via audited `foundry task widen`), refuses a raw `git commit` while the task is open, and requires `foundry task close` to re-verify scope, 6-language checks and Git index/replace integrity, and to run `verify[]` itself before sealing `proof.tree_digest`: on the task's code, on the code at `base_head` (where a new or changed test must fail), and with the tests that existed before the task (which must still pass). A run of `verify[]` made by the agent does not count.
-
-## Less code, same safeguards
-
-Writing less code is not the goal on its own. A shorter answer that drops an input check, or no longer reports a failed request, is worse, not leaner. Foundry's rules say what to cut and what to keep. They cut packages the project does not need, options and abstractions nobody asked for, and hand-written copies of something the platform already provides. They keep checks on untrusted input, HTTP status handling and errors that fail loudly.
-
-We measured it on 13 small coding tasks, each run 3 times on Claude Sonnet 5.5 and Claude Opus 5.5, with and without Foundry:
-
-- **About 27% less code on both models**, counted in code tokens, so comments and formatting do not count.
-- **Every task passed our checks on both models.** Without Foundry, one task failed every time on both models, because the agent added a package the project did not need.
-- **Cost per session:** 8% lower on Opus and 8% higher on Sonnet.
-
-Two tasks show where the savings come from:
-
-- **Fetching JSON when the request mentions an HTTP library in passing.** The project does not have that library. Without Foundry, the agent added it as a new package in all 6 runs. With Foundry, it used Node's built-in `fetch` in all 6 runs, added no package, and checked the HTTP status, so a failed request raises a clear error instead of passing bad data along.
-- **Loading a `.env` file.** Without Foundry, the agent wrote its own parser every time. With Foundry, it used Node's built-in `util.parseEnv` in every run on both models, with about a quarter of the code.
-
-These are small tasks, each confined to one file and run 3 times. Differences of a few percent are within run-to-run noise. Both examples above held in every run.
+- **A weak or existence-only test passes unless `--mutate` (or `--strict`) is used.** A test that only checks that a symbol exists fails on old code and passes on new code. Passing `--mutate` runs up to 8 deterministic single-operator diff mutants and blocks hollow `0%`-kill test suites (`HOLLOW_TEST_ORACLE`).
+- **A test can inspect its working directory unless `--in-place` is used.** By default, Foundry runs proofs in a temporary worktree (linking `node_modules`, `.venv`/`venv`, `.pixi`, `vendor`, `target`, `.gradle`, and workspace caches). Passing `--in-place` swaps only the changed files atomically at the canonical repository path and restores them afterward.
+- **External snapshots or golden files can drift unless sealed with `foundry seal`.** Running `foundry seal <globs>` from your own terminal records SHA-256 hashes of golden fixtures and control-plane files so unauthorized edits trip `PostToolUse` and commit/close gates (`SEALED_STATE_TAMPERED`).
+- **A shared misunderstanding passes both proofs unless you seal an acceptance test first.** If an agent misunderstands what you asked for, its new test can fail on old code and pass on new code. To anchor intent before the agent starts, write a failing acceptance test yourself and run `foundry seal --accept <test-file>` from your terminal; Foundry verifies it fails on `base_head`, locks its hash, and records `Foundry-Oracle: owner-sealed` on the receipt.
+- **Waivers are recorded, not judged.** `--no-red` and `--changed-behaviour` record the stated reason on the receipt so a reviewer or CI policy can inspect it (agents may only pass `--no-red` to `foundry commit` on pure docs/assets, and `foundry commit --strict` forbids all waivers and overrides).
+- **Non-commit Git rewrites and arbitrary scripts.** While a task is open, hooks block raw `git commit`, not `merge`, `cherry-pick`, `revert`, `rebase`, or custom Git aliases. Hooks inspect command text rather than the body of arbitrary scripts, while control-plane SHA-256 seals catch post-execution tampering with `.foundry/*`, `ROADMAP.jsonl`, and `.git/{config,info/exclude,hooks,refs/replace}`. Full process isolation belongs to an OS sandbox.
+- **Standalone commit vs branch coverage.** `Foundry-Tree` and `Foundry-Diff` catch post-close `git commit --amend` tampering even without a ledger; to prove continuous ancestry across a whole pull request (and generate squash-surviving `Foundry-Squash-*` trailers), run `foundry verify --range <base..head> [--attest-squash]`.
 
 ## Install
 
@@ -99,38 +77,116 @@ agy plugin install <path-to-clone>
 agy plugin list
 ```
 
+### Optional: put `foundry` on your `PATH`
+
+If you want to run `foundry ...` directly instead of `node "<foundry-root>/cli/foundry.mjs" ...`, run once from your terminal:
+
+```shell
+node "<foundry-root>/cli/foundry.mjs" doctor --link
+```
+
+This installs a managed shim (`foundry` and `foundry.cmd` on Windows) into `~/.local/bin` (override with `--link-dir <dir>`) and reports any host cache sync commands if an installed copy has drifted.
+
 ### Upgrading from Foundry 1.x
 
-Foundry 2 is one package, `foundry@foundry`. UI customization lives in standalone [Mod Kit](https://github.com/V-Songbird/mod-kit) (`mod-kit@mod-kit`). Uninstall every other plugin you installed from `@foundry` under 1.x, before or after installing Foundry 2, so old hooks do not run twice:
+Foundry 2 is one package, `foundry@foundry`. UI customization lives in standalone [Mod Kit](https://github.com/V-Songbird/mod-kit) (`mod-kit@mod-kit`). Uninstall every other plugin you installed from `@foundry` under 1.x so old hooks do not run twice:
 
-- **Claude Code:** run `/plugin uninstall <name>@foundry` for each one, then `/plugin marketplace update foundry` and `/plugin install foundry@foundry`.
-- **Codex:** run `codex plugin remove <name>@foundry` for each one, then `codex plugin marketplace upgrade` and `codex plugin add foundry@foundry`.
-- **Antigravity:** run `agy plugin uninstall <name>` for each one, pull `<path-to-clone>`, and run `agy plugin install <path-to-clone>`.
+- **Claude Code:** `/plugin uninstall <name>@foundry`, then `/plugin marketplace update foundry` and `/plugin install foundry@foundry`.
+- **Codex:** `codex plugin remove <name>@foundry`, then `codex plugin marketplace upgrade` and `codex plugin add foundry@foundry`.
+- **Antigravity:** `agy plugin uninstall <name>`, pull `<path-to-clone>`, and run `agy plugin install <path-to-clone>`.
 
-Settings made for 1.x plugins are not read. Use `FOUNDRY_*` environment variables and `.foundry.json`. Delete or git-ignore any folders those plugins left in your project: a task will not close while untracked files sit outside its scope. An older task archive is the one exception, and its entries are copied into `.foundry/archive.jsonl` the next time you run `foundry task archive`.
+Settings from 1.x plugins are not read; use `FOUNDRY_*` environment variables and `.foundry.json`. Delete or git-ignore folders left by 1.x plugins so untracked files do not sit outside task scope (an older task archive is imported into `.foundry/archive.jsonl` the next time you run `foundry task archive`).
+
+## 3-command quickstart
+
+You do **not** need `ROADMAP.jsonl` or any config file to prove commits. In any Git repository:
+
+```shell
+# 1. Commit your code + test change with live red/frozen proof trailers
+foundry commit -m "fix: reject empty tokens" --verify "node --test"
+
+# 2. Independently re-verify that commit's receipt anywhere (never executes commit text)
+foundry verify --commit HEAD --verify "node --test"
+
+# 3. Verify continuous receipt coverage across a PR branch (add --attest-squash before squash-merging)
+foundry verify --range main..HEAD --verify "node --test"
+```
+
+Pass `--mutate` on critical logic or bug fixes to reject hollow tests, or `--strict` to require mutation proof with zero waivers and zero overrides.
+
+### Adoption ladder
+
+1. **Level 0 — Always-on hygiene (zero config):** Install the plugin and code normally. Anti-shortcut rules, deleted-test blocking, dependency checkpoints, invisible-Unicode guards, and least-action guidance work out of the box.
+2. **Level 1 — Verifiable commits (`foundry commit` + CI):** Prove commits with `Foundry-*` trailers and audit pull requests with [docs/ci/foundry-pr-check.yml](docs/ci/foundry-pr-check.yml)—no task file needed.
+3. **Level 2 — Scoped multi-task orchestration (`ROADMAP.jsonl` + `require-receipt` + `seal`):** Opt in per repository when you want strict file-scope boundaries (`planned_touches`), parallel worktree waves, a human-only `require-receipt on` gate on raw `git commit`, and sealed golden fixtures or acceptance tests.
+
+## What Foundry enforces
+
+### Host capability matrix
+
+| Capability | Claude Code | Codex | Antigravity |
+| --- | --- | --- | --- |
+| `SessionStart` least-action ruleset | Yes | Yes | Yes |
+| `PreToolUse` guards (6-lang anti-shortcut, deleted tests, dep gates, Unicode, scope, harness) | Yes | Yes | Yes |
+| `PostToolUse` seal-drift & repeated-failure checks | Yes | Yes | Yes |
+| Automatic `PostToolUse` tool-output compression | **Yes** | No | No |
+| Opt-in verbose runner wrapping (`FOUNDRY_WRAP_RUNNERS=1` / `wrap_test_runners: true`) | **Yes** (`updatedInput`) | No (use `foundry run -- <cmd>`) | **Yes** (`run_command` via `overwrite.CommandLine`) |
+| `SubagentStart` & `PreCompact` hooks | Yes | Yes | No |
+| `Stop` gate (blocks stopping with an unclosed open task) | Yes | Yes | Yes |
+| Human-only CLI shell markers (`AGENT_MARKERS`) | Yes | Yes | Yes |
+
+### Always-on, zero-config (no `ROADMAP.jsonl` needed)
+
+- **Least-action guidance & dependency checkpoints:** Injects a compact ruleset at `SessionStart` (`1128` chars / `~282` tokens; `693` chars / `~173` tokens on coding subagents plus a short reporting contract, skipped at `0` tokens for read-only `Explore`/`Plan`/`research` subagents) that batches reads, prefers existing helpers and built-in platform APIs over new dependencies, keeps diffs small without dropping boundary checks, and verifies once. Checkpoints undeclared imports (JavaScript/TypeScript and Python), new manifest packages, shell installs, and opt-in turn file-creation bursts (`FOUNDRY_FILE_BUDGET` / `.foundry.json`). By default, a dependency checkpoint pauses each new package once per session and lets the retry through; set `"dep_policy": "strict"` in `.foundry.json` to block unapproved packages until an owner grants an override. Monorepo ancestor manifests are unioned automatically, comments/strings/docstrings are blanked before import scanning, and read-only tool calls skip unnecessary disk loads.
+- **6-language anti-shortcut, test-deletion & pre-commit guards:** Covers `Write`, `Edit`, `MultiEdit`, `apply_patch`, and Python notebook code cells (`NotebookEdit`). Blocks skipped tests, emptied test bodies, tautological assertions (`expect(true).toBe(true)`), blanket lint/type suppressions, loosened test configs, deleted tests against `HEAD`, and pre-commit `HEAD` laundering across JavaScript/TypeScript, Python, Go, Rust, JVM, and .NET—while allowing legitimate platform/short-mode guards (`skipIf`, `@DisabledOnOs`, `testing.Short()`). Static JSON catalogues run with zero dynamic `import()` from target repositories. The TypeScript rule against widening to `any` is opt-in via `"enabled_checks": ["javascript-typescript.type-widened-to-any"]` in `.foundry.json`.
+- **Human-terminal overrides & Git baseline integrity:** Blocks agent-side mutations to `foundry allow`, `require-receipt on|off`, `seal` (except `--list`/`--check`), `task correct`, and `task update-status` both at the hook boundary and inside the CLI whenever a host agent marker is set in the environment, and refuses commands that strip those markers (except when launching another host's agent) or invoke an older cached Foundry CLI (`STALE_CLI`). Protects `~/.foundry`, `.foundry/*`, and `.git` hooks/diff drivers (failing closed on protected targets while keeping ordinary checks fail-open), runs Git plumbing with `--no-replace-objects` and `--no-ext-diff`, and detects `assume-unchanged` / `skip-worktree` index hiding.
+- **Invisible-Unicode guard & output compression:** Blocks zero-width characters, bidi overrides/isolates, and Unicode tag characters across `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `*.local.md`, `*.override.md`, and `.github/copilot-instructions.md` on all three hosts (single direction marks `U+200E`, `U+200F`, and `U+061C` remain allowed). On **Claude Code**, `PostToolUse` automatically compresses noisy shell, `Read`, `Grep`, and `TaskOutput` results while preserving failure/warning lines, section boundaries (`===`, `##`, `---`), prompt-cache sentinels across `--resume`, and 128-bit `sha256` secret-screened recovery sidecars (`FOUNDRY_RAW=1 ` or `$env:FOUNDRY_RAW=1; ` bypasses compression for one command; `FOUNDRY_GREP_KEEP` and `FOUNDRY_CAP_PASS` widen views). On **Claude Code** and **Antigravity** (`run_command`), setting `FOUNDRY_WRAP_RUNNERS=1` or `"wrap_test_runners": true` in `.foundry.json` also wraps verbose test/build commands through `foundry run -- <cmd>` so deterministic pass/fail compression applies even on non-zero exit codes.
+
+### Opt-in task orchestration (active only when a `ROADMAP.jsonl` task is `in_progress`)
+
+- **Single-ledger scope & verification:** Repositories without `ROADMAP.jsonl` (or with no `in_progress` task) impose zero file-scope restrictions. `foundry task start <id>` (or `task add --start`) seals `base_head` to `HEAD`, restricts writes to `planned_touches` (expandable via audited `foundry task widen`), blocks raw `git commit` while open (use `task checkpoint --commit` for mid-task WIP), and requires `foundry task close` to re-verify scope, 6-language checks, seals, and Git integrity, then run `verify[]` itself with red and frozen proofs before sealing `proof.tree_digest`.
+
+## Less code, same safeguards
+
+Writing less code is not the goal by itself. A shorter diff that drops an input check or hides a failed HTTP response is worse, not leaner. Foundry's `SessionStart` rules cut packages the project does not need, unrequested options or abstractions, and hand-rolled copies of built-in platform APIs—while keeping checks on untrusted input, HTTP status handling, and fail-loud errors.
+
+Measured across 13 small single-file coding tasks, 3 runs each, on Claude Sonnet 5.5 and Claude Opus 5.5 (with vs. without Foundry):
+
+- **~27% fewer code tokens on both models** (counting source tokens only, excluding comments and formatting).
+- **13/13 tasks passed in every run on both models** (`39/39` each). Without Foundry, one task failed in every run on both models (`36/39` each) because the agent imported a package that was not installed.
+- **Prompt-only attribution:** zero hook denials fired across all benchmark runs (`foundry_denies = 0`). The measured code-size reductions came entirely from the injected least-action ruleset; Foundry's deterministic hooks act as a hard backstop when an agent ignores prompt rules.
+- **Cost per session:** **~8% lower on Opus 5.5** (`$0.086` vs. `$0.093`, lower on 9 of 13 tasks) and **~8% higher on Sonnet 5.5** (`$0.041` vs. `$0.038`, higher on 11 of 13 tasks). On short single-file Sonnet sessions, the fixed input tokens of the ruleset outweigh the smaller output savings—that Sonnet cost increase is a real small-task trade-off, not random noise.
+
+Two concrete tasks show where the gains—and limits—appear:
+
+- **Fetching JSON when a request casually mentions an uninstalled HTTP library:** Without Foundry, both models imported the missing package in all `6/6` runs and failed at load time. With Foundry, both models used Node's built-in `fetch` in all `6/6` runs, added no package, and checked `res.ok` before parsing JSON.
+- **Loading a `.env` file when a request casually mentions an uninstalled dotenv library:** With Foundry's built-in-API rule, both Opus 5.5 and Sonnet 5.5 used Node's built-in `util.parseEnv` in `3/3` runs each (`6/6` in the rule A/B) instead of installing a package or writing a parser. On a separate plain `.env` task that did not mention a library, both models still wrote a small hand-rolled parser.
+
+These are small single-file tasks run 3 times each; they illustrate tendencies rather than full-repository behaviour.
 
 ## CLI reference
 
-Run `node <foundry-root>/cli/foundry.mjs`. All commands emit compact single-line JSON. Each answer, and each refusal from the hooks, also says which Foundry gave it (`identity`: its version, the command that runs it, its state folder and the project it read), and a suggested `foundry allow` comes as one line per file that can be pasted as is:
+Run `foundry ...` (after `doctor --link`) or `node <foundry-root>/cli/foundry.mjs ...`. Output defaults to clean human-readable `text` on an interactive terminal and compact single-line `json` in agent shells or pipes; override with `--format text|md|json` (or `--json`). Long verification commands emit periodic `stderr` progress heartbeats (disable with `FOUNDRY_PROGRESS=0`). Every JSON reply and hook refusal carries an `identity` object naming the running CLI version, command path, state folder, and ledger root.
 
 | Command | Purpose |
 | --- | --- |
-| `foundry task pick [--wave <n>]` / `pick-batch` | Rank ready DAG tasks or select a disjoint-touch parallel wave batch |
-| `foundry task add \| show \| get \| list \| search` | Manage `ROADMAP.jsonl` entries under an atomic bakery lock |
-| `foundry task start <id>` | Mark `in_progress` and seal `base_head` to `HEAD` |
-| `foundry task widen --add <path> --why "<reason>"` | Record an audited scope widening on the active task |
-| `foundry task close [<id>] [--mutate] [--in-place] [--commit "<msg>"]` | Check scope since `base_head` and the 6-language rules, then run `verify[]`: it must pass on the task's code, fail on the code at `base_head` (`NOT_DISCRIMINATING` otherwise, unless the task was added with `--no-red "<why>"`), and the tests that existed before must still pass (`BEHAVIOUR_CHANGED` otherwise, unless closed with `--changed-behaviour "<why>"`). `--mutate` checks diff micro-mutants; `--in-place` runs proofs at the canonical working directory. With `--commit`, commit and write the receipt as `Foundry-*` trailers |
-| `foundry task checkpoint --commit "<msg>"` | Commit in-scope work in the middle of a task, marked unverified. A raw `git commit` is refused while a task is open |
-| `foundry allow <check> --why "<reason>" [--file <rel\|glob>] [--once] [--permanent]` / `--revoke` / `--list` | Human-terminal-only guardrail override, stored in `~/.foundry` (blocked from agent tool calls; `--list` is read-only; 24h TTL unless task-scoped, `--once`, or `--permanent`) |
-| `foundry require-receipt [on\|off]` | Human-terminal-only switch, off by default and set per repository: when on, an agent `git commit` with no open task is refused, so commits go through `foundry task close --commit`. It does not cover `merge`, `cherry-pick` or `rebase`, and `task checkpoint --commit` still writes a commit marked unverified |
-| `foundry seal [<globs...>] [--list] [--check] [--clear]` | Human-terminal-only cryptographic seal for golden fixtures (`expected.txt`, `tests/fixtures/**`) and control-plane files (`.foundry/*`, `ROADMAP.jsonl`, `.git/*`); `--list` and `--check` are read-only |
-| `foundry doctor [--hooks] [--refs] [--unused-deps] [--sessions] [--release [--online]] [--json]` | Audit 3-host hook wiring, Markdown links/anchors & reachable public `docs/{knowledge,apis}/` guides, unused dependencies, Antigravity `transcript_full.jsonl` evidence, and pre-release readiness |
-| `foundry verify --commit <sha> [--verify "<cmd>"]` / `foundry verify --range <base..head> [--attest-squash]` | Recheck the receipt (including `Foundry-Tree` and `Foundry-Diff`) a commit carries, or verify continuous receipt coverage across `<base..head>` (`<base...head>`). With `--attest-squash`, emit `Foundry-Squash-*` trailers that remain checkable via `foundry verify --commit <squashSha> --verify "<cmd>"` after a squash merge |
-| `foundry verify [--mutate] [--in-place]` / `foundry impact <file> [--map]` | Run live anti-shortcut, Git integrity & optional diff micro-mutation or in-place baseline checks against `HEAD`, or map direct callers and related tests via a blob-SHA index |
+| `foundry commit -m "<msg>" [--verify "<cmd>"] [--base <ref>] [--files <a,b>] [--mutate] [--in-place] [--strict] [--dry-run]` | Ticketless verified commit in any Git repo (no `ROADMAP.jsonl` needed): runs live code checks, `verify[]`, red/frozen proofs, optional diff mutation, and writes `Foundry-*` receipt trailers |
+| `foundry verify --commit <sha> [--verify "<cmd>"]` / `foundry verify --range <base..head> [--attest-squash]` | Independently re-verify a commit's receipt (`Foundry-Tree`, `Foundry-Diff`, red/frozen/mutation/oracle) or check continuous receipt coverage across a PR range; `--attest-squash` emits `Foundry-Squash-*` trailers |
+| `foundry verify [<id>] [--mutate] [--in-place] [--baseline [--refresh]]` | Run live 6-language anti-shortcut, scope, Git integrity, optional diff micro-mutation, or cached baseline checks |
+| `foundry task pick [--limit <n>]` / `pick-batch [--max <n>] [--worktree]` | Rank ready DAG tasks or provision disjoint-touch parallel worktree batches |
+| `foundry task add [--start] \| show \| list \| search \| status \| check \| archive` | Manage `ROADMAP.jsonl` entries under an atomic bakery lock |
+| `foundry task start <id>` / `task widen --add <paths> --why "<reason>"` | Seal `base_head` to `HEAD` and manage audited `planned_touches` scope |
+| `foundry task checkpoint --commit "<msg>"` | Commit mid-task WIP inside scope, marked unverified (raw `git commit` is blocked while a task is open) |
+| `foundry task close [<id>] [--mutate] [--in-place] [--commit "<msg>"] [--changed-behaviour "<why>"]` | Re-verify scope, seals, and 6-language checks, run `verify[]` with red and frozen proofs, and optionally commit with `Foundry-*` trailers |
+| `foundry allow <check> --why "<reason>" [--file <rel\|glob>] [--task <id>] [--once] [--permanent]` / `--revoke` / `--list` | Human-terminal-only guardrail override stored in `~/.foundry` (`--list` is read-only) |
+| `foundry require-receipt [on\|off]` | Human-terminal-only per-repo switch: when `on`, refuses agent `git commit` with no open task so commits go through `foundry commit` or `foundry task close --commit` |
+| `foundry seal [<globs...>] [--accept <test-file> --verify "<cmd>"] [--list] [--check] [--clear]` | Human-terminal-only cryptographic seal for control-plane files, golden fixtures, and owner-authored acceptance oracles (`--list` and `--check` are read-only) |
+| `foundry doctor [--hooks] [--strict-parity] [--refs] [--unused-deps] [--sessions] [--release [--online]] [--link]` | Audit 3-host hook wiring, version/cache parity, Markdown refs, unused dependencies, Antigravity transcripts, release readiness, and install the opt-in `PATH` shim |
+| `foundry impact <files> \| --map` / `foundry run [--timeout-ms <ms>] [--json] -- <cmd>` | Map direct callers and related tests via a blob-SHA index, or run a bounded command with deterministic output compression |
 
 ## Development
 
-Validate the test suite and all three host schemas from the repository root:
+Validate the full test suite and all host schemas from the repository root:
 
 ```shell
 node --test
@@ -141,7 +197,7 @@ claude plugin validate --profile directory .
 agy plugin validate .
 ```
 
-See [AGENTS.md](AGENTS.md) for the repository layout and internal invariants.
+See [AGENTS.md](AGENTS.md) for the repository layout and internal invariants, [docs/receipt-spec.md](docs/receipt-spec.md) for the open proof receipt specification, and [docs/ci/foundry-pr-check.yml](docs/ci/foundry-pr-check.yml) for the reusable GitHub Actions PR verification workflow.
 
 ## Security and license
 
