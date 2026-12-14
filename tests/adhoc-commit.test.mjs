@@ -548,4 +548,121 @@ describe('lib/proof.mjs and lib/receipt.mjs isolation & ticketless foundry commi
       assert.deepEqual(strictRemoved.removed_checks, ['js.skipped-test']);
     });
   });
+
+  it('rejects --changed-behaviour waivers, zero-kill mutation_min_score: 0 under --strict, malformed waiver trailers, and cross-command message collisions', () => {
+    withTicketlessRepo((repo) => {
+      const base = git(repo, 'rev-parse', 'HEAD');
+
+      // 1. --strict rejects --changed-behaviour waivers (both CLI and direct runAdhocCommit)
+      writeFileSync(join(repo, 'mod.js'), 'export const calc = (x) => x * 3;\n');
+      writeFileSync(join(repo, 'mod.test.mjs'), "import { calc } from './mod.js';\nif (calc(2) !== 6) process.exit(1);\n");
+      const strictChangedCli = executeCli(
+        ['commit', '-m', 'feat: break calc', '--verify', 'node check.mjs', '--changed-behaviour', 'intentional break', '--strict'],
+        repo
+      );
+      assert.equal(strictChangedCli.exitCode, 1);
+      assert.equal(strictChangedCli.payload.code, 'STRICT_PROOF_REQUIRED');
+
+      const strictChangedApi = runAdhocCommit(repo, {
+        message: 'feat: break calc',
+        verify: 'node check.mjs',
+        changedBehaviour: 'intentional break',
+        strict: true,
+        isAgent: false,
+      });
+      assert.equal(strictChangedApi.ok, false);
+      assert.equal(strictChangedApi.code, 'STRICT_PROOF_REQUIRED');
+
+      // Whitespace-only --no-red / --changed-behaviour waivers cannot masquerade as valid reasons
+      execFileSync('git', ['reset', '-q', '--hard', base], { cwd: repo });
+      execFileSync('git', ['clean', '-q', '-fd'], { cwd: repo });
+      writeFileSync(join(repo, 'README.md'), '# Demo\n\nWhitespace waiver check.\n');
+      const blankWaiver = runAdhocCommit(repo, {
+        message: 'docs: blank waiver',
+        verify: 'node check.mjs',
+        noRed: '   ',
+        strict: false,
+        isAgent: false,
+      });
+      assert.equal(blankWaiver.ok, false);
+      assert.equal(blankWaiver.code, 'NOT_DISCRIMINATING');
+
+      // 2. mutation_min_score: 0 in .foundry.json cannot pass --strict when 0 mutants are killed
+      execFileSync('git', ['reset', '-q', '--hard', base], { cwd: repo });
+      writeFileSync(join(repo, '.foundry.json'), JSON.stringify({ mutation_min_score: 0 }));
+      execFileSync('git', ['add', '.foundry.json'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'chore: set min score 0'], { cwd: repo });
+
+      writeFileSync(join(repo, 'mod.js'), 'export const calc = (x) => x + 1;\nexport const dbl = (x) => x + x;\n');
+      writeFileSync(join(repo, 'mod.test.mjs'), "import * as m from './mod.js';\nif (typeof m.dbl !== 'function') process.exit(1);\n");
+      const zeroKillStrict = executeCli(['commit', '-m', 'feat: hollow dbl', '--verify', 'node check.mjs', '--strict'], repo);
+      assert.equal(zeroKillStrict.exitCode, 1);
+      assert.equal(zeroKillStrict.payload.code, 'HOLLOW_TEST_ORACLE');
+
+      // 3. verifyCommit rejects malformed empty-paren Foundry-Red and reasonless Foundry-Frozen: changed
+      execFileSync('git', ['reset', '-q', '--hard', 'HEAD'], { cwd: repo });
+      const base2 = git(repo, 'rev-parse', 'HEAD');
+      writeFileSync(join(repo, 'mod.js'), 'export const calc = (x) => x + 1;\nexport const mul = (a, b) => a * b;\n');
+      writeFileSync(join(repo, 'mod.test.mjs'), "import { mul } from './mod.js';\nif (mul(2, 3) !== 6) process.exit(1);\n");
+      execFileSync('git', ['add', 'mod.js', 'mod.test.mjs'], { cwd: repo });
+      execFileSync(
+        'git',
+        [
+          'commit',
+          '-q',
+          '-m',
+          [
+            'feat: sneaky red',
+            '',
+            'Foundry-Task: adhoc',
+            `Foundry-Base: ${base2}`,
+            'Foundry-Verify: node check.mjs',
+            'Foundry-Red: none-declared ( ) (x)',
+            'Foundry-Frozen: unchanged',
+            'Foundry-Overrides: 0',
+            'Foundry-Widened: 0',
+          ].join('\n'),
+        ],
+        { cwd: repo }
+      );
+      const sneakyRed = verifyCommit(repo, { commit: 'HEAD', commands: 'node check.mjs' });
+      assert.equal(sneakyRed.ok, false);
+      assert.ok(sneakyRed.mismatches.includes('red'));
+
+      execFileSync('git', ['reset', '-q', '--hard', base2], { cwd: repo });
+      writeFileSync(join(repo, 'mod.js'), 'export const calc = (x) => x * 2;\n');
+      execFileSync('git', ['add', 'mod.js'], { cwd: repo });
+      execFileSync(
+        'git',
+        [
+          'commit',
+          '-q',
+          '-m',
+          [
+            'feat: bare frozen changed',
+            '',
+            'Foundry-Task: adhoc',
+            `Foundry-Base: ${base2}`,
+            'Foundry-Verify: node check.mjs',
+            'Foundry-Red: proven-red-base',
+            'Foundry-Frozen: changed',
+            'Foundry-Overrides: 0',
+            'Foundry-Widened: 0',
+          ].join('\n'),
+        ],
+        { cwd: repo }
+      );
+      const bareFrozen = verifyCommit(repo, { commit: 'HEAD', commands: 'node check.mjs' });
+      assert.equal(bareFrozen.ok, false);
+      assert.ok(bareFrozen.mismatches.includes('frozen'));
+
+      // 4. Commit message matching another command's flag (--hooks) is accepted as message text
+      execFileSync('git', ['reset', '-q', '--hard', base2], { cwd: repo });
+      writeFileSync(join(repo, 'mod.js'), 'export const calc = (x) => x + 1;\nexport const mul = (a, b) => a * b;\n');
+      writeFileSync(join(repo, 'mod.test.mjs'), "import { mul } from './mod.js';\nif (mul(2, 3) !== 6) process.exit(1);\n");
+      const flagLikeMsg = executeCli(['commit', '-m', '--hooks', '--verify', 'node check.mjs'], repo);
+      assert.equal(flagLikeMsg.exitCode, 0, JSON.stringify(flagLikeMsg.payload));
+      assert.equal(git(repo, 'log', '-1', '--format=%s'), '--hooks');
+    });
+  });
 });

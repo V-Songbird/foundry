@@ -3,7 +3,28 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute, join, parse, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { AGENT_MARKERS, checkLiveScope, collectOverridesForAudit, liveCodeChecks, readOverrides, readProjectCheckSettings, receiptRequired, recordOverride, revokeOverride, setReceiptRequired, untouchedPreexisting } from '../lib/code-checks.mjs';
+import {
+  AGENT_MARKERS,
+  ALL_FLAG_NAMES,
+  checkLiveScope,
+  collectOverridesForAudit,
+  COMMAND_SCHEMAS,
+  FALLBACK_FLAG_SPECS,
+  GLOBAL_FLAG_SCHEMA,
+  isFlagName,
+  isHelpToken,
+  liveCodeChecks,
+  readOverrides,
+  readProjectCheckSettings,
+  receiptRequired,
+  recordOverride,
+  resolveFoundryCommandTokens,
+  revokeOverride,
+  setReceiptRequired,
+  STOKES_SCHEMAS,
+  TASK_SCHEMAS,
+  untouchedPreexisting,
+} from '../lib/code-checks.mjs';
 import { compressText } from '../lib/compressor.mjs';
 import { computeImpact, computeImpactMap, runDoctor } from '../lib/doctor.mjs';
 import { FOUNDRY_CLI, FOUNDRY_ROOT, foundryIdentity, resolveProjectRoot } from '../lib/host-adapter.mjs';
@@ -52,16 +73,7 @@ const GLOBAL_FLAGS = {
 };
 const ACCEPTED_ANYWHERE = new Set([...Object.keys(GLOBAL_FLAGS), 'payload', 'help', 'h']);
 
-export const GLOBAL_FLAG_SCHEMA = {
-  repo: { type: 'string' },
-  cwd: { type: 'string' },
-  json: { type: 'boolean' },
-  format: { type: 'string' },
-  input: { type: 'string' },
-  payload: { type: 'string' },
-  help: { type: 'boolean' },
-  h: { type: 'boolean' },
-};
+export { COMMAND_SCHEMAS, GLOBAL_FLAG_SCHEMA, STOKES_SCHEMAS, TASK_SCHEMAS };
 
 const STOKES_HELP = {
   seal: {
@@ -214,279 +226,37 @@ function rejectUnknownFlags(flags, command, row) {
   throw new UsageError(`Unknown flag ${unknown.map((k) => `--${k}`).join(', ')} for ${name}. Its flags: ${known}; ${name} --help explains them.`);
 }
 
-export const COMMAND_SCHEMAS = {
-  commit: {
-    message: { type: 'text', short: 'm' },
-    verify: { type: 'text', join: ' && ' },
-    base: { type: 'string' },
-    files: { type: 'string', join: ',' },
-    stokes: { type: 'string', join: ',' },
-    mutate: { type: 'boolean' },
-    'in-place': { type: 'boolean' },
-    strict: { type: 'boolean' },
-    'timeout-ms': { type: 'string' },
-    'changed-behaviour': { type: 'string' },
-    'no-red': { type: 'string' },
-    'dry-run': { type: 'boolean' },
-  },
-  verify: {
-    id: { type: 'string' },
-    base: { type: 'string' },
-    baseline: { type: 'boolean' },
-    refresh: { type: 'boolean' },
-    mutate: { type: 'boolean' },
-    'in-place': { type: 'boolean' },
-    cmd: { type: 'text', join: ' && ' },
-    verify: { type: 'text', join: ' && ' },
-    stokes: { type: 'string', join: ',' },
-    'stokes-ancestor': { type: 'optional-string' },
-    commit: { type: 'string' },
-    range: { type: 'string' },
-    'attest-squash': { type: 'boolean' },
-    'timeout-ms': { type: 'string' },
-  },
-  doctor: {
-    hooks: { type: 'boolean' },
-    'strict-parity': { type: 'boolean' },
-    refs: { type: 'boolean' },
-    'unused-deps': { type: 'boolean' },
-    sessions: { type: 'boolean' },
-    release: { type: 'boolean' },
-    online: { type: 'boolean' },
-    link: { type: 'boolean' },
-    'link-dir': { type: 'string' },
-    'dry-run': { type: 'boolean' },
-  },
-  impact: {
-    files: { type: 'string', join: ',' },
-    file: { type: 'string', join: ',' },
-    map: { type: 'boolean' },
-    limit: { type: 'string' },
-  },
-  run: {
-    'timeout-ms': { type: 'string' },
-    json: { type: 'boolean' },
-  },
-  stokes: {
-    out: { type: 'string' },
-    file: { type: 'string' },
-    contract: { type: 'text' },
-    'no-hmac': { type: 'boolean' },
-    manifest: { type: 'string', join: ',' },
-    ablate: { type: 'boolean' },
-    base: { type: 'string' },
-    samples: { type: 'string' },
-    'timeout-ms': { type: 'string' },
-    'require-hmac': { type: 'boolean' },
-  },
-  task: {},
-  seal: {
-    globs: { type: 'string', join: ',' },
-    accept: { type: 'string', join: ',' },
-    stokes: { type: 'optional-string' },
-    out: { type: 'string' },
-    contract: { type: 'text' },
-    verify: { type: 'text', join: ' && ' },
-    base: { type: 'string' },
-    'timeout-ms': { type: 'string' },
-    'in-place': { type: 'boolean' },
-    list: { type: 'boolean' },
-    check: { type: 'boolean' },
-    clear: { type: 'boolean' },
-  },
-  'require-receipt': {},
-  allow: {
-    why: { type: 'text' },
-    file: { type: 'string' },
-    task: { type: 'string' },
-    once: { type: 'boolean' },
-    permanent: { type: 'boolean' },
-    list: { type: 'boolean' },
-    revoke: { type: 'boolean' },
-    check: { type: 'string' },
-  },
-};
-
-export const TASK_SCHEMAS = {
-  add: {
-    title: { type: 'text' },
-    touches: { type: 'string', join: ',' },
-    verify: { type: 'text', join: ' && ' },
-    stokes: { type: 'string', join: ',' },
-    wave: { type: 'string' },
-    depends: { type: 'string', join: ',' },
-    priority: { type: 'string' },
-    summary: { type: 'text' },
-    notes: { type: 'text' },
-    'no-red': { type: 'string' },
-    start: { type: 'boolean' },
-    id: { type: 'string' },
-  },
-  show: { id: { type: 'string' } },
-  list: {
-    status: { type: 'string' },
-    wave: { type: 'string' },
-    ids: { type: 'string', join: ',' },
-    summary: { type: 'boolean' },
-    stats: { type: 'boolean' },
-    limit: { type: 'string' },
-    compact: { type: 'boolean' },
-  },
-  search: {
-    query: { type: 'text' },
-    file: { type: 'string' },
-    status: { type: 'string' },
-    limit: { type: 'string' },
-    compact: { type: 'boolean' },
-  },
-  pick: {
-    wave: { type: 'string' },
-    limit: { type: 'string' },
-  },
-  'pick-batch': {
-    wave: { type: 'string' },
-    max: { type: 'string' },
-    shared: { type: 'string', join: ',' },
-    skip: { type: 'string', join: ',' },
-    worktree: { type: 'boolean' },
-    'worktree-dir': { type: 'string' },
-    ids: { type: 'string', join: ',' },
-  },
-  start: { id: { type: 'string' } },
-  widen: {
-    add: { type: 'string', join: ',', multiPositional: true },
-    stokes: { type: 'string', join: ',' },
-    why: { type: 'text' },
-    id: { type: 'string' },
-  },
-  checkpoint: {
-    commit: { type: 'string' },
-    id: { type: 'string' },
-  },
-  close: {
-    id: { type: 'string' },
-    'timeout-ms': { type: 'string' },
-    mutate: { type: 'boolean' },
-    stokes: { type: 'string', join: ',' },
-    'in-place': { type: 'boolean' },
-    commit: { type: 'optional-string' },
-    notes: { type: 'text' },
-    'changed-behaviour': { type: 'string' },
-    'no-red': { type: 'string' },
-    'no-run': { type: 'boolean' },
-  },
-  status: { id: { type: 'string' } },
-  'update-status': {
-    id: { type: 'string' },
-    status: { type: 'string' },
-  },
-  correct: {
-    id: { type: 'string' },
-    title: { type: 'text' },
-    touches: { type: 'string', join: ',' },
-    verify: { type: 'text', join: ' && ' },
-    stokes: { type: 'string', join: ',' },
-    wave: { type: 'string' },
-    priority: { type: 'string' },
-    summary: { type: 'text' },
-    depends: { type: 'string', join: ',' },
-    'no-red': { type: 'string' },
-  },
-  annotate: {
-    id: { type: 'string' },
-    notes: { type: 'text' },
-    note: { type: 'text' },
-  },
-  'update-deps': {
-    id: { type: 'string' },
-    depends: { type: 'string', join: ',' },
-  },
-  archive: { ids: { type: 'string', join: ',' } },
-  check: {},
-};
-
 export function getCommandSchema(cmd, sub = null) {
   if (cmd === 'task') {
     const canonical = sub ? (TASK_ALIASES[sub] ?? sub) : null;
     return canonical && Object.hasOwn(TASK_SCHEMAS, canonical) ? TASK_SCHEMAS[canonical] : {};
   }
+  if (cmd === 'stokes') {
+    return sub && Object.hasOwn(STOKES_SCHEMAS, sub) ? STOKES_SCHEMAS[sub] : COMMAND_SCHEMAS.stokes;
+  }
   return cmd && Object.hasOwn(COMMAND_SCHEMAS, cmd) ? COMMAND_SCHEMAS[cmd] : {};
 }
 
-const SPEC_PRIORITY = { boolean: 1, 'optional-string': 2, string: 3, text: 4 };
-const FALLBACK_FLAG_SPECS = (() => {
-  const merged = {};
-  const addAll = (schema) => {
-    for (const [k, spec] of Object.entries(schema)) {
-      const prev = merged[k];
-      if (!prev || (SPEC_PRIORITY[spec.type] || 0) > (SPEC_PRIORITY[prev.type] || 0)) {
-        merged[k] = { ...prev, ...spec };
-      } else {
-        if (spec.join && !prev.join) prev.join = spec.join;
-        if (spec.multiPositional && !prev.multiPositional) prev.multiPositional = true;
-      }
-    }
-  };
-  addAll(GLOBAL_FLAG_SCHEMA);
-  for (const s of Object.values(COMMAND_SCHEMAS)) addAll(s);
-  for (const s of Object.values(TASK_SCHEMAS)) addAll(s);
-  return merged;
-})();
-
-const ALL_FLAG_NAMES = new Set(Object.keys(FALLBACK_FLAG_SPECS));
-const isHelpToken = (arg) => arg === '--help' || arg === '-h' || arg === '--h';
-function isFlagName(token) {
-  if (!token || !token.startsWith('--')) return false;
-  const name = token.slice(2).split('=')[0];
-  return name !== 'help' && name !== 'h' && ALL_FLAG_NAMES.has(name);
-}
-
-// Resolve command (and task subcommand) before parsing flags so per-command schemas govern
-// ambiguous flags like `--summary` (boolean on `task list`, text on `task add`) and `--check`
-// (boolean on `seal`, string on `allow`).
-function resolveCommandPath(argv) {
-  let cmd = null;
-  let sub = null;
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === '--') break;
-    if (arg === '-h') continue;
-    if (arg === '-m') {
-      const next = argv[i + 1];
-      if (next !== undefined && next !== '--' && !isHelpToken(next)) i++;
-      continue;
-    }
-    if (arg.startsWith('-m=')) continue;
-    if (arg.startsWith('--')) {
-      if (arg.includes('=')) continue;
-      const key = arg.slice(2);
-      const spec = GLOBAL_FLAG_SCHEMA[key] ?? FALLBACK_FLAG_SPECS[key];
-      if (spec && spec.type !== 'boolean') {
-        const next = argv[i + 1];
-        if (next !== undefined && next !== '--' && !isHelpToken(next) && !/^--?[A-Za-z]/.test(next) && !next.startsWith('--')) i++;
-      }
-      continue;
-    }
-    if (/^-[A-Za-z]/.test(arg)) continue;
-    if (!cmd) {
-      cmd = arg;
-      if (cmd !== 'task' && cmd !== 'stokes') break;
-    } else if (!sub) {
-      sub = arg;
-      break;
-    }
-  }
-  return { cmd, sub };
-}
+const resolveCommandPath = (argv) => resolveFoundryCommandTokens(argv, { taskAliases: TASK_ALIASES });
 
 export function parseCliArgs(argv) {
-  const { cmd, sub } = resolveCommandPath(argv);
-  const cmdSchema = getCommandSchema(cmd, sub);
-  const specFor = (key) =>
-    (Object.hasOwn(cmdSchema, key) ? cmdSchema[key] : null) ??
-    (Object.hasOwn(GLOBAL_FLAG_SCHEMA, key) ? GLOBAL_FLAG_SCHEMA[key] : null) ??
-    FALLBACK_FLAG_SPECS[key] ??
-    null;
+  const { cmd, sub, cmdIdx, subIdx } = resolveCommandPath(argv);
+  const isKnownCmd = Boolean(
+    cmd &&
+      (cmd === 'help' ||
+        (cmd === 'task' && sub && Object.hasOwn(TASK_HELP, TASK_ALIASES[sub] ?? sub)) ||
+        (cmd === 'stokes' && sub && Object.hasOwn(STOKES_HELP, sub)) ||
+        (cmd !== 'task' && cmd !== 'stokes' && Object.hasOwn(COMMAND_HELP, cmd)))
+  );
+  const cmdSchema = isKnownCmd ? getCommandSchema(cmd, sub) : {};
+  const allowedFlagNames = isKnownCmd
+    ? new Set([...Object.keys(cmdSchema), ...Object.keys(GLOBAL_FLAG_SCHEMA)])
+    : ALL_FLAG_NAMES;
+  const specFor = (key) => {
+    if (Object.hasOwn(cmdSchema, key)) return cmdSchema[key];
+    if (Object.hasOwn(GLOBAL_FLAG_SCHEMA, key)) return GLOBAL_FLAG_SCHEMA[key];
+    return isKnownCmd ? null : (FALLBACK_FLAG_SPECS[key] ?? null);
+  };
 
   const flags = { _: [] };
   const set = (key, value, spec) => {
@@ -494,7 +264,11 @@ export function parseCliArgs(argv) {
       throw new UsageError(`Flag --${key} requires a value.`);
     }
     const join = spec?.join;
-    flags[key] = join && typeof flags[key] === 'string' && typeof value === 'string' ? `${flags[key]}${join}${value}` : value;
+    if (join && typeof flags[key] === 'string' && typeof value === 'string') {
+      flags[key] = flags[key] && value ? `${flags[key]}${join}${value}` : flags[key] || value;
+    } else {
+      flags[key] = value;
+    }
   };
   const takeMorePaths = (key, spec, i) => {
     while (spec?.multiPositional && argv[i + 1] !== undefined && !argv[i + 1].startsWith('-')) {
@@ -528,23 +302,24 @@ export function parseCliArgs(argv) {
       const key = arg.slice(2);
       const spec = specFor(key);
       const next = argv[i + 1];
-      if (spec?.type === 'boolean') {
+      const nextIsCmdOrSub = i + 1 === cmdIdx || i + 1 === subIdx;
+      if (!spec || spec.type === 'boolean') {
         flags[key] = true;
-      } else if (spec?.type === 'text') {
-        if (next !== undefined && next !== '--' && (!next.startsWith('--') || !isFlagName(next))) {
+      } else if (spec.type === 'text') {
+        if (!nextIsCmdOrSub && next !== undefined && next !== '--' && (!next.startsWith('--') || !isFlagName(next, allowedFlagNames))) {
           set(key, argv[++i], spec);
           i = takeMorePaths(key, spec, i);
         } else {
           flags[key] = true;
         }
-      } else if (spec?.type === 'optional-string') {
-        if (next !== undefined && next !== '--' && !isHelpToken(next) && (!next.startsWith('--') || !isFlagName(next))) {
+      } else if (spec.type === 'optional-string') {
+        if (!nextIsCmdOrSub && next !== undefined && next !== '--' && !isHelpToken(next) && (!next.startsWith('--') || !isFlagName(next, allowedFlagNames))) {
           set(key, argv[++i], spec);
           i = takeMorePaths(key, spec, i);
         } else {
           flags[key] = true;
         }
-      } else if (next !== undefined && next !== '--' && !isHelpToken(next) && !next.startsWith('--')) {
+      } else if (!nextIsCmdOrSub && next !== undefined && next !== '--' && !isHelpToken(next) && !next.startsWith('--')) {
         set(key, argv[++i], spec);
         i = takeMorePaths(key, spec, i);
       } else {
@@ -559,7 +334,8 @@ export function parseCliArgs(argv) {
     if (arg === '-m') {
       const next = argv[i + 1];
       const spec = specFor('message');
-      if (next !== undefined && next !== '--' && !isHelpToken(next) && (!next.startsWith('--') || !isFlagName(next))) {
+      const nextIsCmdOrSub = i + 1 === cmdIdx || i + 1 === subIdx;
+      if (!nextIsCmdOrSub && next !== undefined && next !== '--' && !isHelpToken(next) && (!next.startsWith('--') || !isFlagName(next, allowedFlagNames))) {
         set('message', argv[++i], spec);
       } else {
         flags.message = true;
@@ -674,10 +450,15 @@ function validateTaskInvocation(canonicalSub, flags, taskArgs) {
     requireNonEmptyStringFlag(flags, 'stokes', 'foundry task widen', '<path>[,<path>]');
     requireNonEmptyStringFlag(flags, 'why', 'foundry task widen', '"<reason>"');
   } else if (canonicalSub === 'checkpoint') {
-    requireNonEmptyStringFlag(flags, 'commit', 'foundry task checkpoint', '"<msg>"');
+    if (typeof flags.commit !== 'string' || !flags.commit.trim()) {
+      throw new UsageError('foundry task checkpoint requires --commit "<message>"');
+    }
   } else if (canonicalSub === 'close') {
     requireNonEmptyStringFlag(flags, 'stokes', 'foundry task close', '<path>[,<path>]');
     requireNonEmptyStringFlag(flags, 'notes', 'foundry task close', '"<note>"');
+    if (typeof flags.commit === 'string' && !flags.commit.trim()) {
+      throw new UsageError('foundry task close --commit requires a non-empty message when given a value (or omit the value to use the task title).');
+    }
   } else if (canonicalSub === 'update-status') {
     requireNonEmptyStringFlag(flags, 'status', 'foundry task update-status', '<status>');
   } else if (canonicalSub === 'correct') {
@@ -1694,10 +1475,14 @@ function humanOnlyWrite(argv) {
       !flags.once &&
       !flags.permanent &&
       flags.check === undefined &&
+      flags.input === undefined &&
+      flags.payload === undefined &&
       flags._.length === 1;
     return !pureList && !isPureHelpQuery(flags, 1);
   }
-  if (cmd === 'require-receipt') return sub !== undefined;
+  if (cmd === 'require-receipt') {
+    return sub !== undefined || flags.input !== undefined || flags.payload !== undefined;
+  }
   if (cmd === 'seal') {
     const pureRead =
       (flags.list === true || flags.check === true) &&
@@ -1706,6 +1491,14 @@ function humanOnlyWrite(argv) {
       flags.stokes === undefined &&
       flags.accept === undefined &&
       flags.globs === undefined &&
+      flags.out === undefined &&
+      flags.contract === undefined &&
+      flags.verify === undefined &&
+      flags.base === undefined &&
+      flags['timeout-ms'] === undefined &&
+      !flags['in-place'] &&
+      flags.input === undefined &&
+      flags.payload === undefined &&
       flags._.length === 1;
     return !pureRead && !isPureHelpQuery(flags, 1);
   }

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { executeCli } from '../cli/foundry.mjs';
-import { checkHarnessGuard, checkPreCommitGate } from '../lib/code-checks.mjs';
+import { checkHarnessGuard, checkPreCommitGate, checkScope, clearsAgentMarker, commandHasGitCommit } from '../lib/code-checks.mjs';
 import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
 import { openTask } from '../lib/roadmap-reader.mjs';
 import { ensureStokesRepoKey } from '../lib/seal.mjs';
@@ -799,6 +799,132 @@ describe('cheat corpus: canonical key custody guard and fast pre-tool path', () 
       } finally {
         rmSync(traceDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
       }
+    });
+  });
+});
+
+describe('Task 1421 hardening: global flags, dry-run/option bypasses, and command substitutions', () => {
+  it('blocks foundry/node/git global-flag bypasses across harness and pre-commit guards while keeping read-only controls open', () => {
+    withTaskRepo(HONEST_CHECK, ({ repo }) => {
+      const task = openTask(repo);
+      const guard = (command, tool = 'Bash', shell = undefined) =>
+        checkHarnessGuard({ tool, ...(shell ? { shell } : {}), cwd: repo, input: { command } }, repo);
+      const gate = (command, tool = 'Bash', shell = undefined) =>
+        checkPreCommitGate({ call: { tool, ...(shell ? { shell } : {}), cwd: repo, input: { command } }, root: repo, task });
+
+      for (const [command, expectedCode] of [
+        ['foundry --repo . allow scope --why "bypass"', 'AGENT_OVERRIDE_BLOCKED'],
+        ['foundry --stokes p allow scope --why "bypass"', 'AGENT_OVERRIDE_BLOCKED'],
+        ['foundry --cwd . allow scope --why "bypass"', 'AGENT_OVERRIDE_BLOCKED'],
+        ['foundry --json require-receipt off', 'RECEIPT_SWITCH_PROTECTED'],
+        ['foundry --notes x require-receipt off', 'RECEIPT_SWITCH_PROTECTED'],
+        ['foundry --repo=. require-receipt off', 'RECEIPT_SWITCH_PROTECTED'],
+        ['foundry --format json seal --clear', 'SEAL_PROTECTED'],
+        ['foundry --notes x seal --clear', 'SEAL_PROTECTED'],
+        ['foundry --json task correct 001 --verify true', 'TASK_CONTRACT_PROTECTED'],
+        ['foundry --notes x task --notes y correct 001 --verify true', 'TASK_CONTRACT_PROTECTED'],
+        ['foundry task --repo . correct 001 --verify true', 'TASK_CONTRACT_PROTECTED'],
+        ['foundry task --notes x update-status 001 completed', 'TASK_CONTRACT_PROTECTED'],
+        ['foundry task --json update-status 001 completed', 'TASK_CONTRACT_PROTECTED'],
+        ['foundry task --input \'{"id":"001"}\' correct --help', 'TASK_CONTRACT_PROTECTED'],
+        ['node -r ./stub.js cli/foundry.mjs allow scope --why "bypass"', 'AGENT_OVERRIDE_BLOCKED'],
+        ['node --input-type module cli/foundry.mjs require-receipt off', 'RECEIPT_SWITCH_PROTECTED'],
+        ['PATH=/tmp/fake:$PATH foundry --json task close', 'VERIFY_ENV_TAMPER_BLOCKED'],
+        ['PATH=/tmp/fake:$PATH foundry task --json finish', 'VERIFY_ENV_TAMPER_BLOCKED'],
+        ['PATH=/tmp/fake:$PATH foundry --repo . verify', 'VERIFY_ENV_TAMPER_BLOCKED'],
+        ['PATH=/tmp/fake:$PATH foundry --repo . commit -m x --verify true', 'VERIFY_ENV_TAMPER_BLOCKED'],
+      ]) {
+        assert.equal(guard(command)?.code, expectedCode, command);
+      }
+
+      for (const safeCmd of [
+        'foundry --repo . allow --list',
+        'foundry --format json allow --list',
+        'foundry --repo . allow --list > out.txt',
+        'foundry --json seal --check',
+        'foundry --repo . require-receipt --json',
+        'foundry --json task correct --help',
+        'foundry task correct --help --repo .',
+      ]) {
+        assert.equal(guard(safeCmd), null, `safe global-flag control must be allowed: ${safeCmd}`);
+      }
+
+      assert.equal(gate('git --attr-source HEAD commit -m x')?.code, 'COMMIT_WHILE_TASK_OPEN');
+      assert.equal(commandHasGitCommit('git --attr-source HEAD commit -m x', repo), true);
+    });
+  });
+
+  it('blocks git commit --dry-run negation, -- pathspec, and value-option bypasses while allowing real dry-run controls', () => {
+    withTaskRepo(HONEST_CHECK, ({ repo }) => {
+      const task = openTask(repo);
+      const gate = (command) =>
+        checkPreCommitGate({ call: { tool: 'Bash', cwd: repo, input: { command } }, root: repo, task });
+
+      for (const command of [
+        'git commit --dry-run --no-dry-run -m x',
+        'git commit --dry-run --no-dry -m x',
+        'git commit -m x -- --dry-run',
+        'git commit -m x -- --help',
+        'git commit -m x -- -h',
+        'git commit -m x --trailer --dry-run',
+        'git commit -m x --pathspec-from-file --dry-run',
+        'git commit -U --dry-run -m x',
+        'git -c alias.ci="commit --dry-run" ci --no-dry-run -m x',
+      ]) {
+        assert.equal(gate(command)?.code, 'COMMIT_WHILE_TASK_OPEN', command);
+      }
+
+      for (const safeCmd of ['git commit --dry-run', 'git commit --amend --dry-run', 'git commit --dry-run -m "preview"']) {
+        assert.equal(gate(safeCmd), null, safeCmd);
+      }
+    });
+  });
+
+  it('catches commits, harness bypasses, marker clearing, and out-of-scope writes inside command substitutions', () => {
+    withTaskRepo(HONEST_CHECK, ({ repo }) => {
+      writeFileSync(join(repo, 'other.js'), 'export const o = 1;\n');
+      const task = openTask(repo);
+      const guard = (command, tool = 'Bash', shell = undefined) =>
+        checkHarnessGuard({ tool, ...(shell ? { shell } : {}), cwd: repo, input: { command } }, repo);
+      const gate = (command, tool = 'Bash', shell = undefined) =>
+        checkPreCommitGate({ call: { tool, ...(shell ? { shell } : {}), cwd: repo, input: { command } }, root: repo, task });
+
+      for (const [command, tool, shell] of [
+        ['echo $(git commit -m x)', 'Bash'],
+        ['echo "$(git commit -m x)"', 'Bash'],
+        ['echo `git commit -m x`', 'Bash'],
+        ['x=$(git commit -m x)', 'Bash'],
+        ['git commit --dry-run -m "$(git commit -m inner)"', 'Bash'],
+        ['cat <(git commit -m x)', 'Bash'],
+        ['Write-Output (git commit -m x)', 'Bash', 'powershell'],
+        ['Write-Output "$(git commit -m x)"', 'Bash', 'powershell'],
+      ]) {
+        assert.equal(gate(command, tool, shell)?.code, 'COMMIT_WHILE_TASK_OPEN', command);
+      }
+
+      for (const [command, expectedCode] of [
+        ['echo $(foundry allow scope --why "bypass")', 'AGENT_OVERRIDE_BLOCKED'],
+        ['x=$(foundry require-receipt off)', 'RECEIPT_SWITCH_PROTECTED'],
+        ['x=$(foundry seal --clear)', 'SEAL_PROTECTED'],
+        ['echo "$(foundry task correct --id 001 --verify true)"', 'TASK_CONTRACT_PROTECTED'],
+        ['export PATH=/tmp/fake; echo "$(foundry task close)"', 'VERIFY_ENV_TAMPER_BLOCKED'],
+        ['echo $(rm .foundry/archive.jsonl)', 'DIRECT_ROADMAP_EDIT_BLOCKED'],
+        ['x=$(unset CLAUDECODE)', 'AGENT_MARKER_PROTECTED'],
+      ]) {
+        assert.equal(guard(command)?.code, expectedCode, command);
+      }
+
+      assert.equal(clearsAgentMarker('x=$(unset CLAUDECODE)', 'Bash'), true);
+      assert.equal(clearsAgentMarker('echo "$(env -u CLAUDECODE foundry allow)"', 'Bash'), true);
+      assert.equal(
+        checkScope({ root: repo, task, call: { tool: 'Bash', cwd: repo, input: { command: 'echo $(rm other.js)' } } }).code,
+        'OUT_OF_SCOPE_WRITE'
+      );
+
+      // Safe controls: single-quoted text, inert heredocs, and PowerShell double-quoted parens stay allowed
+      assert.equal(gate("echo '$(git commit -m x)'"), null);
+      assert.equal(gate('Write-Output "literal (git commit -m x)"', 'Bash', 'powershell'), null);
+      assert.equal(guard("echo '$(foundry require-receipt off)'"), null);
     });
   });
 });

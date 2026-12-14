@@ -42,8 +42,12 @@ const READ_PATH_FIELDS = [
   'paths',
   'Paths',
 ];
-const HARNESS_RAW_FALLBACK_RE =
-  /\b(?:foundry(?:\.mjs|\.cmd)?(?:\\?["'])?\s+(?:allow|require-receipt|seal|task\s+(?:correct|update-status))|overrides\.jsonl|stokes-keys|STOKES_SIGMA_HMAC_KEY|CLAUDE_PLUGIN_DATA|FOUNDRY_PLUGIN_DATA|PLUGIN_DATA|CLAUDE_PLUGIN_ROOT|FOUNDRY_PLUGIN_ROOT|PLUGIN_ROOT|CLAUDECODE|ANTIGRAVITY_AGENT|ANTIGRAVITY_CONVERSATION_ID|CODEX_THREAD_ID|CODEX_SANDBOX|ROADMAP\.jsonl|git\s+(?:replace|update-index|config))\b|(?:^|[/\\'"`\s,(])(?:\.foundry(?=$|[/\\'"`\s,)])|\.foundry\.json(?=$|['"`\s,)])|\.git[/\\](?:hooks|config|info[/\\]exclude|refs[/\\]replace)(?=$|[/\\'"`\s,)])|[^\s'"`]+\.seal\.json(?=$|['"`\s,)]))/i;
+const RAW_FLAG_GAP =
+  '(?:--?[^\\s=;|&"\'`()\\\\]+(?:=(?:"(?:[^"\\r\\n\\\\]|\\\\.){0,80}"|\'(?:[^\'\\r\\n\\\\]|\\\\.){0,80}\'|\\\\"(?:[^"\\r\\n\\\\]|\\\\.){0,80}\\\\"|[^\\s;|&"\'`()\\\\]+)|\\s+(?:"(?:[^"\\r\\n\\\\]|\\\\.){0,80}"|\'(?:[^\'\\r\\n\\\\]|\\\\.){0,80}\'|\\\\"(?:[^"\\r\\n\\\\]|\\\\.){0,80}\\\\"|[^\\s;|&"\'`()\\\\-]+))?\\s+){0,12}';
+const HARNESS_RAW_FALLBACK_RE = new RegExp(
+  `\\b(?:foundry(?:\\.mjs|\\.cmd)?(?:\\\\?["'])?\\s+${RAW_FLAG_GAP}(?:allow|require-receipt|seal|task\\s+${RAW_FLAG_GAP}(?:correct|update-status))|overrides\\.jsonl|stokes-keys|STOKES_SIGMA_HMAC_KEY|CLAUDE_PLUGIN_DATA|FOUNDRY_PLUGIN_DATA|PLUGIN_DATA|CLAUDE_PLUGIN_ROOT|FOUNDRY_PLUGIN_ROOT|PLUGIN_ROOT|CLAUDECODE|ANTIGRAVITY_AGENT|ANTIGRAVITY_CONVERSATION_ID|CODEX_THREAD_ID|CODEX_SANDBOX|ROADMAP\\.jsonl|git\\s+${RAW_FLAG_GAP}(?:replace|update-index|config|commit\\b[^\\r\\n;|&]{0,160}?--no-verify))\\b|(?:^|[/\\\\'"\`\\s,(])(?:\\.foundry(?=$|[/\\\\'"\`\\s,)])|\\.foundry\\.json(?=$|['"\`\\s,)])|\\.git[/\\\\](?:hooks|config|info[/\\\\]exclude|refs[/\\\\]replace)(?=$|[/\\\\'"\`\\s,)])|[^\\s'"\`]+\\.seal\\.json(?=$|['"\`\\s,)]))`,
+  'i'
+);
 
 function normCmpPath(p) {
   const s = canonicalPath(p).replace(/\\/g, '/').replace(/\/+$/, '');
@@ -309,7 +313,12 @@ async function main() {
     }
 
     // 4b. Pre-commit laundering gate (catches shell-written shortcuts, hidden index flags, and replace refs before HEAD advances)
-    if (isShellTool && commandHasGitCommit(command, call.cwd || root)) {
+    if (
+      isShellTool &&
+      commandHasGitCommit(command, call.cwd || root, {
+        isPowerShell: call?.shell === 'powershell' || call?.tool === 'PowerShell',
+      })
+    ) {
       const preCommitDeny = checkPreCommitGate({ call, root, task: getTask() });
       if (preCommitDeny) {
         decide(host, preCommitDeny);

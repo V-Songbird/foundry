@@ -665,4 +665,86 @@ describe('tree-bound commit receipts (Foundry-Tree / Foundry-Diff) and squash-su
       assert.deepEqual(wtAfter, [], `leaked temp worktrees: ${wtAfter.join(', ')}`);
     }
   });
+
+  it('resolves CLI flag collisions across subcommands, preserves positionals on unknown flags, and enforces strict humanOnlyWrite boundaries', () => {
+    withRangeRepo((repo) => {
+      executeCli(['task', 'add', '--title', 'Collision check', '--touches', 'mod.js', '--verify', 'node check.mjs'], repo);
+      executeCli(['task', 'start', '001'], repo);
+
+      // 1. Ambiguous boolean/optional-string flags before subcommand/command do not swallow subcommand names
+      const summaryList = executeCli(['task', '--summary', 'list'], repo);
+      assert.equal(summaryList.exitCode, 0);
+      assert.equal(summaryList.payload.ok, true);
+      assert.equal(summaryList.payload.total, 1);
+      assert.deepEqual(summaryList.payload.counts, { in_progress: 1 });
+
+      const checkSeal = executeCli(['--check', 'seal'], repo);
+      assert.equal(checkSeal.exitCode, 0);
+      assert.equal(checkSeal.payload.ok, true);
+
+      const stokesSealHelp = executeCli(['--stokes', 'seal', '--help'], repo);
+      assert.equal(stokesSealHelp.exitCode, 0);
+      assert.equal(stokesSealHelp.payload.command, 'seal');
+
+      const stokesAncHelp = executeCli(['--stokes-ancestor', 'verify', '--help'], repo);
+      assert.equal(stokesAncHelp.exitCode, 0);
+      assert.equal(stokesAncHelp.payload.command, 'verify');
+
+      // 2. Unknown or other-command flags do not swallow command/subcommand tokens or positional args
+      assert.throws(
+        () => executeCli(['--bogus', 'task', 'status'], repo),
+        (err) => err?.code === 'USAGE_ERROR' && /Unknown flag --bogus for foundry task status/.test(err.message)
+      );
+      assert.throws(
+        () => executeCli(['task', '--bogus', 'status'], repo),
+        (err) => err?.code === 'USAGE_ERROR' && /Unknown flag --bogus for foundry task status/.test(err.message)
+      );
+      assert.throws(
+        () => executeCli(['verify', '--summary', 'HEAD'], repo),
+        (err) => err?.code === 'USAGE_ERROR' && /Unknown flag --summary for foundry verify/.test(err.message)
+      );
+      assert.throws(
+        () => executeCli(['stokes', 'verify', '--contract', 'law a'], repo),
+        (err) => err?.code === 'USAGE_ERROR' && /Unknown flag --contract for foundry stokes verify/.test(err.message)
+      );
+
+      // 3. Flag-like text belonging to another command works in text flags; empty explicit --commit "" fails closed
+      const noteRes = executeCli(['task', 'annotate', '--id', '001', '--notes', '--strict'], repo);
+      assert.equal(noteRes.exitCode, 0);
+      assert.throws(
+        () => executeCli(['task', 'close', '001', '--commit', ''], repo),
+        (err) => err?.code === 'USAGE_ERROR' && /--commit requires a non-empty message/.test(err.message)
+      );
+      assert.throws(
+        () => executeCli(['task', 'checkpoint'], repo),
+        (err) => err?.code === 'USAGE_ERROR' && /requires --commit "<message>"/.test(err.message)
+      );
+
+      // 4. task --commit close / finish resolves close subcommand without swallowing close/finish
+      writeFileSync(join(repo, 'mod.js'), 'export const a = 2;\nexport const b = 1;\n');
+      writeFileSync(join(repo, 'mod.test.mjs'), "const m = await import('./mod.js');\nif (m.a !== 2) process.exit(1);\n");
+      executeCli(['task', 'widen', '001', '--add', 'mod.test.mjs', '--why', 'add regression test'], repo);
+      const commitClose = executeCli(['task', '--commit', 'close', '--id', '001'], repo);
+      assert.equal(commitClose.exitCode, 0, JSON.stringify(commitClose.payload));
+      assert.equal(commitClose.payload.commit.committed, true);
+
+      // 5. humanOnlyWrite blocks write-flag / --input smuggling on read-only paths of allow, seal, and require-receipt
+      const cliPath = join(FOUNDRY_ROOT, 'cli', 'foundry.mjs');
+      const agentEnv = { ...process.env, CLAUDECODE: '1' };
+      for (const args of [
+        ['allow', '--list', '--input', '{"why":"x"}'],
+        ['require-receipt', '--input', '{"x":1}'],
+        ['seal', '--list', '--out', 'evil.json'],
+        ['seal', '--check', '--input', '{"x":1}'],
+      ]) {
+        const res = spawnSync(process.execPath, [cliPath, ...args, '--repo', repo], {
+          env: agentEnv,
+          encoding: 'utf8',
+          windowsHide: true,
+        });
+        assert.equal(res.status, 1, args.join(' '));
+        assert.equal(JSON.parse(res.stdout.trim()).code, 'HUMAN_ONLY', args.join(' '));
+      }
+    });
+  });
 });

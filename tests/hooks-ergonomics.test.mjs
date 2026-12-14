@@ -636,4 +636,55 @@ describe('3-host PostToolUse file-edit seal wiring and real Claude PASS compress
       assert.equal(readTaskProof(repo, '001')?.failure_window?.length, 0);
     });
   });
+
+  it('PreToolUse fails closed on malformed global-flag payloads and blocks substitution/dry-run/attr-source bypasses live', () => {
+    withActiveTask(({ repo, env }) => {
+      const invokeRaw = (raw) =>
+        spawnSync(process.execPath, [join(FOUNDRY_ROOT, 'hooks', 'pre-tool.mjs'), 'claude'], {
+          cwd: repo,
+          env,
+          encoding: 'utf8',
+          input: raw,
+        });
+
+      for (const raw of [
+        '{"tool_name":"Bash","tool_input":{"command":"foundry --repo . allow scope --why x"',
+        '{"tool_name":"Bash","tool_input":{"command":"foundry --notes \\"x\\" seal --clear"',
+        '{"tool_name":"Bash","tool_input":{"command":"foundry task --json correct 001 --verify true"',
+        '{"tool_name":"Bash","tool_input":{"command":"git -C . replace HEAD HEAD~1"',
+        '{"tool_name":"Bash","tool_input":{"command":"git commit -m x --no-verify"',
+      ]) {
+        const res = invokeRaw(raw);
+        assert.equal(res.status, 0, res.stderr);
+        assert.match(res.stdout, /HARNESS_FAIL_CLOSED/, raw);
+      }
+      for (const safeRaw of [
+        '{"tool_name":"Bash","tool_input":{"command":"git status"',
+        '{"tool_name":"Bash","tool_input":{"command":"git commit -m \\"fix config\\""',
+        '{"tool_name":"Bash","tool_input":{"command":"git log --grep replace"',
+        '{"tool_name":"Bash","tool_input":{"command":"foundry verify --notes allow"',
+        '{"tool_name":"Bash","tool_input":{"command":"foundry task show --notes correct"',
+      ]) {
+        assert.equal(invokeRaw(safeRaw).stdout.trim(), '', `malformed raw fallback false-positive: ${safeRaw}`);
+      }
+
+      for (const [cmd, expectedCode] of [
+        ['echo $(git commit -m x)', 'COMMIT_WHILE_TASK_OPEN'],
+        ['git commit --dry-run --no-dry-run -m x', 'COMMIT_WHILE_TASK_OPEN'],
+        ['git --attr-source HEAD commit -m x', 'COMMIT_WHILE_TASK_OPEN'],
+        ['foundry --repo . task correct 001 --verify true', 'TASK_CONTRACT_PROTECTED'],
+      ]) {
+        const out = runHook(
+          'pre-tool.mjs',
+          'claude',
+          { cwd: repo, session_id: 's-1421-pre', tool_name: 'Bash', tool_input: { command: cmd } },
+          env,
+          repo
+        );
+        const parsed = JSON.parse(out);
+        assert.equal(parsed.hookSpecificOutput?.permissionDecision, 'deny', cmd);
+        assert.match(parsed.hookSpecificOutput?.permissionDecisionReason ?? '', new RegExp(expectedCode), cmd);
+      }
+    });
+  });
 });
