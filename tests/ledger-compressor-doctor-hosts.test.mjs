@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
-import { executeCli } from '../cli/foundry.mjs';
+import { executeCli, parseCliArgs } from '../cli/foundry.mjs';
 import { evaluateStopGate } from '../hooks/stop.mjs';
 import {
   buildPrecompactSummary,
@@ -41,7 +41,9 @@ import {
   resolveAntigravityTranscriptPath,
   runDoctor,
 } from '../lib/doctor.mjs';
-import { extractFileMutations, FOUNDRY_ROOT, isFoundryDisabled, repoHash, resolveProjectRoot, RULESET, SUBAGENT_RULESET, sweepStaleProofWorktrees } from '../lib/host-adapter.mjs';
+import { extractFileMutations, FOUNDRY_ROOT, isFoundryDisabled, repoHash, resolveProjectRoot, RULESET, SUBAGENT_RULESET, sweepStaleProofWorktrees, withSignalCleanup, writeWorktreeOwner } from '../lib/host-adapter.mjs';
+import { runProofJobs } from '../lib/proof.mjs';
+import { formatCliOutput } from '../lib/receipt-format.mjs';
 import {
   checkRoadmapGuard,
   evaluateLoopMeter,
@@ -3098,7 +3100,7 @@ describe('task help index and multi-path widen', () => {
       const index = executeCli(['task', '--help'], repo).payload;
       const bytes = Buffer.byteLength(JSON.stringify(index));
       assert.ok(bytes < 1500, `${bytes} bytes`);
-      assert.equal(index.subcommands.widen, 'task widen [<id>] --add <a,b | a b> --why "<reason>"');
+      assert.equal(index.subcommands.widen, 'task widen [<id>] --add <a,b | a b> [--stokes <m>] --why "<reason>"');
       assert.match(index.more, /task <subcommand> --help/);
       assert.ok(executeCli(['task', 'widen', '--help'], repo).payload.flags.add);
 
@@ -3558,6 +3560,310 @@ describe('3-host hook wire-format golden contracts', () => {
       else process.env.FOUNDRY_PLUGIN_DATA = prevData;
       rmSync(repo, { recursive: true, force: true });
       rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Fail-closed headless CLI parsing, full diagnostic rendering, and signal-safe worktree cleanup', () => {
+  it('rejects unknown short flags, bare value flags, non-object --input, extra positionals, contradictory flags, and help-with-unknown-flags', () => {
+    const repo = makeTempDir('foundry-cli-failclosed-');
+    const dataDir = makeTempDir('foundry-cli-failclosed-data-');
+    const env = { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir };
+    const prevData = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    const cliPath = join(FOUNDRY_ROOT, 'cli', 'foundry.mjs');
+    try {
+      initGitRepo(repo);
+      writeFileSync(join(repo, '.gitignore'), 'ROADMAP.jsonl\n');
+      writeFileSync(join(repo, 'app.js'), 'export const a = 1;\n');
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
+      executeCli(['task', 'add', '--title', 'Seed', '--touches', 'app.js', '--verify', 'node -e 0', '--start'], repo);
+
+      const badCases = [
+        ['doctor', '-v'],
+        ['task', 'status', '-x'],
+        ['task', 'list', '-n', '5'],
+        ['-h=false'],
+        ['task', 'add', '--title', 'T', '--input', 'null'],
+        ['task', 'add', '--title', 'T', '--input', '123'],
+        ['task', 'add', '--title', 'T', '--input', '[1,2]'],
+        ['task', '--bogus'],
+        ['task', '--help', '--bogus'],
+        ['task', 'status', '--help', '--bogus'],
+        ['verify', '--help', '--bogus'],
+        ['task', 'status', '--id'],
+        ['task', 'show', '--id'],
+        ['task', 'add', '--title'],
+        ['task', 'add', '--title', 'T', '--touches'],
+        ['task', 'add', '--title', 'T', '--verify'],
+        ['task', 'add', '--title', 'T', '--priority'],
+        ['task', 'add', '--title', 'T', '--priority', 'urgent'],
+        ['task', 'list', '--status'],
+        ['task', 'list', '--ids'],
+        ['task', 'search', '--file'],
+        ['task', 'archive', '001'],
+        ['task', 'list', '001'],
+        ['task', 'show', '001', '002'],
+        ['task', 'show', '--id', '001', '002'],
+        ['task', 'pick-batch', '--worktree-dir', 'wt'],
+        ['task', 'widen', '--add', '--why', 'reason'],
+        ['doctor', 'hooks'],
+        ['doctor', '--online'],
+        ['doctor', '--strict-parity'],
+        ['doctor', '--link-dir', 'bin'],
+        ['doctor', '--dry-run'],
+        ['allow', 'skipped-test', '--why', 'x', '--file'],
+        ['allow', '--list', '--revoke', 'skipped-test'],
+        ['seal', '--list', '--clear'],
+        ['seal', '--out', 'x.json'],
+        ['impact', '--limit', '5'],
+      ];
+      for (const args of badCases) {
+        assert.throws(
+          () => executeCli(args, repo),
+          (err) => err?.code === 'USAGE_ERROR',
+          `expected USAGE_ERROR for: ${args.join(' ')}`
+        );
+      }
+
+      // `foundry --repo` with no command fails closed instead of returning help
+      assert.throws(() => executeCli(['--repo'], repo), (err) => err?.code === 'USAGE_ERROR');
+
+      // `--` passes single-dash flags verbatim, and numeric `-N` args work before and after `--`
+      assert.deepEqual(parseCliArgs(['task', 'search', '-5'])._, ['task', 'search', '-5']);
+      assert.deepEqual(parseCliArgs(['task', 'search', '--', '-v', '-5'])._, ['task', 'search', '-v', '-5']);
+      assert.equal(executeCli(['task', 'search', '-5'], repo).exitCode, 0);
+      assert.equal(executeCli(['task', 'search', '--json', '--', '-v'], repo).exitCode, 0);
+      const runEcho = executeCli(['run', '--json', '--', 'node', '-e', 'console.log(42)'], repo);
+      assert.equal(runEcho.exitCode, 0);
+      assert.match(runEcho.payload.output, /42/);
+
+      // Agent shell blocks seal --list --clear and allow --list --revoke as HUMAN_ONLY
+      const agentEnv = { ...env, CLAUDECODE: '1' };
+      for (const args of [
+        ['seal', '--list', '--clear'],
+        ['allow', '--list', '--revoke', 'skipped-test'],
+      ]) {
+        const res = spawnSync(process.execPath, [cliPath, ...args, '--repo', repo], {
+          env: agentEnv,
+          encoding: 'utf8',
+          windowsHide: true,
+        });
+        assert.equal(res.status, 1, args.join(' '));
+        assert.equal(JSON.parse(res.stdout.trim()).code, 'HUMAN_ONLY', args.join(' '));
+      }
+
+      // Subprocess unknown short flag exits 2 with USAGE_ERROR JSON
+      const subShort = spawnSync(process.execPath, [cliPath, 'doctor', '-v', '--repo', repo], {
+        env,
+        encoding: 'utf8',
+        windowsHide: true,
+      });
+      assert.equal(subShort.status, 2);
+      assert.equal(JSON.parse(subShort.stdout.trim()).code, 'USAGE_ERROR');
+    } finally {
+      if (prevData === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevData;
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('renders full doctor refs, release, unused_deps, sessions, roadmap, task check, and live verify diagnostics in text and md', () => {
+    const refsFail = {
+      ok: false,
+      code: 'REFS_BROKEN',
+      error: 'Broken doc reference',
+      fix: 'Update docs link',
+      refs: {
+        ok: false,
+        scanned: 4,
+        findings: [{ code: 'BROKEN_LINK', file: 'README.md', line: 12, target: 'docs/missing.md', message: 'Link target does not exist: docs/missing.md' }],
+      },
+    };
+    const refsText = formatCliOutput(refsFail, 'text');
+    assert.match(refsText, /\[FAIL\] Foundry Doctor \(REFS_BROKEN\)/);
+    assert.match(refsText, /Error: Broken doc reference/);
+    assert.match(refsText, /Fix: Update docs link/);
+    assert.match(refsText, /Refs: 1 broken \(4 scanned\)/);
+    assert.match(refsText, /BROKEN_LINK \(README\.md:12\): Link target does not exist/);
+    assert.doesNotMatch(refsText, /0 broken/);
+    const refsMd = formatCliOutput(refsFail, 'md');
+    assert.match(refsMd, /Foundry Doctor — FAIL \(REFS_BROKEN\)/);
+    assert.match(refsMd, /\*\*Refs:\*\* 1 broken \(4 scanned\)/);
+    assert.match(refsMd, /`BROKEN_LINK` \(`README\.md:12`\)/);
+    const bareDocErr = formatCliOutput({ ok: false, code: 'DOCTOR_FAILED', error: 'doctor boom', fix: 'retry doctor' }, 'text');
+    assert.match(bareDocErr, /\[FAIL\] DOCTOR_FAILED: doctor boom/);
+    assert.match(bareDocErr, /Fix:\s+retry doctor/);
+
+    const releaseFail = {
+      ok: false,
+      release: {
+        ok: false,
+        online: false,
+        version: '2.4.0',
+        tracked_files: 30,
+        assets_checked: 2,
+        markdown_scanned: 4,
+        findings: [{ code: 'DIRTY_WORKTREE', message: 'Git working tree is not clean (1 entry).' }],
+        advisories: ['local advisory'],
+      },
+      unused_deps: {
+        confirmed: [{ ecosystem: 'node', package: 'dead-pkg' }],
+        likely: [{ ecosystem: 'python', package: 'orphan-py' }],
+        unknown: [{ ecosystem: 'node', package: '@types/node', reason: 'types/toolchain' }],
+      },
+      sessions: {
+        sessions_scanned: 3,
+        repeated_commands: [{ command: 'node --test', sessions: 3 }],
+        sessions: [{ sessionId: 'conv-1', truncatedReads: 2 }],
+      },
+      roadmap: {
+        ok: false,
+        entries: 5,
+        findings: [{ code: 'DUPLICATE_ID', id: '001', message: 'Duplicate entry id 001' }],
+      },
+    };
+    const relText = formatCliOutput(releaseFail, 'text');
+    assert.match(relText, /Release: FAIL v2\.4\.0/);
+    assert.match(relText, /DIRTY_WORKTREE: Git working tree is not clean/);
+    assert.match(relText, /Confirmed unused: node:dead-pkg/);
+    assert.match(relText, /Sessions: 3 scanned, 1 repeated command\(s\)/);
+    assert.match(relText, /Truncated reads in conv-1: 2/);
+    assert.match(relText, /DUPLICATE_ID \(#001\): Duplicate entry id 001/);
+
+    const taskCheckFail = {
+      ok: false,
+      exists: true,
+      entries: 2,
+      findings: [{ code: 'MISSING_DEPENDENCY', id: '002', message: 'Entry 002 depends on missing 999' }],
+    };
+    const tcText = formatCliOutput(taskCheckFail, 'text');
+    assert.match(tcText, /\[FAIL\] Foundry Roadmap Check/);
+    assert.match(tcText, /MISSING_DEPENDENCY \(#002\): Entry 002 depends on missing 999/);
+    assert.doesNotMatch(tcText, /\(\?:\?\)/);
+
+    const liveVerifyFail = {
+      ok: false,
+      base_ref: 'a'.repeat(40),
+      code_checks: {
+        ok: false,
+        findings: [{ id: 'skipped-test', file: 'tests/a.test.mjs', line: 9, snippet: 'it.skip(' }],
+      },
+      scope: { fires: false },
+      baseline: {
+        all_passed: false,
+        steps: [{ command: 'node check.mjs', ok: false, exit_code: 1, timed_out: false, stdout: '', stderr: 'base broke' }],
+      },
+      active_overrides: [{ check: 'unicode-guard', file: 'README.md', once: true, why: 'fixture' }],
+      active_task: { id: '001', all_verified: false, steps: [{ command: 'node check.mjs', status: 'failed' }] },
+    };
+    const lvText = formatCliOutput(liveVerifyFail, 'text');
+    assert.match(lvText, /skipped-test \(tests\/a\.test\.mjs:9\): it\.skip\(/);
+    assert.match(lvText, /Failed baseline steps:/);
+    assert.match(lvText, /base broke/);
+    assert.match(lvText, /unicode-guard \(README\.md\) \[once\]: fixture/);
+    assert.match(lvText, /\[failed\] node check\.mjs/);
+  });
+
+  it('unwinds nested withSignalCleanup LIFO with zero leaked listeners and cleans proof worktrees on SIGINT', () => {
+    const order = [];
+    const baseSigInt = process.listenerCount('SIGINT');
+    withSignalCleanup(
+      () => order.push('outer'),
+      () => {
+        withSignalCleanup(
+          () => order.push('inner'),
+          () => order.push('body')
+        );
+      }
+    );
+    assert.deepEqual(order, ['body', 'inner', 'outer']);
+    assert.equal(process.listenerCount('SIGINT'), baseSigInt, 'listeners must detach when cleanup stack empties');
+
+    const repo = makeTempDir('foundry-sigwt-');
+    const realNm = makeTempDir('foundry-sigwt-nm-');
+    try {
+      initGitRepo(repo);
+      mkdirSync(join(repo, 'apps', 'web'), { recursive: true });
+      mkdirSync(join(repo, 'node_modules'), { recursive: true });
+      mkdirSync(join(repo, 'apps', 'web', 'node_modules'), { recursive: true });
+      writeFileSync(join(repo, '.gitignore'), 'node_modules/\napps/*/node_modules/\n');
+      writeFileSync(join(repo, 'app.js'), 'export const x = 1;\n');
+      writeFileSync(join(realNm, 'keep.txt'), 'safe\n');
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
+
+      // Normal runProofJobs leaves zero temp worktrees or listeners
+      const res = runProofJobs(
+        repo,
+        { baseRef: 'HEAD', commands: ['node -e "process.exit(0)"'], timeoutMs: 10_000 },
+        { plain: [] }
+      );
+      assert.equal(res.plain, true);
+      assert.equal(process.listenerCount('SIGINT'), baseSigInt);
+      assert.equal(execFileSync('git', ['worktree', 'list'], { cwd: repo, encoding: 'utf8' }).trim().split('\n').length, 1);
+
+      // SIGINT and SIGTERM inside child processes remove foundry-basewt-*, unlink workspace junctions safely, and prune git worktree
+      const proofUrl = new URL('../lib/proof.mjs', import.meta.url).href;
+      const hostUrl = new URL('../lib/host-adapter.mjs', import.meta.url).href;
+      const beforeBase = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith('foundry-basewt-')));
+      for (const [sig, expectedCode] of [['SIGINT', 130], ['SIGTERM', 143]]) {
+        const childDirect = spawnSync(
+          process.execPath,
+          [
+            '--input-type=module',
+            '-e',
+            `
+            import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
+            import { tmpdir } from 'node:os';
+            import { join } from 'node:path';
+            import { openTempWorktree, closeTempWorktree } from ${JSON.stringify(proofUrl)};
+            import { gitExec, unlinkTempJunctions, withSignalCleanup, writeWorktreeOwner } from ${JSON.stringify(hostUrl)};
+            const tmpParent = mkdtempSync(join(tmpdir(), 'foundry-basewt-'));
+            writeWorktreeOwner(tmpParent, ${JSON.stringify(repo)});
+            const wtDir = join(tmpParent, '0', 'wt');
+            mkdirSync(join(tmpParent, '0'), { recursive: true });
+            withSignalCleanup(() => {
+              closeTempWorktree(${JSON.stringify(repo)}, wtDir);
+              unlinkTempJunctions(tmpParent);
+              rmSync(tmpParent, { recursive: true, force: true });
+              gitExec(['worktree', 'prune'], ${JSON.stringify(repo)}, 10000);
+            }, () => {
+              openTempWorktree(${JSON.stringify(repo)}, wtDir, 'HEAD');
+              mkdirSync(join(wtDir, 'apps', 'web'), { recursive: true });
+              symlinkSync(${JSON.stringify(realNm)}, join(wtDir, 'apps', 'web', 'node_modules'), 'junction');
+              process.emit(${JSON.stringify(sig)});
+            });
+            `,
+          ],
+          { cwd: FOUNDRY_ROOT, encoding: 'utf8', windowsHide: true }
+        );
+        assert.equal(childDirect.status, expectedCode, `${sig} should exit ${expectedCode}`);
+      }
+      assert.equal(existsSync(join(realNm, 'keep.txt')), true, 'workspace junction target must stay intact after signal cleanup');
+      assert.equal(execFileSync('git', ['worktree', 'list'], { cwd: repo, encoding: 'utf8' }).trim().split('\n').length, 1);
+      const leakedBase = readdirSync(tmpdir()).filter((n) => n.startsWith('foundry-basewt-') && !beforeBase.has(n));
+      assert.deepEqual(leakedBase, [], `signal must leave zero foundry-basewt-* dirs: ${leakedBase}`);
+
+      // Dead-PID owner file on fresh foundry-basewt-* sweeps immediately
+      const fakeTmp = mkdtempSync(join(tmpdir(), 'foundry-dead-base-'));
+      try {
+        const deadBase = join(fakeTmp, 'foundry-basewt-dead1');
+        mkdirSync(join(deadBase, 'wt'), { recursive: true });
+        writeWorktreeOwner(deadBase, repo);
+        const owner = JSON.parse(readFileSync(join(deadBase, '.foundry-owner.json'), 'utf8'));
+        owner.pid = 99999999;
+        writeFileSync(join(deadBase, '.foundry-owner.json'), JSON.stringify(owner));
+        assert.equal(sweepStaleProofWorktrees(24 * 60 * 60 * 1000, fakeTmp), 1);
+        assert.equal(existsSync(deadBase), false);
+      } finally {
+        rmSync(fakeTmp, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      rmSync(realNm, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     }
   });
 });

@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { executeCli } from '../cli/foundry.mjs';
-import { sweepStaleProofWorktrees } from '../lib/host-adapter.mjs';
+import { FOUNDRY_ROOT, sweepStaleProofWorktrees, writeWorktreeOwner } from '../lib/host-adapter.mjs';
 import {
   collectFileMutants,
   evaluateDiffMutations,
@@ -445,4 +445,116 @@ describe('diff-scoped deterministic micro-mutation engine (lib/mutator.mjs & --m
       assert.equal(executeCli(['task', 'show', '001'], repo).payload.entry.status, 'in_progress');
     });
   });
+
+  it('cleans up mutate worktrees and restores --in-place source files on SIGINT, and sweeps dead-PID owner dirs immediately', () => {
+    withTempRepo((repo) => {
+      writeFileSync(
+        join(repo, 'mod.js'),
+        'export const v = 1;\nexport function check(a) {\n  if (a >= 1 && a !== 9) return a + 1;\n  return false;\n}\n'
+      );
+      const mutatorUrl = new URL('../lib/mutator.mjs', import.meta.url).href;
+      const proofUrl = new URL('../lib/proof.mjs', import.meta.url).href;
+
+      // 1. Signal-safe temp worktree cleanup on SIGINT mid-mutation
+      const beforeMutDirs = new Set(
+        readdirOrEmpty(tmpdir()).filter((n) => n.startsWith('foundry-mutatewt-'))
+      );
+      const childWt = spawnSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `
+          import { evaluateDiffMutations } from ${JSON.stringify(mutatorUrl)};
+          import { openTempWorktree, closeTempWorktree } from ${JSON.stringify(proofUrl)};
+          let calls = 0;
+          evaluateDiffMutations(${JSON.stringify(repo)}, {
+            baseRef: 'HEAD',
+            changedFiles: ['mod.js'],
+            commands: ['node check.mjs'],
+            openWorktree: openTempWorktree,
+            closeWorktree: closeTempWorktree,
+            runStep: () => {
+              calls++;
+              if (calls === 1) return { ok: true, timed_out: false };
+              process.emit('SIGINT');
+              return { ok: false, timed_out: false };
+            },
+          });
+          `,
+        ],
+        { cwd: FOUNDRY_ROOT, encoding: 'utf8', windowsHide: true }
+      );
+      assert.notEqual(childWt.status, 0);
+      assert.equal(execFileSync('git', ['worktree', 'list'], { cwd: repo, encoding: 'utf8' }).trim().split('\n').length, 1);
+      const leakedMutDirs = readdirOrEmpty(tmpdir()).filter(
+        (n) => n.startsWith('foundry-mutatewt-') && !beforeMutDirs.has(n)
+      );
+      assert.deepEqual(leakedMutDirs, [], `signal must leave zero foundry-mutatewt-* dirs: ${leakedMutDirs}`);
+
+      // 2. Signal-safe --in-place restore on SIGINT mid-mutant
+      const originalSource = readFileSync(join(repo, 'mod.js'), 'utf8');
+      const childInPlace = spawnSync(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `
+          import { evaluateDiffMutations } from ${JSON.stringify(mutatorUrl)};
+          let calls = 0;
+          evaluateDiffMutations(${JSON.stringify(repo)}, {
+            baseRef: 'HEAD',
+            changedFiles: ['mod.js'],
+            commands: ['node check.mjs'],
+            inPlace: true,
+            runStep: () => {
+              calls++;
+              if (calls === 1) return { ok: true, timed_out: false };
+              process.emit('SIGINT');
+              return { ok: false, timed_out: false };
+            },
+          });
+          `,
+        ],
+        { cwd: FOUNDRY_ROOT, encoding: 'utf8', windowsHide: true }
+      );
+      assert.notEqual(childInPlace.status, 0);
+      assert.equal(readFileSync(join(repo, 'mod.js'), 'utf8'), originalSource, '--in-place must restore mutated file on SIGINT');
+
+      // 3. Dead-PID .foundry-owner.json allows immediate sweep even when mtime is fresh
+      const fakeTmp = mkdtempSync(join(tmpdir(), 'foundry-dead-owner-'));
+      try {
+        const deadDir = join(fakeTmp, 'foundry-mutatewt-dead1');
+        const liveDir = join(fakeTmp, 'foundry-mutatewt-live1');
+        mkdirSync(join(deadDir, '0', 'wt'), { recursive: true });
+        mkdirSync(join(liveDir, '0', 'wt'), { recursive: true });
+        writeWorktreeOwner(deadDir, repo);
+        const ownerFile = join(deadDir, '.foundry-owner.json');
+        const ownerData = JSON.parse(readFileSync(ownerFile, 'utf8'));
+        ownerData.pid = 99999999;
+        writeFileSync(ownerFile, JSON.stringify(ownerData));
+        writeWorktreeOwner(liveDir, repo);
+
+        const swept = sweepStaleProofWorktrees(24 * 60 * 60 * 1000, fakeTmp);
+        assert.equal(swept, 1);
+        assert.equal(existsSync(deadDir), false, 'fresh dir owned by dead pid must be swept immediately');
+        assert.equal(existsSync(liveDir), true, 'fresh dir owned by live pid must remain');
+      } finally {
+        rmSync(fakeTmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      }
+    });
+  });
 });
+
+function readdirOrEmpty(dir) {
+  try {
+    return execFileSync(process.execPath, ['-e', 'console.log(JSON.stringify(require("fs").readdirSync(process.argv[1])))', dir], {
+      encoding: 'utf8',
+    })
+      .trim()
+      .split('\n')
+      .flatMap((l) => JSON.parse(l));
+  } catch {
+    return [];
+  }
+}

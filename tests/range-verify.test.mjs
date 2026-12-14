@@ -406,4 +406,137 @@ describe('tree-bound commit receipts (Foundry-Tree / Foundry-Diff) and squash-su
       assert.match(truncatedAudit.stderr, /integrity failure/i);
     });
   });
+
+  it('renders full diagnostic details in text and md across error, mutation, stokes, commit/range failures and rejects invalid verify/commit flags', () => {
+    const verifyFailPayload = {
+      ok: false,
+      code: 'VERIFY_FAILED',
+      id: '009',
+      command: 'node test.mjs',
+      exit_code: 2,
+      timeout_ms: 5000,
+      stdout: 'test output line 1',
+      stderr: 'AssertionError: expected 1 to equal 2',
+      baseline: { ok: true, exit_code: 0, cached: true, pre_existing_failure: false },
+      error: 'Verification command failed: node test.mjs',
+      fix: 'Fix test.mjs',
+    };
+    const vfText = formatCliOutput(verifyFailPayload, 'text');
+    assert.match(vfText, /Task: 009/);
+    assert.match(vfText, /Baseline: pass, cached/);
+    assert.match(vfText, /Stdout:\n  test output line 1/);
+    assert.match(vfText, /Stderr:\n  AssertionError: expected 1 to equal 2/);
+    const vfMd = formatCliOutput(verifyFailPayload, 'md');
+    assert.match(vfMd, /\*\*Stdout:\*\*/);
+    assert.match(vfMd, /AssertionError: expected 1 to equal 2/);
+
+    const noisyLines = Array.from({ length: 80 }, (_, idx) => `verify line ${idx + 1}`).join('\n');
+    const noisyPayload = {
+      ok: false,
+      code: 'VERIFY_FAILED',
+      stdout: noisyLines,
+      stderr: 'prefix\n```json\n{"bad":true}\n```\nsuffix',
+    };
+    const noisyText = formatCliOutput(noisyPayload, 'text');
+    assert.match(noisyText, /\.\.\.40 earlier line\(s\) omitted/);
+    assert.match(noisyText, /verify line 80/);
+    assert.doesNotMatch(noisyText, /verify line 1\b/);
+    const noisyMd = formatCliOutput(noisyPayload, 'md');
+    assert.match(noisyMd, /````text\n[\s\S]*```json[\s\S]*\n````/);
+
+    const singleGiantLine = 'x'.repeat(5500) + 'TAIL_MARKER';
+    const giantText = formatCliOutput({ ok: false, code: 'VERIFY_FAILED', stdout: singleGiantLine }, 'text');
+    assert.match(giantText, /earlier char\(s\) omitted/);
+    assert.match(giantText, /TAIL_MARKER/);
+    assert.ok(giantText.length < 4300, `expected bounded output, got ${giantText.length}`);
+
+    const hollowPayload = {
+      ok: false,
+      code: 'HOLLOW_TEST_ORACLE',
+      id: '010',
+      error: '0/2 killed',
+      mutation: {
+        result: 'hollow-oracle',
+        reason: '0-killed',
+        killed: 0,
+        total: 2,
+        survivors: [{ file: 'src/calc.mjs', line: 12, from: '===', to: '!==' }],
+      },
+      also: [{ code: 'BEHAVIOUR_CHANGED', error: 'base test failed', fix: 'Restore test' }],
+    };
+    const holText = formatCliOutput(hollowPayload, 'text');
+    assert.match(holText, /Mutation: 0\/2 killed \(0%\) \(0-killed\)/);
+    assert.match(holText, /Surviving mutants: src\/calc\.mjs:12 \(=== -> !==\)/);
+    assert.match(holText, /Also \(BEHAVIOUR_CHANGED\): base test failed \| Fix: Restore test/);
+
+    const stokesFailPayload = {
+      ok: false,
+      code: 'STOKES_VERIFY_FAILED',
+      file: 'stokes/law.seal.json',
+      proof_state: 'failed',
+      provenance: 'owner-sealed',
+      error: 'Law conservation failed',
+      fix: 'Fix conservation bug',
+      results: [
+        {
+          path: 'stokes/law.seal.json',
+          proof_state: 'failed',
+          laws_passed: 0,
+          laws_total: 1,
+          error: 'Law conservation failed',
+          laws: { failures: [{ id: 'conserve', error: 'expected 10, got 9' }] },
+        },
+      ],
+    };
+    const stText = formatCliOutput(stokesFailPayload, 'text');
+    assert.match(stText, /\[FAIL\] Stokes verification/);
+    assert.match(stText, /Fix:\s+Fix conservation bug/);
+    assert.match(stText, /Law conserve: expected 10, got 9/);
+    const stMd = formatCliOutput(stokesFailPayload, 'md');
+    assert.match(stMd, /Law `conserve`: expected 10, got 9/);
+
+    const rangeErrDetail = formatCliOutput(
+      {
+        ok: false,
+        code: 'RECEIPT_MISMATCH',
+        range: 'main..feat',
+        base: 'a'.repeat(40),
+        head: 'b'.repeat(40),
+        total_commits: 1,
+        receipted_commits: 1,
+        chain_continuous: false,
+        commits: [
+          {
+            commit: 'b'.repeat(40),
+            receipted: true,
+            ok: false,
+            code: 'NO_STOKES_TRUST',
+            task: '001',
+            mismatches: [],
+            error: 'Untrusted Foundry-Stokes trailer rejected.',
+          },
+        ],
+      },
+      'md'
+    );
+    assert.match(rangeErrDetail, /\*\*Failed commit details:\*\*/);
+    assert.match(rangeErrDetail, /Untrusted Foundry-Stokes trailer rejected\./);
+
+    for (const badArgs of [
+      ['verify', '-x'],
+      ['verify', '--refresh'],
+      ['verify', '--in-place'],
+      ['verify', '--commit', 'HEAD', 'extra'],
+      ['verify', '--range', 'HEAD~1..HEAD', 'extra'],
+      ['commit', '-m', 'msg', 'extra'],
+      ['commit', 'positional', '-m'],
+      ['stokes', '--bogus', '--help'],
+    ]) {
+      assert.throws(
+        () => executeCli(badArgs, FOUNDRY_ROOT),
+        (err) => err?.code === 'USAGE_ERROR',
+        `expected USAGE_ERROR for: ${badArgs.join(' ')}`
+      );
+    }
+  });
 });

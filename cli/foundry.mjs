@@ -463,10 +463,11 @@ function resolveCommandPath(argv) {
       const spec = GLOBAL_FLAG_SCHEMA[key] ?? FALLBACK_FLAG_SPECS[key];
       if (spec && spec.type !== 'boolean') {
         const next = argv[i + 1];
-        if (next !== undefined && next !== '--' && !next.startsWith('-')) i++;
+        if (next !== undefined && next !== '--' && !isHelpToken(next) && !/^--?[A-Za-z]/.test(next) && !next.startsWith('--')) i++;
       }
       continue;
     }
+    if (/^-[A-Za-z]/.test(arg)) continue;
     if (!cmd) {
       cmd = arg;
       if (cmd !== 'task' && cmd !== 'stokes') break;
@@ -489,6 +490,9 @@ export function parseCliArgs(argv) {
 
   const flags = { _: [] };
   const set = (key, value, spec) => {
+    if (flags[key] === true && spec?.type !== 'boolean' && spec?.type !== 'optional-string') {
+      throw new UsageError(`Flag --${key} requires a value.`);
+    }
     const join = spec?.join;
     flags[key] = join && typeof flags[key] === 'string' && typeof value === 'string' ? `${flags[key]}${join}${value}` : value;
   };
@@ -566,6 +570,9 @@ export function parseCliArgs(argv) {
       set('message', arg.slice(3), specFor('message'));
       continue;
     }
+    if (/^-[A-Za-z]/.test(arg)) {
+      throw new UsageError(`Unknown flag ${arg.split('=')[0]}. Use --help to list valid flags.`);
+    }
     flags._.push(arg);
   }
 
@@ -574,11 +581,16 @@ export function parseCliArgs(argv) {
   }
   const rawJson = flags.input ?? flags.payload;
   if (typeof rawJson === 'string') {
+    let parsed;
     try {
-      flags.payload = JSON.parse(rawJson);
+      parsed = JSON.parse(rawJson);
     } catch (err) {
       throw new UsageError(`--input is not valid JSON: ${err.message}`);
     }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new UsageError('--input must be a JSON object.');
+    }
+    flags.payload = parsed;
   }
   return flags;
 }
@@ -587,6 +599,100 @@ class UsageError extends Error {
   constructor(message) {
     super(message);
     this.code = 'USAGE_ERROR';
+  }
+}
+
+function requireNonEmptyStringFlag(flags, key, label, hint = `<${key}>`) {
+  if (flags[key] !== undefined && (typeof flags[key] !== 'string' || !flags[key].trim())) {
+    throw new UsageError(`${label} --${key} requires a value: --${key} ${hint}`);
+  }
+}
+
+function requireStringFlag(flags, key, label, hint = `<${key}>`) {
+  if (flags[key] !== undefined && typeof flags[key] !== 'string') {
+    throw new UsageError(`${label} --${key} requires a value: --${key} ${hint}`);
+  }
+}
+
+function rejectExtraPositionals(args, label, max = 0) {
+  if (args.length > max) {
+    throw new UsageError(`Unexpected positional argument${args.length - max > 1 ? 's' : ''} for ${label}: ${args.slice(max).join(' ')}`);
+  }
+}
+
+const VALID_TASK_PRIORITIES = new Set(['critical', 'high', 'medium', 'low']);
+
+function validateTaskInvocation(canonicalSub, flags, taskArgs) {
+  requireNonEmptyStringFlag(flags, 'id', `foundry task ${canonicalSub}`, '<id>');
+  const hasExplicitId = flags.id !== undefined || flags.payload?.id !== undefined;
+  const zeroPositionalSubs = new Set(['list', 'pick', 'pick-batch', 'archive', 'check', 'add']);
+  const oneIdPositionalSubs = new Set(['show', 'start', 'status', 'widen', 'checkpoint', 'close', 'correct', 'annotate', 'update-deps']);
+  if (zeroPositionalSubs.has(canonicalSub)) {
+    rejectExtraPositionals(taskArgs, `foundry task ${canonicalSub}`, 0);
+  } else if (oneIdPositionalSubs.has(canonicalSub)) {
+    if (hasExplicitId && taskArgs.length > 0) {
+      throw new UsageError(`Cannot pass both --id and a positional id to foundry task ${canonicalSub}.`);
+    }
+    rejectExtraPositionals(taskArgs, `foundry task ${canonicalSub}`, 1);
+  } else if (canonicalSub === 'search') {
+    if (flags.query !== undefined && taskArgs.length > 0) {
+      throw new UsageError('Cannot pass both --query and a positional query to foundry task search.');
+    }
+    rejectExtraPositionals(taskArgs, 'foundry task search', 1);
+  } else if (canonicalSub === 'update-status') {
+    const hasExplicitStatus = flags.status !== undefined || flags.payload?.status !== undefined;
+    const maxPos = (hasExplicitId ? 0 : 1) + (hasExplicitStatus ? 0 : 1);
+    rejectExtraPositionals(taskArgs, 'foundry task update-status', maxPos);
+  }
+
+  if (canonicalSub === 'add') {
+    requireNonEmptyStringFlag(flags, 'title', 'foundry task add', '"<title>"');
+    requireNonEmptyStringFlag(flags, 'touches', 'foundry task add', '<a,b>');
+    requireNonEmptyStringFlag(flags, 'verify', 'foundry task add', '"<cmd>"');
+    requireNonEmptyStringFlag(flags, 'stokes', 'foundry task add', '<path>[,<path>]');
+    requireStringFlag(flags, 'depends', 'foundry task add', '<id1,id2>');
+    if (flags.priority !== undefined && (typeof flags.priority !== 'string' || !VALID_TASK_PRIORITIES.has(flags.priority.trim()))) {
+      throw new UsageError('foundry task add --priority must be critical|high|medium|low.');
+    }
+  } else if (canonicalSub === 'list') {
+    requireNonEmptyStringFlag(flags, 'status', 'foundry task list', '<s1,s2>');
+    requireNonEmptyStringFlag(flags, 'ids', 'foundry task list', '<id1,id2>');
+  } else if (canonicalSub === 'search') {
+    requireNonEmptyStringFlag(flags, 'query', 'foundry task search', '"<query>"');
+    requireNonEmptyStringFlag(flags, 'file', 'foundry task search', '<path>');
+    requireNonEmptyStringFlag(flags, 'status', 'foundry task search', '<s1,s2>');
+  } else if (canonicalSub === 'pick-batch') {
+    requireNonEmptyStringFlag(flags, 'shared', 'foundry task pick-batch', '<a,b>');
+    requireNonEmptyStringFlag(flags, 'skip', 'foundry task pick-batch', '<id1,id2>');
+    requireNonEmptyStringFlag(flags, 'worktree-dir', 'foundry task pick-batch', '<dir>');
+    requireNonEmptyStringFlag(flags, 'ids', 'foundry task pick-batch', '<id1,id2>');
+    if (flags['worktree-dir'] !== undefined && !flags.worktree) {
+      throw new UsageError('foundry task pick-batch --worktree-dir requires --worktree.');
+    }
+  } else if (canonicalSub === 'widen') {
+    requireNonEmptyStringFlag(flags, 'add', 'foundry task widen', '<a,b>');
+    requireNonEmptyStringFlag(flags, 'stokes', 'foundry task widen', '<path>[,<path>]');
+    requireNonEmptyStringFlag(flags, 'why', 'foundry task widen', '"<reason>"');
+  } else if (canonicalSub === 'checkpoint') {
+    requireNonEmptyStringFlag(flags, 'commit', 'foundry task checkpoint', '"<msg>"');
+  } else if (canonicalSub === 'close') {
+    requireNonEmptyStringFlag(flags, 'stokes', 'foundry task close', '<path>[,<path>]');
+    requireNonEmptyStringFlag(flags, 'notes', 'foundry task close', '"<note>"');
+  } else if (canonicalSub === 'update-status') {
+    requireNonEmptyStringFlag(flags, 'status', 'foundry task update-status', '<status>');
+  } else if (canonicalSub === 'correct') {
+    requireNonEmptyStringFlag(flags, 'title', 'foundry task correct', '"<title>"');
+    requireStringFlag(flags, 'touches', 'foundry task correct', '<a,b>');
+    requireStringFlag(flags, 'verify', 'foundry task correct', '"<cmd>"');
+    requireStringFlag(flags, 'stokes', 'foundry task correct', '<path>[,<path>]');
+    requireNonEmptyStringFlag(flags, 'summary', 'foundry task correct', '"<summary>"');
+    if (flags.priority !== undefined && (typeof flags.priority !== 'string' || !VALID_TASK_PRIORITIES.has(flags.priority.trim()))) {
+      throw new UsageError('foundry task correct --priority must be critical|high|medium|low.');
+    }
+  } else if (canonicalSub === 'update-deps') {
+    requireStringFlag(flags, 'depends', 'foundry task update-deps', '<id1,id2>');
+  } else if (canonicalSub === 'archive') {
+    requireNonEmptyStringFlag(flags, 'ids', 'foundry task archive', '<id1,id2>');
   }
 }
 
@@ -629,9 +735,16 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
 
   if (!cmd || cmd === 'help') {
     rejectUnknownFlags(flags, cmd ?? '', { flags: GLOBAL_FLAGS });
+    if (flags.cwd !== undefined && (typeof flags.cwd !== 'string' || !flags.cwd.trim())) {
+      throw new UsageError('Flag --cwd requires a directory path.');
+    }
+    if (flags.repo !== undefined && (typeof flags.repo !== 'string' || !flags.repo.trim())) {
+      throw new UsageError('Flag --repo requires a directory path.');
+    }
     if (cmd === 'help' && rest.length > 0) {
       const target = rest[0];
       if (target === 'task') {
+        rejectExtraPositionals(rest, 'foundry help task', 2);
         const helpSub = rest[1];
         if (!helpSub) {
           const subcommands = Object.fromEntries(Object.entries(TASK_HELP).map(([name, row]) => [name, row.usage]));
@@ -643,6 +756,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
         return { ...helpRow(`task ${helpSub}`, row, TASK_ALIASES[helpSub] ? { alias_of: TASK_ALIASES[helpSub] } : {}), format };
       }
       if (target === 'stokes') {
+        rejectExtraPositionals(rest, 'foundry help stokes', 2);
         const helpSub = rest[1];
         if (!helpSub) {
           const subcommands = Object.fromEntries(Object.entries(STOKES_HELP).map(([name, row]) => [name, row.usage]));
@@ -652,6 +766,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
         if (!row) throw new UsageError(`Unknown stokes subcommand '${helpSub}'. Use ${STOKES_SUBCOMMANDS}; stokes <subcommand> --help lists its flags.`);
         return { ...helpRow(`stokes ${helpSub}`, row), format };
       }
+      rejectExtraPositionals(rest, `foundry help ${target}`, 1);
       if (!Object.hasOwn(COMMAND_HELP, target)) {
         throw new UsageError(`Unknown command '${target}'. Expected ${Object.keys(COMMAND_HELP).join('|')}.`);
       }
@@ -682,26 +797,41 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
   const sub = cmd === 'task' || cmd === 'stokes' ? rest[0] : undefined;
   const taskRow = cmd === 'task' && sub ? TASK_HELP[TASK_ALIASES[sub] ?? sub] : undefined;
   const stokesRow = cmd === 'stokes' && sub ? STOKES_HELP[sub] : undefined;
-  if (wantsHelp && cmd === 'task') {
+  if (cmd === 'task') {
     if (!sub) {
-      const subcommands = Object.fromEntries(Object.entries(TASK_HELP).map(([name, row]) => [name, row.usage]));
-      return { ...helpRow('task', COMMAND_HELP.task, { subcommands, aliases: TASK_ALIASES, more: 'foundry task <subcommand> --help lists its flags' }), format };
+      rejectUnknownFlags(flags, 'task', { flags: {} });
+      if (wantsHelp) {
+        const subcommands = Object.fromEntries(Object.entries(TASK_HELP).map(([name, row]) => [name, row.usage]));
+        return { ...helpRow('task', COMMAND_HELP.task, { subcommands, aliases: TASK_ALIASES, more: 'foundry task <subcommand> --help lists its flags' }), format };
+      }
+      throw new UsageError(`foundry task requires a subcommand: ${TASK_SUBCOMMANDS}; task --help lists their usage.`);
     }
     if (!taskRow) throw new UsageError(`Unknown task subcommand '${sub}'. Use ${TASK_SUBCOMMANDS}; task <subcommand> --help lists its flags.`);
-    return { ...helpRow(`task ${sub}`, taskRow, TASK_ALIASES[sub] ? { alias_of: TASK_ALIASES[sub] } : {}), format };
-  }
-  if (wantsHelp && cmd === 'stokes') {
+    rejectUnknownFlags(flags, `task ${sub}`, taskRow);
+    if (wantsHelp) {
+      return { ...helpRow(`task ${sub}`, taskRow, TASK_ALIASES[sub] ? { alias_of: TASK_ALIASES[sub] } : {}), format };
+    }
+  } else if (cmd === 'stokes') {
     if (!sub) {
-      const subcommands = Object.fromEntries(Object.entries(STOKES_HELP).map(([name, row]) => [name, row.usage]));
-      return { ...helpRow('stokes', COMMAND_HELP.stokes, { subcommands, more: 'foundry stokes <subcommand> --help lists its flags' }), format };
+      rejectUnknownFlags(flags, 'stokes', { flags: {} });
+      if (wantsHelp) {
+        const subcommands = Object.fromEntries(Object.entries(STOKES_HELP).map(([name, row]) => [name, row.usage]));
+        return { ...helpRow('stokes', COMMAND_HELP.stokes, { subcommands, more: 'foundry stokes <subcommand> --help lists its flags' }), format };
+      }
+      throw new UsageError(`foundry stokes requires a subcommand: ${STOKES_SUBCOMMANDS}; stokes --help lists their usage.`);
     }
     if (!stokesRow) throw new UsageError(`Unknown stokes subcommand '${sub}'. Use ${STOKES_SUBCOMMANDS}; stokes <subcommand> --help lists its flags.`);
-    return { ...helpRow(`stokes ${sub}`, stokesRow), format };
+    rejectUnknownFlags(flags, `stokes ${sub}`, stokesRow);
+    if (wantsHelp) {
+      return { ...helpRow(`stokes ${sub}`, stokesRow), format };
+    }
+  } else if (COMMAND_HELP[cmd]) {
+    rejectUnknownFlags(flags, cmd, COMMAND_HELP[cmd]);
+    if (wantsHelp && !(cmd === 'run' && rest.length)) return { ...helpRow(cmd, COMMAND_HELP[cmd]), format };
+  } else {
+    rejectUnknownFlags(flags, '', { flags: GLOBAL_FLAGS });
+    throw new UsageError(`Unknown command '${cmd}'. Expected ${Object.keys(COMMAND_HELP).join('|')}.`);
   }
-  if (wantsHelp && COMMAND_HELP[cmd] && !(cmd === 'run' && rest.length)) return { ...helpRow(cmd, COMMAND_HELP[cmd]), format };
-  if (taskRow) rejectUnknownFlags(flags, `task ${sub}`, taskRow);
-  else if (stokesRow) rejectUnknownFlags(flags, `stokes ${sub}`, stokesRow);
-  else if (cmd !== 'task' && cmd !== 'stokes' && COMMAND_HELP[cmd]) rejectUnknownFlags(flags, cmd, COMMAND_HELP[cmd]);
 
   if (flags.cwd !== undefined && (typeof flags.cwd !== 'string' || !flags.cwd.trim())) {
     throw new UsageError('Flag --cwd requires a directory path.');
@@ -715,9 +845,10 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
     : resolveProjectRoot({ cwd: effectiveCwd }, 'claude');
 
   if (cmd === 'task') {
-    if (!sub) throw new UsageError(`foundry task requires a subcommand: ${TASK_SUBCOMMANDS}; task --help lists their usage.`);
-    const taskFlags = { ...flags, _: rest.slice(1), _env: options.env ?? process.env };
     const canonicalSub = TASK_ALIASES[sub] ?? sub;
+    const taskArgs = rest.slice(1);
+    validateTaskInvocation(canonicalSub, flags, taskArgs);
+    const taskFlags = { ...flags, _: taskArgs, _env: options.env ?? process.env };
     const isClose = canonicalSub === 'close';
     const closeTarget = isClose ? (flags.id ?? rest[1] ?? openTask(root)?.id ?? '') : '';
     const hb = isClose
@@ -740,6 +871,10 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
   }
 
   if (cmd === 'commit') {
+    if (flags.message === true || (typeof flags.message === 'string' && !flags.message.trim())) {
+      throw new UsageError('foundry commit -m/--message requires a commit message: -m "<msg>"');
+    }
+    rejectExtraPositionals(rest, 'foundry commit', typeof flags.message === 'string' ? 0 : 1);
     if (roadmapHasCorruptLines(root)) {
       return {
         exitCode: 1,
@@ -815,7 +950,22 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
   }
 
   if (cmd === 'allow') {
+    requireNonEmptyStringFlag(flags, 'file', 'foundry allow', '<rel>');
+    requireNonEmptyStringFlag(flags, 'check', 'foundry allow', '<check>');
+    if (flags.why !== undefined) requireNonEmptyStringFlag(flags, 'why', 'foundry allow', '"<reason>"');
     if (flags.list) {
+      if (
+        flags.revoke ||
+        flags.why !== undefined ||
+        flags.file !== undefined ||
+        flags.task !== undefined ||
+        flags.once ||
+        flags.permanent ||
+        flags.check !== undefined ||
+        rest.length > 0
+      ) {
+        throw new UsageError('Cannot combine foundry allow --list with mutation flags or positional arguments.');
+      }
       return {
         exitCode: 0,
         format,
@@ -823,8 +973,12 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
         payload: { ok: true, overrides: readOverrides(root) },
       };
     }
+    rejectExtraPositionals(rest, 'foundry allow', flags.check !== undefined ? 0 : 1);
     const check = flags.check ?? rest[0];
     if (flags.revoke) {
+      if (flags.task !== undefined || flags.once || flags.permanent) {
+        throw new UsageError('Cannot combine foundry allow --revoke with --task, --once, or --permanent.');
+      }
       if (!check) {
         throw new UsageError('foundry allow --revoke requires <check> [--file <rel>] [--why "<reason>"]');
       }
@@ -839,7 +993,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
     if (!check) {
       throw new UsageError('foundry allow requires <check> --why "<reason>" [--file <rel>] [--task <id>] [--once] [--permanent] (or --list | --revoke)');
     }
-    if (!flags.why || typeof flags.why !== 'string') {
+    if (!flags.why || typeof flags.why !== 'string' || !flags.why.trim()) {
       throw new UsageError('foundry allow requires --why "<reason>"');
     }
     if (flags.task !== undefined && (flags.task === true || !String(flags.task).trim())) {
@@ -879,12 +1033,46 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
   }
 
   if (cmd === 'require-receipt') {
+    rejectExtraPositionals(rest, 'foundry require-receipt', 1);
     const want = String(rest[0] ?? '').toLowerCase();
     if (want && want !== 'on' && want !== 'off') throw new UsageError('foundry require-receipt [on|off]');
     return { exitCode: 0, format, meta: { cmd }, payload: { ok: true, required: want ? setReceiptRequired(root, want === 'on') : receiptRequired(root) } };
   }
 
   if (cmd === 'seal') {
+    requireNonEmptyStringFlag(flags, 'globs', 'foundry seal', '<a,b>');
+    requireNonEmptyStringFlag(flags, 'out', 'foundry seal', '<manifest-path>');
+    requireNonEmptyStringFlag(flags, 'contract', 'foundry seal', '"<dsl>"');
+    requireNonEmptyStringFlag(flags, 'verify', 'foundry seal', '"<cmd>"');
+    requireNonEmptyStringFlag(flags, 'base', 'foundry seal', '<ref>');
+    if (flags['timeout-ms'] !== undefined) resolveVerifyTimeoutMs(flags['timeout-ms']);
+    const modeCount = [flags.list, flags.check, flags.clear, flags.stokes !== undefined, flags.accept !== undefined].filter(Boolean).length;
+    if (modeCount > 1) {
+      throw new UsageError('foundry seal accepts at most one of --list, --check, --clear, --stokes, or --accept.');
+    }
+    if (flags.list || flags.check || flags.clear) {
+      if (
+        flags.globs !== undefined ||
+        rest.length > 0 ||
+        flags.out !== undefined ||
+        flags.contract !== undefined ||
+        flags.verify !== undefined ||
+        flags.base !== undefined ||
+        flags['timeout-ms'] !== undefined ||
+        flags['in-place']
+      ) {
+        throw new UsageError('foundry seal --list/--check/--clear cannot be combined with seal write flags or positional globs.');
+      }
+    }
+    if (flags.out !== undefined && flags.stokes === undefined) {
+      throw new UsageError('foundry seal --out requires --stokes.');
+    }
+    if (flags.contract !== undefined && flags.stokes === undefined) {
+      throw new UsageError('foundry seal --contract requires --stokes.');
+    }
+    if ((flags.verify !== undefined || flags.base !== undefined || flags['timeout-ms'] !== undefined || flags['in-place']) && flags.accept === undefined) {
+      throw new UsageError('foundry seal --verify/--base/--timeout-ms/--in-place require --accept.');
+    }
     if (flags.list) {
       return { exitCode: 0, format, meta: { cmd }, payload: listRepoSeal(root) };
     }
@@ -897,6 +1085,11 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
       return { exitCode: 0, format, meta: { cmd }, payload: configureRepoSeal(root, { clear: true }) };
     }
     if (flags.stokes !== undefined) {
+      rejectExtraPositionals(
+        rest,
+        'foundry seal --stokes',
+        typeof flags.stokes === 'string' || flags.contract !== undefined ? 0 : 1
+      );
       if (flags.accept !== undefined || flags.clear) {
         throw new UsageError('Cannot combine foundry seal --stokes with --accept or --clear.');
       }
@@ -951,6 +1144,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
       return { exitCode: 0, format, meta: { cmd, sub: 'stokes' }, payload: sealed };
     }
     if (flags.accept !== undefined) {
+      rejectExtraPositionals(rest, 'foundry seal --accept', 0);
       if (flags.accept === true || !String(flags.accept).trim()) {
         throw new UsageError('foundry seal --accept requires <test-file>: --accept <path>');
       }
@@ -1013,10 +1207,11 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
   }
 
   if (cmd === 'stokes') {
-    if (!sub) {
-      throw new UsageError(`foundry stokes requires a subcommand: ${STOKES_SUBCOMMANDS}; stokes --help lists their usage.`);
-    }
+    const stokesArgs = rest.slice(1);
     if (sub === 'seal') {
+      requireNonEmptyStringFlag(flags, 'file', 'foundry stokes seal', '<path>');
+      requireNonEmptyStringFlag(flags, 'contract', 'foundry stokes seal', '"<dsl>"');
+      rejectExtraPositionals(stokesArgs, 'foundry stokes seal', flags.file !== undefined || flags.contract !== undefined ? 0 : 1);
       if (flags.out === undefined || typeof flags.out !== 'string' || !flags.out.trim()) {
         throw new UsageError('foundry stokes seal requires --out <manifest-path> inside the repository.');
       }
@@ -1053,6 +1248,9 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
       return { exitCode: 0, format, meta: { cmd, sub }, payload: sealed };
     }
     if (sub === 'verify') {
+      requireNonEmptyStringFlag(flags, 'manifest', 'foundry stokes verify', '<path>[,<path>]');
+      requireNonEmptyStringFlag(flags, 'base', 'foundry stokes verify', '<ref>');
+      if (flags.manifest !== undefined) rejectExtraPositionals(stokesArgs, 'foundry stokes verify', 0);
       if (flags.manifest === true) {
         throw new UsageError('foundry stokes verify --manifest requires path(s): --manifest <path>[,<path>]');
       }
@@ -1142,6 +1340,16 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
   }
 
   if (cmd === 'doctor') {
+    rejectExtraPositionals(rest, 'foundry doctor', 0);
+    if (flags.online && !flags.release) {
+      throw new UsageError('foundry doctor --online requires --release.');
+    }
+    if (flags['strict-parity'] && !flags.hooks) {
+      throw new UsageError('foundry doctor --strict-parity requires --hooks.');
+    }
+    if ((flags['link-dir'] !== undefined || flags['dry-run']) && !flags.link) {
+      throw new UsageError('foundry doctor --link-dir and --dry-run require --link.');
+    }
     if (flags['link-dir'] !== undefined && (flags['link-dir'] === true || !String(flags['link-dir']).trim())) {
       throw new UsageError('foundry doctor --link-dir requires a directory path: --link-dir <dir>');
     }
@@ -1163,6 +1371,17 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
   }
 
   if (cmd === 'verify') {
+    requireNonEmptyStringFlag(flags, 'id', 'foundry verify', '<id>');
+    requireNonEmptyStringFlag(flags, 'base', 'foundry verify', '<ref>');
+    if (typeof flags['stokes-ancestor'] === 'string' && !flags['stokes-ancestor'].trim()) {
+      throw new UsageError('Flag --stokes-ancestor requires a commit ref when given a value.');
+    }
+    if (flags.refresh && !flags.baseline) {
+      throw new UsageError('Flag --refresh requires --baseline.');
+    }
+    if (flags['in-place'] && !flags.baseline && !flags.mutate) {
+      throw new UsageError('Flag --in-place requires --baseline or --mutate.');
+    }
     if (flags.commit !== undefined && flags.range !== undefined) {
       throw new UsageError('Cannot combine --commit with --range.');
     }
@@ -1183,11 +1402,14 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
     }
     if (flags.commit !== undefined || flags.range !== undefined) {
       const mode = flags.commit !== undefined ? 'commit' : 'range';
+      rejectExtraPositionals(rest, `foundry verify --${mode}`, 0);
       for (const incompatible of ['baseline', 'refresh', 'mutate', 'in-place', 'id', 'base']) {
         if (flags[incompatible] !== undefined) {
           throw new UsageError(`Cannot combine --${incompatible} with --${mode}.`);
         }
       }
+    } else {
+      rejectExtraPositionals(rest, 'foundry verify', flags.id !== undefined ? 0 : 1);
     }
   }
 
@@ -1375,6 +1597,11 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
   }
 
   if (cmd === 'impact') {
+    requireNonEmptyStringFlag(flags, 'files', 'foundry impact', '<a,b>');
+    requireNonEmptyStringFlag(flags, 'file', 'foundry impact', '<a,b>');
+    if (flags.limit !== undefined && !flags.map) {
+      throw new UsageError('foundry impact --limit requires --map.');
+    }
     const targets = [
       ...(flags.files ? String(flags.files).split(',') : []),
       ...(flags.file ? String(flags.file).split(',') : []),
@@ -1457,9 +1684,31 @@ function isPureHelpQuery(flags, expectedPositionals) {
 function humanOnlyWrite(argv) {
   const flags = parseCliArgs(argv);
   const [cmd, sub] = flags._;
-  if (cmd === 'allow') return !flags.list && !isPureHelpQuery(flags, 1);
+  if (cmd === 'allow') {
+    const pureList =
+      flags.list === true &&
+      !flags.revoke &&
+      flags.why === undefined &&
+      flags.file === undefined &&
+      flags.task === undefined &&
+      !flags.once &&
+      !flags.permanent &&
+      flags.check === undefined &&
+      flags._.length === 1;
+    return !pureList && !isPureHelpQuery(flags, 1);
+  }
   if (cmd === 'require-receipt') return sub !== undefined;
-  if (cmd === 'seal') return !flags.list && !flags.check && !isPureHelpQuery(flags, 1);
+  if (cmd === 'seal') {
+    const pureRead =
+      (flags.list === true || flags.check === true) &&
+      !(flags.list && flags.check) &&
+      !flags.clear &&
+      flags.stokes === undefined &&
+      flags.accept === undefined &&
+      flags.globs === undefined &&
+      flags._.length === 1;
+    return !pureRead && !isPureHelpQuery(flags, 1);
+  }
   if (cmd === 'task' && (sub === 'correct' || sub === 'update-status')) {
     return !isPureHelpQuery(flags, 2);
   }
