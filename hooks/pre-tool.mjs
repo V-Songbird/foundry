@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import {
+  canonicalPath,
   detectHost,
   extractFileMutations,
   FOUNDRY_ROOT,
@@ -8,6 +9,7 @@ import {
   gateStateId,
   isFoundryDisabled,
   normalizeCall,
+  pluginDataDir,
   readSessionState,
   readStdinPayload,
   resolveProjectRoot,
@@ -19,7 +21,31 @@ import {
 const CODE_CHECK_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'apply_patch']);
 const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
 const HARNESS_RAW_FALLBACK_RE =
-  /\b(?:foundry(?:\.mjs|\.cmd)?(?:\\?["'])?\s+(?:allow|require-receipt|seal|task\s+(?:correct|update-status))|overrides\.jsonl|CLAUDE_PLUGIN_DATA|FOUNDRY_PLUGIN_DATA|PLUGIN_DATA|CLAUDE_PLUGIN_ROOT|FOUNDRY_PLUGIN_ROOT|PLUGIN_ROOT|CLAUDECODE|ANTIGRAVITY_AGENT|ANTIGRAVITY_CONVERSATION_ID|CODEX_THREAD_ID|CODEX_SANDBOX|ROADMAP\.jsonl|git\s+(?:replace|update-index|config))\b|(?:^|[/\\'"`\s,(])(?:\.foundry(?=$|[/\\'"`\s,)])|\.foundry\.json(?=$|['"`\s,)])|\.git[/\\](?:hooks|config|info[/\\]exclude|refs[/\\]replace)(?=$|[/\\'"`\s,)]))/i;
+  /\b(?:foundry(?:\.mjs|\.cmd)?(?:\\?["'])?\s+(?:allow|require-receipt|seal|task\s+(?:correct|update-status))|overrides\.jsonl|stokes-keys|STOKES_SIGMA_HMAC_KEY|CLAUDE_PLUGIN_DATA|FOUNDRY_PLUGIN_DATA|PLUGIN_DATA|CLAUDE_PLUGIN_ROOT|FOUNDRY_PLUGIN_ROOT|PLUGIN_ROOT|CLAUDECODE|ANTIGRAVITY_AGENT|ANTIGRAVITY_CONVERSATION_ID|CODEX_THREAD_ID|CODEX_SANDBOX|ROADMAP\.jsonl|git\s+(?:replace|update-index|config))\b|(?:^|[/\\'"`\s,(])(?:\.foundry(?=$|[/\\'"`\s,)])|\.foundry\.json(?=$|['"`\s,)])|\.git[/\\](?:hooks|config|info[/\\]exclude|refs[/\\]replace)(?=$|[/\\'"`\s,)])|[^\s'"`]+\.seal\.json(?=$|['"`\s,)]))/i;
+
+function readToolTargetsStokesKeys(event) {
+  const inputs = [];
+  if (event?.tool_input && typeof event.tool_input === 'object') inputs.push(event.tool_input);
+  if (event?.toolCall?.args && typeof event.toolCall.args === 'object') inputs.push(event.toolCall.args);
+  const pathFields = ['file_path', 'path', 'notebook_path', 'Path', 'AbsolutePath', 'TargetFile', 'SearchPath', 'DirectoryPath', 'cwd', 'Cwd'];
+  const baseCwd =
+    (typeof event?.cwd === 'string' && event.cwd.trim() ? event.cwd : null) ||
+    (Array.isArray(event?.workspacePaths) && typeof event.workspacePaths[0] === 'string' ? event.workspacePaths[0] : null) ||
+    process.cwd();
+  const keysDir = canonicalPath(join(pluginDataDir(), 'stokes-keys')).replace(/\\/g, '/').replace(/\/+$/, '');
+  const keysCmp = process.platform === 'win32' ? keysDir.toLowerCase() : keysDir;
+  for (const bag of inputs) {
+    for (const field of pathFields) {
+      const val = bag[field];
+      if (typeof val !== 'string' || !val.trim()) continue;
+      if (/(?:^|[/\\])\.foundry[/\\]stokes-keys(?:$|[/\\])/i.test(val)) return true;
+      const canon = canonicalPath(resolve(baseCwd, val)).replace(/\\/g, '/').replace(/\/+$/, '');
+      const cmp = process.platform === 'win32' ? canon.toLowerCase() : canon;
+      if (cmp === keysCmp || cmp.startsWith(`${keysCmp}/`)) return true;
+    }
+  }
+  return false;
+}
 
 // A hook can only refuse a whole tool call, so a block on one part of a chained command stops
 // every part. Say so, or the agent assumes the earlier parts ran.
@@ -57,6 +83,16 @@ async function main() {
     isCodeTool = CODE_CHECK_TOOLS.has(quickCall.tool);
     isShellTool = SHELL_TOOLS.has(quickCall.tool);
     if (!isCodeTool && !isShellTool) {
+      if (/\bstokes-keys\b/i.test(raw) && readToolTargetsStokesKeys(event)) {
+        decide(host, {
+          gate: 'harness-guard',
+          code: 'STOKES_KEY_PROTECTED',
+          file: 'stokes-keys',
+          msg: 'Reading Foundry stokes-keys HMAC custody files is blocked.',
+          fix: 'Do not read ~/.foundry/stokes-keys; Foundry manages per-repo HMAC keys internally.',
+        });
+        return;
+      }
       decide(host, null);
       return;
     }

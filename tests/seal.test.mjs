@@ -1,16 +1,35 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { executeCli } from '../cli/foundry.mjs';
 import { AGENT_MARKERS, checkDeletedTests, checkHarnessGuard } from '../lib/code-checks.mjs';
-import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
-import { captureTaskSeal, listRepoSeal, refreshLedgerSeal, sealFilePath, verifyRepoSeal } from '../lib/seal.mjs';
+import { FOUNDRY_CLI, FOUNDRY_ROOT, runnableFix, sweepStaleProofWorktrees } from '../lib/host-adapter.mjs';
+import { buildVerifyEnv, runBoundedVerifyCommand, spawnShellBounded } from '../lib/proof.mjs';
+import {
+  activeStokesManifestFiles,
+  captureTaskSeal,
+  clearTaskSeal,
+  configureStokesSeal,
+  ensureStokesRepoKey,
+  listRepoSeal,
+  readStokesRepoKey,
+  refreshLedgerSeal,
+  resolveStokesKey,
+  sealedStokesManifests,
+  sealFilePath,
+  stokesKeyFilePath,
+  verifyRepoSeal,
+} from '../lib/seal.mjs';
+import { computeCodeDigest } from '../lib/stokes/sandbox.mjs';
+import { verifySigmaSeal } from '../lib/stokes/sigma.mjs';
 
 const CLI_PATH = join(FOUNDRY_ROOT, 'cli', 'foundry.mjs');
+const PRE_TOOL_PATH = join(FOUNDRY_ROOT, 'hooks', 'pre-tool.mjs');
 const POST_TOOL_PATH = join(FOUNDRY_ROOT, 'hooks', 'post-tool.mjs');
+const PROOF_RUNNER_PATH = join(FOUNDRY_ROOT, 'lib', 'proof-runner.mjs');
 const FORBID_LEDGER_HOOK =
   'data:text/javascript,' +
   encodeURIComponent(
@@ -940,6 +959,530 @@ describe('cryptographic control-plane and golden-fixture seal (lib/seal.mjs, Pos
       const closed = executeCli(['task', 'close', '001'], repo);
       assert.equal(closed.exitCode, 0, JSON.stringify(closed.payload));
       assert.ok(closed.payload.overrides_used.some((ov) => ov.check === 'seal'));
+    });
+  });
+
+  it('anchors roadmap-less Stokes manifest seals with per-repo HMAC keys in ~/.foundry/stokes-keys/ and detects PostToolUse drift without loading lib/ledger.mjs', () => {
+    withSealRepo((repo, dataDir) => {
+      // No ROADMAP.jsonl exists in this repo (roadmap-less workflow)
+      assert.equal(existsSync(join(repo, 'ROADMAP.jsonl')), false);
+      assert.equal(readStokesRepoKey(repo), null);
+
+      const preCodeBefore = computeCodeDigest(repo).digest;
+      const sigmaDsl = [
+        'sigma v1 math-law',
+        'target node mod.js',
+        'domain x: int(1..10)',
+        'sensor out: stdout',
+        'law mono [monotonic]: run(x + 1) >= run(x)',
+      ].join('\n');
+
+      const sealed = configureStokesSeal(repo, {
+        contract: sigmaDsl,
+        out: 'stokes/math.seal.json',
+        provenance: 'agent-write-once',
+      });
+      assert.equal(sealed.ok, true);
+      assert.equal(sealed.path, 'stokes/math.seal.json');
+      assert.equal(sealed.alg, 'hmac-sha256');
+      assert.equal(sealed.provenance, 'agent-write-once');
+      assert.equal(sealed.sealed_pre_code, preCodeBefore);
+      assert.equal(sealed.key_source, 'repo-key');
+      assert.deepEqual(sealed.resolved_sources, ['mod.js']);
+      assert.deepEqual(activeStokesManifestFiles(repo), ['stokes/math.seal.json']);
+      assert.equal(listRepoSeal(repo).enabled, true);
+      assert.deepEqual(listRepoSeal(repo).stokes_seals, ['stokes/math.seal.json']);
+
+      // Key custody in ~/.foundry/stokes-keys/<repoKey>.key passes independent verifySigmaSeal
+      const keyInfo = readStokesRepoKey(repo);
+      assert.ok(keyInfo);
+      assert.equal(keyInfo.path, stokesKeyFilePath(repo));
+      assert.match(keyInfo.key, /^[0-9a-f]{64}$/);
+      assert.equal(ensureStokesRepoKey(repo).key, keyInfo.key);
+      assert.equal(resolveStokesKey(repo, { env: { stokes_sigma_hmac_key: 'env-secret' } }).source, 'env');
+      assert.equal(resolveStokesKey(repo, { explicitKey: 'direct-secret', env: { STOKES_SIGMA_HMAC_KEY: 'env-secret' } }).source, 'explicit');
+
+      const manifestDisk = readFileSync(join(repo, 'stokes', 'math.seal.json'), 'utf8');
+      const cryptoVerified = verifySigmaSeal(manifestDisk, { key: keyInfo.key, requireHmac: true, repoRoot: repo });
+      assert.equal(cryptoVerified.ok, true, JSON.stringify(cryptoVerified));
+      assert.equal(cryptoVerified.provenance, 'agent-write-once');
+      assert.equal(cryptoVerified.sealed_pre_code, preCodeBefore);
+
+      // Tamper manifest on disk -> PostToolUse catches drift on all 3 hosts without ROADMAP.jsonl or loading lib/ledger.mjs
+      writeFileSync(join(repo, 'stokes', 'math.seal.json'), `${manifestDisk}\n// drift\n`);
+
+      const claudeEnv = { ...ownerEnv(dataDir), CLAUDECODE: '1' };
+      for (const [host, payload] of [
+        [
+          'claude',
+          {
+            hook_event_name: 'PostToolUse',
+            session_id: 's-stokes-edit',
+            cwd: repo,
+            tool_name: 'Edit',
+            tool_input: { file_path: join(repo, 'stokes', 'math.seal.json') },
+          },
+        ],
+        [
+          'codex',
+          {
+            hook_event_name: 'PostToolUse',
+            session_id: 's-stokes-patch',
+            cwd: repo,
+            tool_name: 'apply_patch',
+            tool_input: { patch: '*** Begin Patch\n*** Update File: stokes/math.seal.json\n*** End Patch' },
+          },
+        ],
+        [
+          'claude',
+          {
+            hook_event_name: 'PostToolUse',
+            session_id: 's-stokes-sh',
+            cwd: repo,
+            tool_name: 'Bash',
+            tool_input: { command: 'bash ./mutate.sh' },
+            tool_response: { stdout: 'ok\n', stderr: '', exit_code: 0 },
+          },
+        ],
+      ]) {
+        const res = spawnSync(process.execPath, ['--import', FORBID_LEDGER_HOOK, POST_TOOL_PATH, host], {
+          cwd: repo,
+          env: claudeEnv,
+          input: JSON.stringify(payload),
+          encoding: 'utf8',
+        });
+        assert.equal(res.status, 0, res.stderr);
+        assert.equal(res.stderr, '', `ledger.mjs must not load on roadmap-less Stokes PostToolUse (${host})`);
+        const out = JSON.parse(res.stdout);
+        assert.match(out.hookSpecificOutput?.additionalContext ?? '', /SEALED_STATE_TAMPERED.*stokes\/math\.seal\.json/);
+      }
+
+      // Antigravity PostToolUse also emits overwriteResult without loading lib/ledger.mjs
+      const agRes = spawnSync(process.execPath, ['--import', FORBID_LEDGER_HOOK, POST_TOOL_PATH, 'antigravity'], {
+        cwd: repo,
+        env: { ...ownerEnv(dataDir), ANTIGRAVITY_AGENT: '1' },
+        input: JSON.stringify({
+          conversationId: 'ag-stokes-1',
+          workspacePaths: [repo],
+          toolCall: { name: 'edit_file', args: { Path: join(repo, 'stokes', 'math.seal.json') } },
+        }),
+        encoding: 'utf8',
+      });
+      assert.equal(agRes.status, 0, agRes.stderr);
+      assert.equal(agRes.stderr, '');
+      assert.match(JSON.parse(agRes.stdout).overwriteResult ?? '', /SEALED_STATE_TAMPERED.*stokes\/math\.seal\.json/);
+
+      // Even if restored after PostToolUse latched it (and even with allow seal), verifyRepoSeal still fails closed
+      writeFileSync(join(repo, 'stokes', 'math.seal.json'), manifestDisk);
+      executeCli(['allow', 'seal', '--file', 'stokes/math.seal.json', '--why', 'cannot bypass stokes manifest'], repo);
+      const afterRestore = verifyRepoSeal(repo);
+      assert.equal(afterRestore.ok, false);
+      assert.equal(afterRestore.code, 'SEALED_STATE_TAMPERED');
+      assert.deepEqual(afterRestore.stokes_tampered, ['stokes/math.seal.json']);
+
+      // Corrupt key file fails closed with STOKES_KEY_CORRUPT
+      writeFileSync(stokesKeyFilePath(repo), 'not-hex\n');
+      assert.throws(() => readStokesRepoKey(repo), (err) => err?.code === 'STOKES_KEY_CORRUPT');
+
+      // Corrupt stokes_seals block in seal JSON fails closed
+      const sealData = JSON.parse(readFileSync(sealFilePath(repo), 'utf8'));
+      sealData.stokes_seals = { 'stokes/math.seal.json': { sigma_id: 'broken' } };
+      writeFileSync(sealFilePath(repo), JSON.stringify(sealData));
+      assert.equal(verifyRepoSeal(repo).corrupt, true);
+    });
+  });
+
+  it('enforces all 5 guards in configureStokesSeal and task-scoped clearTaskSeal(root, taskId)', () => {
+    withSealRepo((repo) => {
+      writeFileSync(join(repo, 'mod2.js'), 'export const w = 2;\n');
+      writeFileSync(join(repo, 'mod3.js'), 'export const z = 3;\n');
+      execFileSync('git', ['add', 'mod2.js', 'mod3.js'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'add mod2 and mod3'], { cwd: repo });
+
+      const contractFor = (id, file) =>
+        [
+          `sigma v1 ${id}`,
+          `target node ${file}`,
+          'domain x: int(1..10)',
+          'sensor out: stdout',
+          'law mono [monotonic]: run(x + 1) >= run(x)',
+        ].join('\n');
+
+      // Guard 4: anti-vacuity, no inline eval flags, >=1 resolved repo source
+      assert.throws(
+        () =>
+          configureStokesSeal(repo, {
+            contract: 'sigma v1 vacuous\ntarget node mod.js\ndomain x: int(1..10)\nsensor out: stdout\n',
+            out: 'stokes/vac.seal.json',
+            provenance: 'agent-write-once',
+          }),
+        (err) => err?.code === 'VACUOUS_CONTRACT'
+      );
+      assert.throws(
+        () =>
+          configureStokesSeal(repo, {
+            contract: 'sigma v1 inline\ntarget node -e "console.log(1)"\ndomain x: int(1..10)\nsensor out: stdout\nlaw mono [monotonic]: run(x + 1) >= run(x)\n',
+            out: 'stokes/eval.seal.json',
+            provenance: 'agent-write-once',
+          }),
+        (err) => err?.code === 'INLINE_EVAL_FORBIDDEN'
+      );
+      assert.throws(
+        () =>
+          configureStokesSeal(repo, {
+            contract: 'sigma v1 nosrc\ntarget node nonexistent.js\ndomain x: int(1..10)\nsensor out: stdout\nlaw mono [monotonic]: run(x + 1) >= run(x)\n',
+            out: 'stokes/nosrc.seal.json',
+            provenance: 'agent-write-once',
+          }),
+        (err) => err?.code === 'SOURCE_FILE_MISSING' || err?.code === 'NO_RESOLVED_SOURCE'
+      );
+
+      // Guard 1 (anti-laundering): tampered fixture blocks configureStokesSeal without laundering
+      executeCli(['seal', 'expected.txt'], repo);
+      writeFileSync(join(repo, 'expected.txt'), '999');
+      assert.throws(
+        () =>
+          configureStokesSeal(repo, {
+            contract: contractFor('law-a', 'mod.js'),
+            out: 'stokes/a.seal.json',
+            provenance: 'agent-write-once',
+          }),
+        (err) => err?.code === 'SEALED_STATE_TAMPERED'
+      );
+      writeFileSync(join(repo, 'expected.txt'), '1');
+
+      // Seal owner-sealed repo-wide manifest (taskId: null) and task 001 + task 002 agent-write-once manifests
+      const ownerRes = configureStokesSeal(repo, {
+        contract: contractFor('owner-law', 'mod3.js'),
+        out: 'stokes/owner.seal.json',
+        provenance: 'owner-sealed',
+        taskId: null,
+      });
+      assert.equal(ownerRes.provenance, 'owner-sealed');
+
+      const task1Res = configureStokesSeal(repo, {
+        contract: contractFor('law-a', 'mod.js'),
+        out: 'stokes/a.seal.json',
+        provenance: 'agent-write-once',
+        taskId: '001',
+      });
+      assert.equal(task1Res.provenance, 'agent-write-once');
+      assert.equal(task1Res.task_id, '001');
+
+      // Guard 2: write-once immutability on out, sigma.id, and target for agent-write-once
+      assert.throws(
+        () =>
+          configureStokesSeal(repo, {
+            contract: contractFor('law-diff', 'mod2.js'),
+            out: 'stokes/a.seal.json',
+            provenance: 'agent-write-once',
+            taskId: '001',
+          }),
+        (err) => err?.code === 'STOKES_WRITE_ONCE_VIOLATION' && err?.details?.conflict === 'out'
+      );
+      assert.throws(
+        () =>
+          configureStokesSeal(repo, {
+            contract: contractFor('law-a', 'mod2.js'),
+            out: 'stokes/b.seal.json',
+            provenance: 'agent-write-once',
+            taskId: '001',
+          }),
+        (err) => err?.code === 'STOKES_WRITE_ONCE_VIOLATION' && err?.details?.conflict === 'sigma.id'
+      );
+      assert.throws(
+        () =>
+          configureStokesSeal(repo, {
+            contract: contractFor('law-a2', './mod.js'),
+            out: 'stokes/a2.seal.json',
+            provenance: 'agent-write-once',
+            taskId: '001',
+          }),
+        (err) => err?.code === 'STOKES_WRITE_ONCE_VIOLATION' && err?.details?.conflict === 'target'
+      );
+      // Refuses overwriting an existing unsealed file on disk under agent-write-once
+      writeFileSync(join(repo, 'stokes', 'existing.seal.json'), '{"prior":true}\n');
+      assert.throws(
+        () =>
+          configureStokesSeal(repo, {
+            contract: contractFor('law-b', 'mod2.js'),
+            out: 'stokes/existing.seal.json',
+            provenance: 'agent-write-once',
+            taskId: '002',
+          }),
+        (err) => err?.code === 'STOKES_WRITE_ONCE_VIOLATION' && err?.details?.conflict === 'out'
+      );
+
+      // Distinct out + sigma.id + target succeeds for task 002
+      const task2Res = configureStokesSeal(repo, {
+        contract: contractFor('law-b', 'mod2.js'),
+        out: 'stokes/b.seal.json',
+        provenance: 'agent-write-once',
+        taskId: '002',
+      });
+      assert.equal(task2Res.ok, true);
+      assert.deepEqual(activeStokesManifestFiles(repo), ['stokes/a.seal.json', 'stokes/b.seal.json', 'stokes/owner.seal.json']);
+
+      // Guard 3: tampering ANY active stokes_seals manifest blocks verifyRepoSeal AND task close
+      executeCli(
+        [
+          'task',
+          'add',
+          '--title',
+          'Verify stokes close gate',
+          '--touches',
+          'mod.js,mod.test.mjs',
+          '--verify',
+          'node check.mjs',
+          '--start',
+        ],
+        repo
+      );
+      writeFileSync(join(repo, 'mod.js'), 'export const v = 2;\n');
+      writeFileSync(
+        join(repo, 'mod.test.mjs'),
+        "const m = await import('./mod.js');\nif (m.v !== 2) process.exit(1);\n"
+      );
+      const origB = readFileSync(join(repo, 'stokes', 'b.seal.json'), 'utf8');
+      writeFileSync(join(repo, 'stokes', 'b.seal.json'), `${origB}\n`);
+      const badCheck = verifyRepoSeal(repo);
+      assert.equal(badCheck.ok, false);
+      assert.deepEqual(badCheck.stokes_tampered, ['stokes/b.seal.json']);
+      const refusedClose = executeCli(['task', 'close', '001', '--changed-behaviour', 'bump v'], repo);
+      assert.equal(refusedClose.exitCode, 1);
+      assert.equal(refusedClose.payload.code, 'SEALED_STATE_TAMPERED');
+      assert.deepEqual(refusedClose.payload.stokes_tampered, ['stokes/b.seal.json']);
+      // Owner IS permitted to re-seal their own manifest, and restoring b clears tamper
+      writeFileSync(join(repo, 'stokes', 'b.seal.json'), origB);
+      assert.equal(verifyRepoSeal(repo).ok, true);
+      const ownerReSeal = configureStokesSeal(repo, {
+        contract: contractFor('owner-law-v2', 'mod3.js'),
+        out: 'stokes/owner.seal.json',
+        provenance: 'owner-sealed',
+        taskId: null,
+      });
+      assert.equal(ownerReSeal.ok, true);
+      assert.equal(sealedStokesManifests(repo)['stokes/owner.seal.json'].sigma_id, 'owner-law-v2');
+
+      // Task-scoped clearTaskSeal(repo, '001') removes ONLY task 001's seal, preserving task 002 and repo-wide owner-sealed
+      captureTaskSeal(repo, '002');
+      clearTaskSeal(repo, '001');
+      assert.deepEqual(activeStokesManifestFiles(repo), ['stokes/b.seal.json', 'stokes/owner.seal.json']);
+      assert.equal(listRepoSeal(repo).task_id, '002');
+
+      // Closing task 002 clears task 002's seal while preserving repo-wide owner-sealed manifest
+      clearTaskSeal(repo, '002');
+      assert.deepEqual(activeStokesManifestFiles(repo), ['stokes/owner.seal.json']);
+
+      // Unscoped agent-write-once seal clears on clearTaskSeal(repo, null), still preserving owner-sealed
+      configureStokesSeal(repo, {
+        contract: contractFor('adhoc-law', 'mod.js'),
+        out: 'stokes/adhoc.seal.json',
+        provenance: 'agent-write-once',
+        taskId: null,
+      });
+      assert.deepEqual(activeStokesManifestFiles(repo), ['stokes/adhoc.seal.json', 'stokes/owner.seal.json']);
+      clearTaskSeal(repo, null);
+      assert.deepEqual(activeStokesManifestFiles(repo), ['stokes/owner.seal.json']);
+    });
+  });
+
+  it('blocks pre-edit and inline-script Stokes manifest mutations (STOKES_MANIFEST_PROTECTED) and key custody access without circular imports', () => {
+    // Structural guarantee: lib/code-checks.mjs must NOT import lib/seal.mjs (zero circular imports)
+    const codeChecksSrc = readFileSync(join(FOUNDRY_ROOT, 'lib', 'code-checks.mjs'), 'utf8');
+    assert.doesNotMatch(codeChecksSrc, /from\s+['"]\.\/seal\.mjs['"]/);
+
+    withSealRepo((repo, dataDir) => {
+      configureStokesSeal(repo, {
+        contract: 'sigma v1 guard-law\ntarget node mod.js\ndomain x: int(1..10)\nsensor out: stdout\nlaw mono [monotonic]: run(x + 1) >= run(x)\n',
+        out: 'stokes/guard.seal.json',
+        provenance: 'agent-write-once',
+      });
+
+      // Direct file edits blocked with STOKES_MANIFEST_PROTECTED
+      for (const call of [
+        { tool: 'Edit', cwd: repo, input: { file_path: join(repo, 'stokes', 'guard.seal.json') } },
+        { tool: 'Write', cwd: repo, input: { file_path: join(repo, 'stokes', 'guard.seal.json'), content: '{}' } },
+        {
+          tool: 'apply_patch',
+          cwd: repo,
+          input: { patch: '*** Begin Patch\n*** Update File: stokes/guard.seal.json\n@@\n-{\n+{}\n*** End Patch' },
+        },
+        { tool: 'Bash', cwd: repo, input: { command: 'echo {} > stokes/guard.seal.json' } },
+        { tool: 'Bash', cwd: repo, input: { command: 'rm -rf stokes' } },
+        { tool: 'Bash', cwd: repo, input: { command: `node -e "require('fs').writeFileSync('stokes/guard.seal.json', '{}')"` } },
+        { tool: 'Bash', cwd: repo, input: { command: `node -e "require('fs').writeFileSync('stokes/' + 'guard.seal.json', '{}')"` } },
+        { tool: 'Bash', cwd: repo, input: { command: `node -e "const p=require('path');require('fs').writeFileSync(p.join('stokes','guard.seal.json'),'{}')"` } },
+        { tool: 'Bash', cwd: join(repo, 'stokes'), input: { command: `node -e "require('fs').writeFileSync('guard.seal.json', '{}')"` } },
+        { tool: 'PowerShell', cwd: repo, input: { command: `Set-Content -Path 'stokes\\guard.seal.json' -Value '{}'` } },
+      ]) {
+        const denied = checkHarnessGuard(call, repo);
+        assert.equal(denied?.code, 'STOKES_MANIFEST_PROTECTED', `expected STOKES_MANIFEST_PROTECTED for ${JSON.stringify(call)}`);
+      }
+
+      // Controls: reading the manifest or writing an unrelated file is allowed
+      assert.equal(
+        checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command: `node -e "console.log(require('fs').readFileSync('stokes/guard.seal.json','utf8'))"` } }, repo),
+        null
+      );
+      assert.equal(
+        checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command: `node -e "require('fs').writeFileSync('stokes/notes.txt','ok')"` } }, repo),
+        null
+      );
+
+      // foundry seal --stokes is HUMAN_ONLY (SEAL_PROTECTED), env-doctored foundry stokes is blocked, runnableFix expands foundry stokes
+      assert.equal(
+        checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command: 'foundry seal --stokes contract.sigma --out stokes/x.seal.json' } }, repo)?.code,
+        'SEAL_PROTECTED'
+      );
+      assert.equal(
+        checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command: 'STOKES_SIGMA_HMAC_KEY=fake foundry stokes seal contract.sigma' } }, repo)?.code,
+        'VERIFY_ENV_TAMPER_BLOCKED'
+      );
+      assert.equal(runnableFix('Run foundry stokes verify now.'), `Run ${FOUNDRY_CLI} stokes verify now.`);
+
+      // Key custody: shell access and PreToolUse Read/read_file access to ~/.foundry/stokes-keys are blocked (STOKES_KEY_PROTECTED)
+      assert.equal(
+        checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command: `cat "${stokesKeyFilePath(repo)}"` } }, repo)?.code,
+        'STOKES_KEY_PROTECTED'
+      );
+      assert.equal(
+        checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command: `node -e "console.log(require('fs').readdirSync('~/.foundry/stokes-keys'))"` } }, repo)?.code,
+        'STOKES_KEY_PROTECTED'
+      );
+
+      const env = { ...ownerEnv(dataDir), CLAUDECODE: '1' };
+      const blockedRead = spawnSync(process.execPath, [PRE_TOOL_PATH, 'claude'], {
+        cwd: repo,
+        env,
+        input: JSON.stringify({
+          hook_event_name: 'PreToolUse',
+          cwd: repo,
+          tool_name: 'Read',
+          tool_input: { file_path: stokesKeyFilePath(repo) },
+        }),
+        encoding: 'utf8',
+      });
+      assert.equal(blockedRead.status, 0, blockedRead.stderr);
+      assert.match(blockedRead.stdout, /STOKES_KEY_PROTECTED/);
+
+      const blockedAgRead = spawnSync(process.execPath, [PRE_TOOL_PATH, 'antigravity'], {
+        cwd: repo,
+        env: { ...ownerEnv(dataDir), ANTIGRAVITY_AGENT: '1' },
+        input: JSON.stringify({
+          conversationId: 'ag-key-1',
+          workspacePaths: [repo],
+          toolCall: { name: 'read_file', args: { Path: stokesKeyFilePath(repo) } },
+        }),
+        encoding: 'utf8',
+      });
+      assert.equal(blockedAgRead.status, 0, blockedAgRead.stderr);
+      assert.match(blockedAgRead.stdout, /STOKES_KEY_PROTECTED/);
+
+      // Normal Grep mentioning stokes-keys as a pattern in the repo is allowed
+      const allowedGrep = spawnSync(process.execPath, [PRE_TOOL_PATH, 'claude'], {
+        cwd: repo,
+        env,
+        input: JSON.stringify({
+          hook_event_name: 'PreToolUse',
+          cwd: repo,
+          tool_name: 'Grep',
+          tool_input: { pattern: 'stokes-keys', path: repo },
+        }),
+        encoding: 'utf8',
+      });
+      assert.equal(allowedGrep.status, 0, allowedGrep.stderr);
+      assert.equal(allowedGrep.stdout.trim(), '');
+
+      // Malformed PreToolUse stdin referencing stokes-keys, STOKES_SIGMA_HMAC_KEY, or .seal.json fails closed
+      for (const badRaw of [
+        '{"tool_name":"Bash","tool_input":{"command":"cat ~/.foundry/stokes-keys/abc.key"',
+        '{"tool_name":"Bash","tool_input":{"command":"echo $STOKES_SIGMA_HMAC_KEY"',
+        '{"tool_name":"Edit","tool_input":{"file_path":"stokes/guard.seal.json"',
+      ]) {
+        const res = spawnSync(process.execPath, [PRE_TOOL_PATH, 'claude'], {
+          cwd: repo,
+          env,
+          input: badRaw,
+          encoding: 'utf8',
+        });
+        assert.equal(res.status, 0, res.stderr);
+        assert.match(res.stdout, /HARNESS_FAIL_CLOSED/);
+      }
+    });
+  });
+
+  it('sweeps stale foundry-stokeswt-* directories safely without touching junction targets and strips STOKES_SIGMA_HMAC_KEY across all verification runners', () => {
+    // 1. sweepStaleProofWorktrees handles foundry-stokeswt-* and unlinks wt/node_modules junction first
+    const scratch = mkdtempSync(join(tmpdir(), 'foundry-sweep-stokes-'));
+    try {
+      const realDeps = join(scratch, 'real-node-modules');
+      mkdirSync(realDeps, { recursive: true });
+      writeFileSync(join(realDeps, 'keep.txt'), 'precious\n');
+
+      const staleDir = join(scratch, 'foundry-stokeswt-stale1');
+      mkdirSync(join(staleDir, 'wt'), { recursive: true });
+      writeFileSync(join(staleDir, 'wt', 'copy.js'), 'export const x = 1;\n');
+      symlinkSync(realDeps, join(staleDir, 'wt', 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
+      const oldTime = new Date(Date.now() - 48 * 60 * 60 * 1000);
+      utimesSync(staleDir, oldTime, oldTime);
+
+      const freshDir = join(scratch, 'foundry-stokeswt-fresh1');
+      mkdirSync(join(freshDir, 'wt'), { recursive: true });
+
+      const swept = sweepStaleProofWorktrees(24 * 60 * 60 * 1000, scratch);
+      assert.equal(swept, 1);
+      assert.equal(existsSync(staleDir), false);
+      assert.equal(existsSync(freshDir), true);
+      assert.equal(readFileSync(join(realDeps, 'keep.txt'), 'utf8'), 'precious\n');
+    } finally {
+      rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    }
+
+    // 2. Strip STOKES_SIGMA_HMAC_KEY across buildVerifyEnv, spawnShellBounded / verify-runner.mjs, runBoundedVerifyCommand, and proof-runner.mjs
+    withSealRepo((repo) => {
+      const built = buildVerifyEnv(repo, {
+        PATH: process.env.PATH || '',
+        STOKES_SIGMA_HMAC_KEY: 'secret-upper',
+        stokes_sigma_hmac_key: 'secret-lower',
+        KEEP_ME: 'yes',
+      });
+      assert.equal(Object.keys(built).some((k) => k.toUpperCase() === 'STOKES_SIGMA_HMAC_KEY'), false);
+      assert.equal(built.KEEP_ME, 'yes');
+
+      const probeCmd =
+        'node -e "process.exit(Object.keys(process.env).some(k => k.toUpperCase() === \'STOKES_SIGMA_HMAC_KEY\') ? 1 : 0)"';
+
+      // verify-runner via spawnShellBounded even with explicit caller env containing the secret
+      const bounded = spawnShellBounded(probeCmd, repo, 15_000, {
+        ...process.env,
+        STOKES_SIGMA_HMAC_KEY: 'must-not-leak',
+      });
+      assert.equal(bounded.status, 0, bounded.stderr);
+
+      // runBoundedVerifyCommand with inherited process.env containing the secret
+      const prevHmac = process.env.STOKES_SIGMA_HMAC_KEY;
+      process.env.STOKES_SIGMA_HMAC_KEY = 'must-not-leak-inherited';
+      try {
+        const directRun = runBoundedVerifyCommand(probeCmd, repo, 15_000);
+        assert.equal(directRun.ok, true, directRun.stderr);
+
+        // proof-runner.mjs directly spawned with secret in env must strip it before running verify-runner
+        const proofRun = spawnSync(process.execPath, [PROOF_RUNNER_PATH], {
+          env: { ...process.env, STOKES_SIGMA_HMAC_KEY: 'must-not-leak-proof' },
+          input: JSON.stringify({
+            jobs: [{ name: 'hmac-strip', cwd: repo, commands: [probeCmd], timeoutMs: 15_000 }],
+            limit: 1,
+          }),
+          encoding: 'utf8',
+          windowsHide: true,
+        });
+        assert.equal(proofRun.status, 0, proofRun.stderr);
+        assert.deepEqual(JSON.parse(proofRun.stdout), { 'hmac-strip': true });
+      } finally {
+        if (prevHmac === undefined) delete process.env.STOKES_SIGMA_HMAC_KEY;
+        else process.env.STOKES_SIGMA_HMAC_KEY = prevHmac;
+      }
     });
   });
 });
