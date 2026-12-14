@@ -32,7 +32,9 @@ import {
   formatSigmaCompact,
   hashSigma,
   hmacSigma,
+  parseDomainSpec,
   parseSigmaCompact,
+  resolveTargetSources,
   sealSigma,
   STOKES_HMAC_ENV_KEY,
   stripStokesEnv,
@@ -244,17 +246,73 @@ holonomy mass: conserve(total) across xfer_ab -> xfer_bc tol=0
       ['node', '-e', 'console.log(1)'],
       ['node', '--eval=1+1'],
       ['node', '-p', 'process.env'],
+      ['node', '-pe', '1+1'],
+      ['node', '-r', './preload.mjs', '-e', '1'],
       ['node', '-'],
       ['python3', '-c', 'print(1)'],
       ['bash', '-c', 'echo hi'],
       ['pwsh', '-Command', 'Write-Host 1'],
+      ['perl', '-ne', 'print'],
+      ['ruby', '-pe', '1'],
       ['env', 'FOO=1', 'node', '-e', '1'],
+      ['env', '-i', 'node', '-e', '1'],
+      ['env', '-u', 'HOME', 'node', '-pe', '1'],
+      ['env', '-S', 'node -e 1'],
     ];
     for (const argv of evalCmds) {
       const check = checkInlineEvalFlags(argv);
       assert.equal(check.ok, false, `should reject ${argv.join(' ')}`);
       assert.equal(check.code, 'INLINE_EVAL_FORBIDDEN');
     }
+
+    // Legitimate script flags AFTER the script path must NOT trigger false positives
+    const allowedCmds = [
+      ['node', 'cli.mjs', '-p', '8080'],
+      ['node', 'app.mjs', '-e', 'prod'],
+      ['bash', 'run.sh', '-c', 'config.yml'],
+      ['python3', 'tool.py', '-vc'],
+    ];
+    for (const argv of allowedCmds) {
+      const check = checkInlineEvalFlags(argv);
+      assert.equal(check.ok, true, `should allow ${argv.join(' ')}: ${check.message || ''}`);
+    }
+
+    // Decimal numeric domains parse cleanly
+    const dec1 = parseDomainSpec('num(0.5..1.5)');
+    assert.equal(dec1.ok, true);
+    assert.deepEqual(dec1.spec, { kind: 'num', min: 0.5, max: 1.5 });
+    const dec2 = parseDomainSpec('delta(num(-0.1..0.1), 0.05)');
+    assert.equal(dec2.ok, true);
+    assert.deepEqual(dec2.spec, { kind: 'delta', base: { kind: 'num', min: -0.1, max: 0.1 }, step: 0.05 });
+    assert.equal(parseDomainSpec('num(1..2..3)').ok, false);
+
+    // Invalid holonomy tol=, prototype pollution identifiers, and env directive guards
+    const dslGuards = [
+      ['sigma v1 t\ntarget node a.mjs\nholonomy h: a -> b == id tol=abc\n', 'INVALID_TOLERANCE'],
+      ['sigma v1 t\ntarget node a.mjs\nholonomy h: a -> b == id tol=-1\n', 'INVALID_TOLERANCE'],
+      ['sigma v1 t\ntarget node a.mjs\nholonomy h: conserve(x) across a -> b tol=NaN\n', 'INVALID_TOLERANCE'],
+      ['sigma v1 t\ntarget node a.mjs\ndomain __proto__: int(0..10)\n', 'INVALID_IDENTIFIER'],
+      ['sigma v1 t\ntarget node a.mjs\nsensor constructor: stdout\n', 'INVALID_IDENTIFIER'],
+      ['sigma v1 t\ntarget node a.mjs\nenv STOKES_SIGMA_HMAC_KEY=leak\n', 'FORBIDDEN_ENV_KEY'],
+      ['sigma v1 t\ntarget node a.mjs\nenv 1BAD=val\n', 'INVALID_ENV'],
+    ];
+    for (const [text, code] of dslGuards) {
+      const r = parseSigmaCompact(text);
+      assert.equal(r.ok, false, `expected ${code} for ${text}`);
+      assert.equal(r.code, code);
+    }
+
+    // resolveTargetSources fails closed when repoRoot is omitted, and permits legitimate "..cache" dirs inside repo
+    const missingRoot = resolveTargetSources({ target: { cmd: ['node', 'app.mjs'] } }, null);
+    assert.equal(missingRoot.ok, false);
+    assert.equal(missingRoot.code, 'REPO_ROOT_REQUIRED');
+    withTempDir((repo) => {
+      mkdirSync(join(repo, '..cache'), { recursive: true });
+      writeFileSync(join(repo, '..cache', 'app.mjs'), 'console.log(1);\n');
+      const okDotDotName = resolveTargetSources({ target: { cmd: ['node', '..cache/app.mjs'] } }, repo);
+      assert.equal(okDotDotName.ok, true);
+      assert.deepEqual(okDotDotName.sources, ['..cache/app.mjs']);
+    });
 
     // Rejects STOKES_SIGMA_HMAC_KEY in target.env
     const envLeak = validateSigma({
