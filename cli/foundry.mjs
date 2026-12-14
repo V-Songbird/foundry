@@ -180,7 +180,7 @@ const COMMAND_HELP = {
       cmd: 'command(s) instead of verify[]',
       verify: 'same as --cmd',
       stokes: 'trusted Stokes manifest path(s) to verify, comma-separated',
-      'stokes-ancestor': 'with --commit/--range: trust Foundry-Stokes manifests unchanged from base',
+      'stokes-ancestor': 'with --commit/--range: trust Foundry-Stokes manifests unchanged from trusted ancestor (optional <ref>; default: range base or commit base)',
       commit: 'check the receipt of this commit',
       range: 'check every receipt across <base..head> (or <base...head>)',
       'attest-squash': 'with --range: emit squash-surviving Foundry-Squash-* trailers',
@@ -289,7 +289,7 @@ export const COMMAND_SCHEMAS = {
     cmd: { type: 'text', join: ' && ' },
     verify: { type: 'text', join: ' && ' },
     stokes: { type: 'string', join: ',' },
-    'stokes-ancestor': { type: 'boolean' },
+    'stokes-ancestor': { type: 'optional-string' },
     commit: { type: 'string' },
     range: { type: 'string' },
     'attest-squash': { type: 'boolean' },
@@ -1204,7 +1204,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
         commands: flags.verify ?? flags.cmd,
         timeoutMs: resolveVerifyTimeoutMs(flags['timeout-ms']),
         stokes: typeof flags.stokes === 'string' ? flags.stokes : null,
-        stokesAncestor: Boolean(flags['stokes-ancestor']),
+        stokesAncestor: flags['stokes-ancestor'] ?? false,
         env: options.env ?? process.env,
       });
       hb.done(payload?.ok ? 'match' : (payload?.code || 'mismatch'));
@@ -1232,7 +1232,7 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
         timeoutMs: resolveVerifyTimeoutMs(flags['timeout-ms']),
         attestSquash: Boolean(flags['attest-squash']),
         stokes: typeof flags.stokes === 'string' ? flags.stokes : null,
-        stokesAncestor: Boolean(flags['stokes-ancestor']),
+        stokesAncestor: flags['stokes-ancestor'] ?? false,
         env: options.env ?? process.env,
       });
       hb.done(payload?.ok ? 'ok' : (payload?.code || 'failed'));

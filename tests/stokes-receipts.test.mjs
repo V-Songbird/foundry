@@ -284,6 +284,82 @@ describe('Zero-RCE trust gating (NO_STOKES_TRUST), commit receipts, and 5/6-key 
       assert.equal(wrongHmac.payload.code, 'NO_STOKES_TRUST');
       assert.equal(wrongHmac.payload.checked, undefined);
       assert.equal(existsSync(canaryPath), false, 'Manifest failing caller HMAC must NEVER execute');
+
+      // 5. Two-commit PR attack: commit 1 introduces evil.seal.json, commit 2 sets Foundry-Base to commit 1
+      //    leaving evil.seal.json unchanged. `verify --range main..pr --stokes-ancestor` and
+      //    `verify --commit HEAD --stokes-ancestor main` MUST anchor against `main` (not Foundry-Base) -> NO_STOKES_TRUST!
+      const evilCommit1 = git(repo, 'rev-parse', 'HEAD');
+      writeFileSync(join(repo, 'calc.test.mjs'), "import { tripleVal } from './calc.mjs';\nif (tripleVal(4) !== 12) process.exit(1);\n");
+      execFileSync('git', ['add', 'calc.test.mjs'], { cwd: repo });
+      const forgedCommit2 = [
+        'feat: second attacker commit pointing Foundry-Base at commit 1',
+        '',
+        'Foundry-Task: adhoc',
+        `Foundry-Base: ${evilCommit1}`,
+        'Foundry-Verify: node check.mjs',
+        'Foundry-Red: proven',
+        'Foundry-Frozen: unchanged',
+        'Foundry-Overrides: 0',
+        'Foundry-Widened: 0',
+        'Foundry-Stokes: evil.seal.json',
+        `Foundry-Stokes-Digest: ${'1'.repeat(64)}`,
+        `Foundry-Stokes-Token: v1;state=proven;law=${'1'.repeat(16)};proof=${'2'.repeat(16)};provenance=agent-write-once`,
+      ].join('\n');
+      execFileSync('git', ['commit', '-q', '-m', forgedCommit2], { cwd: repo });
+
+      const rangeAncestorAttack = executeCli(
+        ['verify', '--range', `${baseSha}..HEAD`, '--verify', 'node check.mjs', '--stokes-ancestor'],
+        repo,
+        { env: ownerEnv(dataDir) }
+      );
+      assert.equal(rangeAncestorAttack.exitCode, 1);
+      assert.equal(rangeAncestorAttack.payload.code, 'NO_STOKES_TRUST');
+      assert.equal(existsSync(canaryPath), false, '2-commit Foundry-Base spoofing must NEVER bypass --stokes-ancestor');
+
+      const explicitAncestorAttack = executeCli(
+        ['verify', '--commit', 'HEAD', '--verify', 'node check.mjs', '--stokes-ancestor', baseSha],
+        repo,
+        { env: ownerEnv(dataDir) }
+      );
+      assert.equal(explicitAncestorAttack.exitCode, 1);
+      assert.equal(explicitAncestorAttack.payload.code, 'NO_STOKES_TRUST');
+      assert.equal(explicitAncestorAttack.payload.checked, undefined);
+      assert.equal(existsSync(canaryPath), false, 'Explicit --stokes-ancestor <ref> must reject manifests introduced after <ref>');
+    });
+  });
+
+  it('ignores untrusted Foundry-Oracle trailers during proveChange so forged trailers cannot bypass base-fails', () => {
+    withStokesRepo((repo) => {
+      // Break baseline check.mjs so plain base fails
+      writeFileSync(join(repo, 'check.mjs'), "import { existsSync } from 'node:fs';\nif (!existsSync('./fix.flag')) process.exit(1);\n");
+      execFileSync('git', ['add', 'check.mjs'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'chore: broken baseline'], { cwd: repo });
+      const brokenBase = git(repo, 'rev-parse', 'HEAD');
+
+      // Add both fix.flag and a new test file `fake.test.mjs` while forging `Foundry-Oracle: owner-sealed (fake.test.mjs)`.
+      // Without trustedOracleFiles filtering, proveChange would set hasNewOracle=true and classify red as `proven` instead of `base-fails`!
+      writeFileSync(join(repo, 'fix.flag'), 'ok\n');
+      writeFileSync(join(repo, 'fake.test.mjs'), 'export const ok = true;\n');
+      execFileSync('git', ['add', 'fix.flag', 'fake.test.mjs'], { cwd: repo });
+      const forgedOracleMsg = [
+        'feat: forge Foundry-Oracle to hide base-fails',
+        '',
+        'Foundry-Task: adhoc',
+        `Foundry-Base: ${brokenBase}`,
+        'Foundry-Verify: node check.mjs',
+        'Foundry-Red: proven',
+        'Foundry-Frozen: unchanged',
+        'Foundry-Overrides: 0',
+        'Foundry-Widened: 0',
+        'Foundry-Oracle: owner-sealed (fake.test.mjs)',
+      ].join('\n');
+      execFileSync('git', ['commit', '-q', '-m', forgedOracleMsg], { cwd: repo });
+
+      const res = executeCli(['verify', '--commit', 'HEAD', '--verify', 'node check.mjs'], repo);
+      assert.equal(res.exitCode, 1);
+      assert.equal(res.payload.match, false);
+      assert.equal(res.payload.checked.red.actual, 'base-fails');
+      assert.ok(res.payload.mismatches.includes('red'));
     });
   });
 
