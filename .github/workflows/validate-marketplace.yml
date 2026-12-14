@@ -25,9 +25,10 @@ jobs:
       - name: Run Foundry unit and 3-host integration suite
         run: node --test
 
-      - name: Verify package manifests, hooks and Markdown references
+      - name: Verify package manifests, hooks, Markdown references, and seal integrity
         run: |
           node cli/foundry.mjs doctor --hooks --refs --json
+          node cli/foundry.mjs seal --check --json
 
       - name: Run Foundry live code and Git integrity verification
         env:
@@ -52,25 +53,63 @@ jobs:
 
           const baseSha = (process.env.BASE_SHA || '').trim();
           const headSha = (process.env.HEAD_SHA || '').trim();
+          const verifyCmd = 'node --test';
           const summaryPath = process.env.GITHUB_STEP_SUMMARY;
-          if (!baseSha || !headSha) process.exit(0);
+
+          const short = (s) => (typeof s === 'string' && s.length > 12 ? s.slice(0, 12) : String(s || '-'));
+          const mdCell = (val) => String(val ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+          const emitSummary = (md) => {
+            console.log(md);
+            if (summaryPath) appendFileSync(summaryPath, md, 'utf8');
+          };
+          const failWorkflow = (code, message, exitCode = 1, extra = '') => {
+            const lines = [
+              `## Foundry PR Receipt Audit — Error (\`${mdCell(code)}\`)`,
+              '',
+              `- **Range:** \`${mdCell(short(baseSha))}...${mdCell(short(headSha))}\``,
+              `- **Error:** ${mdCell(message)}`,
+            ];
+            if (extra) lines.push('', '```text', extra.trim(), '```');
+            emitSummary(`${lines.join('\n')}\n`);
+            console.error(`Foundry PR check failed (${code}): ${message}`);
+            if (extra) console.error(extra.trim());
+            process.exit(exitCode || 1);
+          };
+
+          if (!baseSha || !headSha || /^0+$/.test(baseSha)) process.exit(0);
 
           const res = spawnSync(
             process.execPath,
-            ['cli/foundry.mjs', 'verify', '--range', `${baseSha}...${headSha}`, '--verify', 'node --test', '--timeout-ms', '600000', '--json'],
+            ['cli/foundry.mjs', 'verify', '--range', `${baseSha}...${headSha}`, '--verify', verifyCmd, '--attest-squash', '--timeout-ms', '600000', '--json'],
             { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 }
           );
-          const rawLine = (res.stdout || '').trim().split(/\r?\n/).pop() || '{}';
+          if (res.error) failWorkflow('CLI_SPAWN_ERROR', res.error.message || 'Failed to launch Foundry CLI.', 1, res.stderr || '');
+          if (res.signal) failWorkflow('CLI_SIGNALLED', `Foundry CLI terminated by signal ${res.signal}.`, 1, res.stderr || '');
+
+          const rawStdout = (res.stdout || '').trim();
+          if (!rawStdout) failWorkflow('EMPTY_CLI_OUTPUT', `Foundry CLI produced no JSON output (exit ${res.status ?? 1}).`, res.status || 1, res.stderr || '');
+
+          const rawLine = rawStdout.split(/\r?\n/).filter(Boolean).pop() || '';
           let payload;
           try {
             payload = JSON.parse(rawLine);
           } catch {
-            console.error('Failed to parse Foundry range output:', rawLine);
-            if (res.stderr) console.error(res.stderr);
-            process.exit(res.status || 1);
+            failWorkflow('INVALID_JSON_OUTPUT', `Failed to parse Foundry JSON output (exit ${res.status ?? 1}).`, res.status || 1, `${rawLine}\n${res.stderr || ''}`);
+          }
+          if (!payload || typeof payload !== 'object' || typeof payload.ok !== 'boolean') {
+            failWorkflow('INVALID_PAYLOAD', `Unexpected Foundry JSON payload shape (exit ${res.status ?? 1}).`, res.status || 1, rawLine);
+          }
+          if (res.status !== 0 && payload.ok === true) {
+            failWorkflow('CLI_EXIT_MISMATCH', `Foundry CLI exited ${res.status} despite reporting ok:true.`, res.status || 1, res.stderr || '');
+          }
+          if (payload.code === 'EMPTY_RANGE') {
+            emitSummary(`## Foundry PR Receipt Audit\n\n- **Range:** \`${mdCell(short(payload.base || baseSha))}...${mdCell(short(payload.head || headSha))}\`\n- **Commits:** 0 (\`EMPTY_RANGE\`)\n`);
+            process.exit(0);
+          }
+          if (payload.ok === false && (payload.chain_continuous === undefined || payload.code === 'NO_COMMANDS')) {
+            failWorkflow(payload.code || 'FOUNDRY_ERROR', payload.error || 'Foundry range verification failed.', res.status || 1, res.stderr || '');
           }
 
-          const short = (s) => (typeof s === 'string' && s.length > 12 ? s.slice(0, 12) : String(s || '-'));
           const commits = Array.isArray(payload.commits) ? payload.commits : [];
           const integrityMismatches = commits.filter((c) => {
             if (!c.receipted || c.ok) return false;
@@ -82,9 +121,10 @@ jobs:
           const lines = [
             '## Foundry PR Receipt Audit',
             '',
-            `- **Range:** \`${short(payload.base || baseSha)}...${short(payload.head || headSha)}\``,
+            `- **Range:** \`${mdCell(short(payload.base || baseSha))}...${mdCell(short(payload.head || headSha))}\``,
             `- **Chain continuous:** ${payload.chain_continuous ? 'yes' : 'no'}`,
             `- **Receipted commits:** ${payload.receipted_commits ?? 0} / ${payload.total_commits ?? commits.length}`,
+            `- **Verify command:** \`${mdCell(verifyCmd)}\``,
             '',
             '| Commit | Receipted | Status | Task | Mismatches |',
             '| --- | --- | --- | --- | --- |',
@@ -96,11 +136,12 @@ jobs:
                 ? 'verified'
                 : `mismatch (${c.code || 'failed'})`;
             const mm = Array.isArray(c.mismatches) && c.mismatches.length ? c.mismatches.join(', ') : '-';
-            lines.push(`| \`${short(c.commit)}\` | ${c.receipted ? 'yes' : 'no'} | ${status} | \`${c.task || '-'}\` | ${mm} |`);
+            lines.push(`| \`${mdCell(short(c.commit))}\` | ${c.receipted ? 'yes' : 'no'} | ${mdCell(status)} | \`${mdCell(c.task || '-')}\` | ${mdCell(mm)} |`);
           }
-          const md = `${lines.join('\n')}\n`;
-          console.log(md);
-          if (summaryPath) appendFileSync(summaryPath, md, 'utf8');
+          if (Array.isArray(payload.squash_trailers) && payload.squash_trailers.length) {
+            lines.push('', '### Squash-merge attestation trailers', '', '```text', ...payload.squash_trailers, '```');
+          }
+          emitSummary(`${lines.join('\n')}\n`);
 
           if (integrityMismatches.length > 0) {
             console.error(

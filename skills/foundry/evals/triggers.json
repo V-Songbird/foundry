@@ -40,6 +40,26 @@
     "should_trigger": true
   },
   {
+    "query": "Commit my bug fix and unit test in this repo with zero ROADMAP.jsonl setup using ticketless foundry commit with strict diff micro-mutation enabled and a dry-run preview first.",
+    "should_trigger": true
+  },
+  {
+    "query": "Check whether any sealed golden fixtures or control-plane files have drifted, and tell the owner the exact terminal command to seal an acceptance test oracle before I start coding.",
+    "should_trigger": true
+  },
+  {
+    "query": "Audit continuous Foundry receipt coverage across main..HEAD with our trusted npm test command and generate Foundry-Squash-* trailers formatted as Markdown before we squash-merge.",
+    "should_trigger": true
+  },
+  {
+    "query": "Close the active task running proofs atomically in place with diff micro-mutation because our test fixture asserts the canonical working directory path.",
+    "should_trigger": true
+  },
+  {
+    "query": "Preview installing the opt-in foundry PATH shim into ~/.local/bin and check installed host cache parity and release readiness across all three hosts.",
+    "should_trigger": true
+  },
+  {
     "query": "Open ROADMAP.jsonl in Python and rewrite line 14's status string directly from planned to done using json.dumps.",
     "should_trigger": false
   },
@@ -77,6 +97,26 @@
   },
   {
     "query": "Convert our OpenAPI 3.1 YAML specification into TypeScript client types and Zod request validators.",
+    "should_trigger": false
+  },
+  {
+    "query": "Configure StrykerJS mutation testing in stryker.config.mjs and publish an HTML mutation score report in GitLab CI.",
+    "should_trigger": false
+  },
+  {
+    "query": "Set up GPG commit signing and add a Signed-off-by trailer template in ~/.gitconfig for Linux kernel patches.",
+    "should_trigger": false
+  },
+  {
+    "query": "Encrypt our Kubernetes production secrets using Bitnami Sealed Secrets and kubeseal before committing the YAML manifest.",
+    "should_trigger": false
+  },
+  {
+    "query": "Run flutter doctor -v to troubleshoot why the Android SDK command-line tools are missing on my macOS laptop.",
+    "should_trigger": false
+  },
+  {
+    "query": "Draft a quarterly Q3 product roadmap document in Markdown with customer milestones and executive OKRs for our sales team.",
     "should_trigger": false
   }
 ]

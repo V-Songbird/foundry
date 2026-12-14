@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: ticketless-commit-and-mutation
+expected_outcome: |
+  Uses ticketless `foundry commit` without creating `ROADMAP.jsonl`, previews with `--dry-run`, runs diff micro-mutation and canonical-path execution via `--mutate`/`--strict` and `--in-place` with an explicit `--verify` command, and never applies `--no-red` to code changes.

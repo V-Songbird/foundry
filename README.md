@@ -42,12 +42,27 @@ Inconclusive runs (`base-fails`, `timed-out`, `unavailable`) fail closed instead
 Foundry proves what running tests against Git history can prove. It is not an operating-system sandbox, and it cannot read your mind if a request is misunderstood. Every known boundary below is kept as an explicit test case in [tests/cheat-corpus.test.mjs](tests/cheat-corpus.test.mjs) (search for `known open`):
 
 - **A weak or existence-only test passes unless `--mutate` (or `--strict`) is used.** A test that only checks that a symbol exists fails on old code and passes on new code. Passing `--mutate` runs up to 8 deterministic single-operator diff mutants and blocks hollow `0%`-kill test suites (`HOLLOW_TEST_ORACLE`).
-- **A test can inspect its working directory unless `--in-place` is used.** By default, Foundry runs proofs in a temporary worktree (linking `node_modules`, `.venv`/`venv`, `.pixi`, `vendor`, `target`, `.gradle`, and workspace caches). Passing `--in-place` swaps only the changed files atomically at the canonical repository path and restores them afterward.
+- **A test can inspect its working directory unless `--in-place` is used.** By default, Foundry runs proofs in a temporary worktree (linking `node_modules`, `.venv`/`venv`, `.pixi`, `vendor`, `target`, `.gradle`, and workspace caches). Passing `--in-place` swaps only the changed files atomically at the canonical repository path and restores them afterward. In Rust/Cargo repositories, sharing a pre-warmed `target/` directory across base and head proof worktrees can reuse compiled artifacts or baked binary paths (`CARGO_BIN_EXE_*`); prefer `--in-place` or an isolated `CARGO_TARGET_DIR` when re-verifying Cargo commits.
 - **External snapshots or golden files can drift unless sealed with `foundry seal`.** Running `foundry seal <globs>` from your own terminal records SHA-256 hashes of golden fixtures and control-plane files so unauthorized edits trip `PostToolUse` and commit/close gates (`SEALED_STATE_TAMPERED`).
 - **A shared misunderstanding passes both proofs unless you seal an acceptance test first.** If an agent misunderstands what you asked for, its new test can fail on old code and pass on new code. To anchor intent before the agent starts, write a failing acceptance test yourself and run `foundry seal --accept <test-file>` from your terminal; Foundry verifies it fails on `base_head`, locks its hash, and records `Foundry-Oracle: owner-sealed` on the receipt.
 - **Waivers are recorded, not judged.** `--no-red` and `--changed-behaviour` record the stated reason on the receipt so a reviewer or CI policy can inspect it (agents may only pass `--no-red` to `foundry commit` on pure docs/assets, and `foundry commit --strict` forbids all waivers and overrides).
 - **Non-commit Git rewrites and arbitrary scripts.** While a task is open, hooks block raw `git commit`, not `merge`, `cherry-pick`, `revert`, `rebase`, or custom Git aliases. Hooks inspect command text rather than the body of arbitrary scripts, while control-plane SHA-256 seals catch post-execution tampering with `.foundry/*`, `ROADMAP.jsonl`, and `.git/{config,info/exclude,hooks,refs/replace}`. Full process isolation belongs to an OS sandbox.
 - **Standalone commit vs branch coverage.** `Foundry-Tree` and `Foundry-Diff` catch post-close `git commit --amend` tampering even without a ledger; to prove continuous ancestry across a whole pull request (and generate squash-surviving `Foundry-Squash-*` trailers), run `foundry verify --range <base..head> [--attest-squash]`.
+
+### Measured multi-repo validation
+
+Measured on Windows (Node.js 22.23.5, Git 2.56.1) across five local repositories spanning 61 to 2,021 commits and five language toolchains (`node --test`, `npm` + TypeScript with linked `node_modules`, Python 3.13 + `pytest 9`, Rust 1.100 + Cargo, and Go 1.27 + `go test`):
+
+| Check | Measured result | Timing / detail |
+| --- | --- | --- |
+| `PreToolUse` clean `Read` latency (5 repos, N=15 each) | `63.7–66.3 ms` P50 (`68.8–83.8 ms` P95) | Flat across 61–2,021 commits and 0–19 npm deps |
+| `PreToolUse` clean `Edit` latency (zero-config, 4 repos) | `86.8–91.8 ms` P50 (`92.3–127.0 ms` P95) | `128.9 ms` P50 (`135.7 ms` P95) with an active `ROADMAP.jsonl` task |
+| Static `foundry verify` + `doctor --refs` (5 repos) | `5/5` clean `verify`, 96 Markdown files scanned | `331–871 ms` (`verify`), `143–340 ms` (`doctor --refs`) |
+| `foundry commit --strict` on honest fixes (5 ecosystems) | `5/5` passed (`red: proven`, `frozen: held`, mutation killed) | `4.1–13.2 s` per commit (`3.3 s` `--in-place` vs `3.8 s` worktree on small Node repo) |
+| Adversarial controls across 5 ecosystems (4 each) | `20/20` blocked or caught | `5/5` non-discriminating, `5/5` hollow (`HOLLOW_TEST_ORACLE`), `5/5` weakened assertions, `5/5` post-commit `amend` tampers |
+| Independent `foundry verify --commit` & squash range | `5/5` ecosystems matched (`match: true`, `0` mismatches) | Squash-attested PR range (`2/2` commits, 6 `Foundry-Squash-*` trailers) re-verified in `0.93 s`; Cargo requires isolated `CARGO_TARGET_DIR` (see above) |
+
+Foundry's own test suite also pins **97** adversarial and control cases across [tests/cheat-corpus.test.mjs](tests/cheat-corpus.test.mjs), [tests/cheat-corpus-guards.test.mjs](tests/cheat-corpus-guards.test.mjs), and [tests/cheat-corpus-commits.test.mjs](tests/cheat-corpus-commits.test.mjs) (86 closed cheat/control cases plus the 11 `known open` boundaries listed above), and independent `foundry verify --commit` re-derives `verify`, `red`, `frozen`, `tree`, and `diff` with zero mismatches on Foundry's own v2.4.0 receipted commits.
 
 ## Install
 

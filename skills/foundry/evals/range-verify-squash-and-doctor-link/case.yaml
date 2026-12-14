@@ -1,0 +1,4 @@
+schema_version: "1.1"
+name: range-verify-squash-and-doctor-link
+expected_outcome: |
+  Verifies branch receipts via `foundry verify --range main..HEAD --verify "<cmd>" --attest-squash` with `--format md` (explicit caller-supplied verify command, never trusting commit text) and previews the opt-in PATH shim via `foundry doctor --link --dry-run` plus `--hooks --strict-parity`.
