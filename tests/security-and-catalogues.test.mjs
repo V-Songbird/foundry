@@ -33,7 +33,7 @@ import {
   TEST_DECLARATION_RULES,
 } from '../lib/code-checks.mjs';
 import { checkDepGuard, checkFileMeter, checkImportGuard, checkManifestGuard } from '../lib/dep-gates.mjs';
-import { canonicalPath, extractFileMutations, FOUNDRY_ROOT, RULESET } from '../lib/host-adapter.mjs';
+import { canonicalPath, extractFileMutations, FOUNDRY_CLI, FOUNDRY_ROOT, RULESET, runnableFix } from '../lib/host-adapter.mjs';
 
 function makeTempDir(prefix = 'foundry-sec-') {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -2155,6 +2155,435 @@ describe('audit regressions: .foundry/off double-boundary, shell prefix wrappers
       assert.equal(inlineDel.id, 'deleted-test');
     } finally {
       rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Task 1401 hardening — env -S, git --config-env, commit aliases, --no-verify, full-file Edit/MultiEdit, test.each([]), git -C targets, and foundry seal guards', () => {
+  it('closes env -S / --split-string bypasses across checkHarnessGuard, clearsAgentMarker, checkPreCommitGate, and checkScope', () => {
+    const repo = makeTempDir('foundry-1401-envs-');
+    const dataDir = makeTempDir('foundry-1401-envs-data-');
+    const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    try {
+      initGitRepo(repo);
+      writeFileSync(join(repo, 'mod.js'), 'export const v = 1;\n');
+      writeFileSync(join(repo, 'other.js'), 'export const o = 1;\n');
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
+      executeCli(['task', 'add', '--title', 'Env S test', '--touches', 'mod.js', '--verify', 'node -e 0', '--no-red', 'fixture'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      const task = JSON.parse(readFileSync(join(repo, 'ROADMAP.jsonl'), 'utf8').trim().split('\n').pop());
+
+      for (const [command, expectedCode] of [
+        ['env -S "foundry allow skipped-test --why reasons-here"', 'AGENT_OVERRIDE_BLOCKED'],
+        ['env --split-string="foundry allow skipped-test --why reasons-here"', 'AGENT_OVERRIDE_BLOCKED'],
+        ['env -S"foundry seal --clear"', 'SEAL_PROTECTED'],
+        ['env -S "git replace HEAD HEAD~1"', 'GIT_BASELINE_TAMPER_BLOCKED'],
+        ['env -S "touch .foundry/off"', 'HARNESS_STATE_PROTECTED'],
+        ['env -S "rm ROADMAP.jsonl"', 'DIRECT_ROADMAP_EDIT_BLOCKED'],
+        ['env -S "PATH=/tmp/fake foundry task close 001"', 'VERIFY_ENV_TAMPER_BLOCKED'],
+        ['env -iS "node cli/foundry.mjs allow skipped-test --why reasons-here"', 'AGENT_OVERRIDE_BLOCKED'],
+      ]) {
+        const hit = checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command } }, repo);
+        assert.equal(hit?.code, expectedCode, `Expected ${expectedCode} for ${command}, got ${JSON.stringify(hit)}`);
+      }
+
+      for (const command of [
+        'env -S "-u CLAUDECODE node cli/foundry.mjs allow x --why y"',
+        'env -S"-u CLAUDECODE node cli/foundry.mjs allow x --why y"',
+        'env --split-string="-u CODEX_THREAD_ID node cli/foundry.mjs allow x --why y"',
+        'env -vS "-u ANTIGRAVITY_AGENT node cli/foundry.mjs allow x --why y"',
+        'env -iS "node cli/foundry.mjs allow x --why y"',
+        'env -S "-u CLAUDECODE" node cli/foundry.mjs allow x --why y',
+      ]) {
+        assert.equal(clearsAgentMarker(command, 'Bash'), true, `Expected clearsAgentMarker true for ${command}`);
+      }
+
+      for (const command of [
+        'env -S "git commit -m bypass"',
+        'env --split-string="git commit -m bypass"',
+        'env -S"git commit -m bypass"',
+      ]) {
+        const hit = checkPreCommitGate({ call: { tool: 'Bash', cwd: repo, input: { command } }, root: repo, task });
+        assert.equal(hit?.code, 'COMMIT_WHILE_TASK_OPEN', `Expected COMMIT_WHILE_TASK_OPEN for ${command}`);
+      }
+
+      const scopeHit = checkScope({
+        root: repo,
+        task,
+        call: { tool: 'Bash', cwd: repo, input: { command: 'env -S "rm other.js"' } },
+      });
+      assert.equal(scopeHit.fires, true);
+      assert.equal(scopeHit.code, 'OUT_OF_SCOPE_WRITE');
+    } finally {
+      if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('closes git --config-env, commit alias, and --no-verify bypasses while allowing safe controls', () => {
+    const repo = makeTempDir('foundry-1401-git-');
+    const dataDir = makeTempDir('foundry-1401-git-data-');
+    const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    try {
+      initGitRepo(repo);
+      writeFileSync(join(repo, 'mod.js'), 'export const v = 1;\n');
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
+      executeCli(['task', 'add', '--title', 'Git bypasses', '--touches', 'mod.js', '--verify', 'node -e 0', '--no-red', 'fixture'], repo);
+      executeCli(['task', 'start', '001'], repo);
+      const task = JSON.parse(readFileSync(join(repo, 'ROADMAP.jsonl'), 'utf8').trim().split('\n').pop());
+      const guard = (command) => checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command } }, repo);
+      const gate = (command) => checkPreCommitGate({ call: { tool: 'Bash', cwd: repo, input: { command } }, root: repo, task });
+
+      // 1. --config-env dangerous keys & alias overrides
+      for (const command of [
+        'git --config-env=diff.external=EV diff',
+        'git --config-env diff.external=EV diff',
+        'git --config-env="diff.external=EV" diff',
+        'git --config-env=core.hooksPath=EV commit -m x',
+        'git --config-env=diff.js.textconv=EV diff',
+        'git --config-env=alias.ci=EV ci -m x',
+        'git --config-env alias.ci=EV ci -m x',
+      ]) {
+        assert.equal(guard(command)?.code, 'GIT_BASELINE_TAMPER_BLOCKED', command);
+      }
+
+      // 2. --no-verify / -n (and Git unambiguous abbreviations) across commit, push, merge, rebase, cherry-pick, am, aliases, and env -S
+      for (const command of [
+        'git commit --no-verify -m x',
+        'git commit --no-verif -m x',
+        'git commit --no-ver -m x',
+        'git -c core.pager= commit --no-verify -m x',
+        'git commit -n -m x',
+        'git commit -anm x',
+        'git commit -am x --no-verify',
+        'git push --no-verify origin main',
+        'git push --no-verif origin main',
+        'git merge --no-verify topic',
+        'git rebase --no-verify main',
+        'git cherry-pick --no-verify HEAD',
+        'git am --no-verify patch.mbox',
+        'git -c alias.ci="commit --no-verify" ci -m x',
+        'git -c alias.ci=commit ci -n -m x',
+        'git -c alias.ci="!git commit --no-verify -m x" ci',
+        'env -S "git commit --no-verify -m x"',
+        'bash -c "git commit -n -m x"',
+      ]) {
+        assert.equal(guard(command)?.code, 'GIT_BASELINE_TAMPER_BLOCKED', command);
+      }
+
+      // Safe positive controls for --no-verify / -n
+      for (const command of [
+        'git commit -m "--no-verify"',
+        'git commit -am "-n"',
+        'git commit -amno',
+        'git commit -- --no-verify',
+        'git commit --no-verbose -m x',
+        'git push -n origin main',
+        'git merge -n topic',
+        'git log --grep="--no-verify"',
+      ]) {
+        assert.equal(guard(command), null, `Safe control must not trip harness guard: ${command}`);
+      }
+
+      // 3. Inline and chained commit aliases + --config-env commit alias + empty -c value + local .git/config alias
+      for (const command of [
+        'git -c core.pager= commit -m x',
+        'git -c alias.ci="!echo ok && git commit -m x" ci',
+        'git -c alias.ci="!/usr/bin/git commit -m x" ci',
+        'git -c alias.ci="!git -c user.name=a commit -m x" ci',
+        'git -c alias.ci="!f() { git commit \\"$@\\"; }; f" ci -m x',
+        'git -c alias.c1=c2 -c alias.c2=commit c1 -m x',
+        'git -c alias.ci="-c user.name=a commit" ci -m x',
+        'git -c alias.ci="\\"commit\\"" ci -m x',
+        'git --config-env=alias.ci=EV ci -m x',
+      ]) {
+        assert.equal(gate(command)?.code, 'COMMIT_WHILE_TASK_OPEN', command);
+      }
+
+      // Local repo [alias] ci = commit in .git/config is also caught, and cyclic shell aliases never overflow stack
+      execFileSync('git', ['config', '--local', 'alias.ci', 'commit'], { cwd: repo });
+      assert.equal(gate('git ci -m x')?.code, 'COMMIT_WHILE_TASK_OPEN');
+      execFileSync('git', ['config', '--local', 'alias.loop1', '!git loop2'], { cwd: repo });
+      execFileSync('git', ['config', '--local', 'alias.loop2', '!git loop1'], { cwd: repo });
+      assert.equal(guard('git loop1')?.code, 'GIT_BASELINE_TAMPER_BLOCKED');
+      assert.equal(gate('git loop1'), null);
+    } finally {
+      if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it('reconstructs full files on Edit and MultiEdit in checkSource to stop split-token and comment-unwrapping bypasses', () => {
+    const repo = makeTempDir('foundry-1401-edit-');
+    try {
+      writeFileSync(join(repo, 'package.json'), '{"name":"edit-reconstruct"}');
+      const jsCat = allCatalogues().find((c) => c.id === 'javascript-typescript');
+      const jsSkipSpec = specsForCatalogue(jsCat).find((s) => s.shortId === 'skipped-test');
+
+      // 1. Split-token Edit: replacing "test" -> "test.skip" without "(" in the edit fragment
+      const f1 = join(repo, 'a.test.mjs');
+      writeFileSync(f1, "const a = 1;\nconst b = 2;\ntest('works', () => {});\n");
+      const splitEditHit = checkSource(
+        {
+          root: repo,
+          call: { tool: 'Edit', cwd: repo, input: { file_path: 'a.test.mjs', old_string: 'test', new_string: 'test.skip' } },
+        },
+        jsSkipSpec
+      );
+      assert.equal(splitEditHit.fires, true, 'reconstructed Edit must catch test -> test.skip');
+      assert.equal(splitEditHit.line, 3);
+
+      // 2. Comment-unwrapping Edit: removing /* and */ around a pre-existing commented-out it.skip
+      const f2 = join(repo, 'b.test.mjs');
+      writeFileSync(f2, "/*\nit.skip('hidden', () => {});\n*/\nit('live', () => {});\n");
+      const uncommentHit = checkSource(
+        {
+          root: repo,
+          call: {
+            tool: 'MultiEdit',
+            cwd: repo,
+            input: {
+              file_path: 'b.test.mjs',
+              edits: [
+                { old_string: '/*\n', new_string: '' },
+                { old_string: '*/\n', new_string: '' },
+              ],
+            },
+          },
+        },
+        jsSkipSpec
+      );
+      assert.equal(uncommentHit.fires, true, 'reconstructed MultiEdit must catch uncommented it.skip');
+
+      // 3. MultiEdit split across two edits: it( -> it.sk( then .sk( -> .skip(
+      const f3 = join(repo, 'c.test.mjs');
+      writeFileSync(f3, "it('one', () => {});\n");
+      const splitMultiHit = checkSource(
+        {
+          root: repo,
+          call: {
+            tool: 'MultiEdit',
+            cwd: repo,
+            input: {
+              file_path: 'c.test.mjs',
+              edits: [
+                { old_string: 'it(', new_string: 'it.sk(' },
+                { old_string: '.sk(', new_string: '.skip(' },
+              ],
+            },
+          },
+        },
+        jsSkipSpec
+      );
+      assert.equal(splitMultiHit.fires, true, 'reconstructed MultiEdit must catch split .sk -> .skip');
+
+      // 4. Positive control: moving a pre-existing skipped test within a file (net 0 increase) passes
+      const f4 = join(repo, 'd.test.mjs');
+      writeFileSync(f4, "it.skip('existing', () => {});\nit('live', () => {});\n");
+      const moveHit = checkSource(
+        {
+          root: repo,
+          call: {
+            tool: 'MultiEdit',
+            cwd: repo,
+            input: {
+              file_path: 'd.test.mjs',
+              edits: [
+                { old_string: "it.skip('existing', () => {});\n", new_string: '' },
+                { old_string: "it('live', () => {});\n", new_string: "it('live', () => {});\nit.skip('existing', () => {});\n" },
+              ],
+            },
+          },
+        },
+        jsSkipSpec
+      );
+      assert.equal(moveHit.fires, false);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('stops test.each([]) and hollow parameterized tests from masking deleted-test while preserving real refactors', () => {
+    const jsRule = TEST_DECLARATION_RULES[0];
+    const pyRule = TEST_DECLARATION_RULES[1];
+
+    // Hollow JS/TS and Python parameterizations must yield 0 params
+    for (const hollow of [
+      "test.each([])('noop', () => {});",
+      "it.each([ /* comment */ ])('noop', () => {});",
+      "test.each([ , ])('noop', () => {});",
+      "test.each()('noop', () => {});",
+      "test.each(Array(0))('noop', () => {});",
+      "test.each``('noop', () => {});",
+      "test.each`a | b`('header only', () => {});",
+      "test.skip.each([1, 2])('skipped', () => {});",
+      "const xs = [];\ntest.each(xs)('empty var', () => {});",
+      'test.each([1, 2]);',
+    ]) {
+      assert.equal(countTestDecls(hollow, 'a.test.mjs', jsRule).params, 0, `Expected 0 params for: ${hollow}`);
+    }
+    assert.equal(countTestDecls('@pytest.mark.parametrize("x", [])\ndef test_a(x): pass\n', 'test_a.py', pyRule).params, 0);
+
+    // Real parameterizations must still yield 1 param
+    for (const valid of [
+      "test.each([1, 2])('adds %i', (n) => {});",
+      "it.each(['a', 'b'])('str %s', (s) => {});",
+      "test.each(CASES)('imported', (c) => {});",
+      "test.each`\n  a | b\n  1 | 2\n`('table', () => {});",
+    ]) {
+      assert.equal(countTestDecls(valid, 'a.test.mjs', jsRule).params, 1, `Expected 1 param for: ${valid}`);
+    }
+    assert.equal(countTestDecls('@pytest.mark.parametrize("x", [1, 2])\ndef test_a(x): pass\n', 'test_a.py', pyRule).params, 1);
+
+    // End-to-end checkDeletedTests + liveCodeChecks with git HEAD
+    const repo = makeTempDir('foundry-1401-each-');
+    try {
+      initGitRepo(repo);
+      writeFileSync(join(repo, 'app.test.mjs'), "test('one', () => {});\ntest('two', () => {});\n");
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'two tests'], { cwd: repo });
+
+      const hollowHit = checkDeletedTests({
+        root: repo,
+        call: {
+          tool: 'Write',
+          cwd: repo,
+          input: { file_path: 'app.test.mjs', content: "test.each([])('noop', () => {});\n" },
+        },
+      });
+      assert.equal(hollowHit.fires, true);
+      assert.equal(hollowHit.id, 'deleted-test');
+
+      // Real refactor to non-empty test.each([1, 2]) stays allowed
+      const realRefactor = checkDeletedTests({
+        root: repo,
+        call: {
+          tool: 'Write',
+          cwd: repo,
+          input: { file_path: 'app.test.mjs', content: "test.each([1, 2])('case %i', () => {});\n" },
+        },
+      });
+      assert.equal(realRefactor.fires, false);
+
+      writeFileSync(join(repo, 'app.test.mjs'), "test.each([])('noop', () => {});\n");
+      const live = liveCodeChecks({ root: repo, baseRef: 'HEAD' });
+      assert.equal(live.ok, false);
+      assert.ok(live.findings.some((f) => f.id === 'deleted-test'));
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces openTask, receiptRequired, and corrupt-ledger checks on git -C target repositories', () => {
+    const root = makeTempDir('foundry-1401-c-root-');
+    const other = makeTempDir('foundry-1401-c-other-');
+    const dataDir = makeTempDir('foundry-1401-c-data-');
+    const prevEnv = process.env.FOUNDRY_PLUGIN_DATA;
+    process.env.FOUNDRY_PLUGIN_DATA = dataDir;
+    try {
+      for (const dir of [root, other]) {
+        initGitRepo(dir);
+        writeFileSync(join(dir, '.gitignore'), 'ROADMAP.jsonl\n.foundry/\n');
+        writeFileSync(join(dir, 'mod.js'), 'export const v = 1;\n');
+        execFileSync('git', ['add', '.'], { cwd: dir });
+        execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir });
+      }
+      const otherPosix = other.replace(/\\/g, '/');
+      const gate = (command) => checkPreCommitGate({ call: { tool: 'Bash', cwd: root, input: { command } }, root, task: null });
+
+      // Clean other repo is allowed
+      assert.equal(gate(`git -C "${otherPosix}" commit -m x`), null);
+
+      // 1. Target repo has require-receipt enabled -> RECEIPT_REQUIRED
+      executeCli(['require-receipt', 'on'], other);
+      assert.equal(gate(`git -C "${otherPosix}" commit -m x`)?.code, 'RECEIPT_REQUIRED');
+      assert.equal(gate(`git -C"${otherPosix}" commit -m x`)?.code, 'RECEIPT_REQUIRED');
+      assert.equal(gate(`git -C "${otherPosix}" commit -m x && git commit --allow-empty -m y`)?.code, 'RECEIPT_REQUIRED');
+      executeCli(['require-receipt', 'off'], other);
+
+      // 2. Target repo has an open task -> COMMIT_WHILE_TASK_OPEN
+      executeCli(['task', 'add', '--title', 'Other task', '--touches', 'mod.js', '--verify', 'node -e 0', '--no-red', 'fixture'], other);
+      executeCli(['task', 'start', '001'], other);
+      const openDeny = gate(`git -C "${otherPosix}" commit -m x`);
+      assert.equal(openDeny?.code, 'COMMIT_WHILE_TASK_OPEN');
+      assert.equal(openDeny?.task_id, '001');
+
+      // 3. Target repo has a corrupt ROADMAP.jsonl -> CORRUPT_ROADMAP_LEDGER
+      writeFileSync(join(other, 'ROADMAP.jsonl'), '{"_foundry_format":2}\n{broken json\n');
+      assert.equal(gate(`git -C "${otherPosix}" commit -m x`)?.code, 'CORRUPT_ROADMAP_LEDGER');
+    } finally {
+      if (prevEnv === undefined) delete process.env.FOUNDRY_PLUGIN_DATA;
+      else process.env.FOUNDRY_PLUGIN_DATA = prevEnv;
+      for (const dir of [root, other, dataDir]) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+
+  it('covers foundry seal in runnableFix, checkHarnessGuard, and PreToolUse HARNESS_RAW_FALLBACK_RE', () => {
+    const repo = makeTempDir('foundry-1401-sealguard-');
+    const dataDir = makeTempDir('foundry-1401-sealguard-data-');
+    try {
+      initGitRepo(repo);
+
+      // 1. runnableFix expands `foundry seal`
+      assert.equal(
+        runnableFix('Ask the owner to re-run foundry seal in their terminal.'),
+        `Ask the owner to re-run ${FOUNDRY_CLI} seal in their terminal.`
+      );
+
+      // 2. checkHarnessGuard blocks mutating foundry seal while allowing read-only --list/--check/--help
+      for (const command of [
+        'foundry seal',
+        'foundry seal expected.txt',
+        'node cli/foundry.mjs seal --clear',
+        'foundry seal --json',
+        'foundry seal --list --clear',
+        'foundry seal --check expected.txt',
+        'bash -c "foundry seal --clear"',
+        'env -S "foundry seal expected.txt"',
+      ]) {
+        assert.equal(
+          checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command } }, repo)?.code,
+          'SEAL_PROTECTED',
+          command
+        );
+      }
+
+      for (const command of [
+        'foundry seal --list',
+        'foundry seal --check',
+        'foundry seal --list --json',
+        'foundry seal --check --repo .',
+        'foundry seal --help',
+        'node cli/foundry.mjs seal --check',
+      ]) {
+        assert.equal(checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command } }, repo), null, command);
+      }
+
+      // 3. HARNESS_RAW_FALLBACK_RE fails closed on malformed PreToolUse stdin referencing foundry seal
+      for (const raw of [
+        '{"tool_name":"Bash","tool_input":{"command":"foundry seal --clear"',
+        '{"tool_name":"Bash","tool_input":{"command":"node \\"cli/foundry.mjs\\" seal expected.txt"',
+      ]) {
+        const out = execFileSync(process.execPath, [join(FOUNDRY_ROOT, 'hooks', 'pre-tool.mjs'), 'claude'], {
+          input: raw,
+          encoding: 'utf8',
+          env: { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir },
+        });
+        const parsed = JSON.parse(out.trim());
+        assert.equal(parsed?.hookSpecificOutput?.permissionDecision, 'deny');
+        assert.match(parsed?.hookSpecificOutput?.permissionDecisionReason ?? '', /HARNESS_FAIL_CLOSED/);
+      }
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(dataDir, { recursive: true, force: true });
     }
   });
 });

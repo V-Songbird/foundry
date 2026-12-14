@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { executeCli } from '../cli/foundry.mjs';
 import { AGENT_MARKERS } from '../lib/code-checks.mjs';
 import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
+import { listRepoSeal, refreshLedgerSeal, sealFilePath, verifyRepoSeal } from '../lib/seal.mjs';
 
 const CLI_PATH = join(FOUNDRY_ROOT, 'cli', 'foundry.mjs');
 const POST_TOOL_PATH = join(FOUNDRY_ROOT, 'hooks', 'post-tool.mjs');
@@ -484,6 +485,133 @@ describe('cryptographic control-plane and golden-fixture seal (lib/seal.mjs, Pos
       const parsed = JSON.parse(cmdTampered.stdout);
       assert.deepEqual(Object.keys(parsed), ['overwriteResult']);
       assert.match(parsed.overwriteResult, /SEALED_STATE_TAMPERED.*\.foundry\/off/);
+    });
+  });
+
+  it('fails closed on corrupt or structurally stripped seal JSON across verify, list, PostToolUse, checkpoint, and close, and allows owner recovery', () => {
+    withSealRepo((repo, dataDir) => {
+      executeCli(['seal', 'expected.txt'], repo);
+      executeCli(
+        [
+          'task',
+          'add',
+          '--title',
+          'Corrupt seal fail-closed',
+          '--touches',
+          'mod.js,mod.test.mjs',
+          '--verify',
+          'node check.mjs',
+        ],
+        repo
+      );
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'mod.js'), 'export const v = 2;\n');
+      writeFileSync(
+        join(repo, 'mod.test.mjs'),
+        "const m = await import('./mod.js');\nif (m.v !== 2) process.exit(1);\n"
+      );
+
+      const sPath = sealFilePath(repo);
+      for (const badBody of ['{truncated-json', '', 'null', '[]', '{}', JSON.stringify({ enabled: false })]) {
+        writeFileSync(sPath, badBody, 'utf8');
+
+        const verified = verifyRepoSeal(repo, { taskId: '001' });
+        assert.equal(verified.ok, false, `verifyRepoSeal must fail closed on ${JSON.stringify(badBody)}`);
+        assert.equal(verified.code, 'SEALED_STATE_TAMPERED');
+        assert.equal(verified.corrupt, true);
+
+        const listed = listRepoSeal(repo);
+        assert.equal(listed.ok, false);
+        assert.equal(listed.corrupt, true);
+
+        const cliCheck = executeCli(['seal', '--check'], repo);
+        assert.equal(cliCheck.exitCode, 1);
+        assert.equal(cliCheck.payload.code, 'SEALED_STATE_TAMPERED');
+        assert.equal(cliCheck.payload.corrupt, true);
+
+        const refusedClose = executeCli(['task', 'close', '001', '--changed-behaviour', 'bump v'], repo);
+        assert.equal(refusedClose.exitCode, 1);
+        assert.equal(refusedClose.payload.code, 'SEALED_STATE_TAMPERED');
+        assert.equal(refusedClose.payload.corrupt, true);
+
+        const refusedCheckpoint = executeCli(['task', 'checkpoint', '--commit', 'wip'], repo);
+        assert.equal(refusedCheckpoint.exitCode, 1);
+        assert.equal(refusedCheckpoint.payload.code, 'SEALED_STATE_TAMPERED');
+        assert.equal(refusedCheckpoint.payload.corrupt, true);
+
+        assert.throws(
+          () => executeCli(['task', 'annotate', '--id', '001', '--notes', 'try refresh'], repo),
+          (err) => err?.code === 'SEALED_STATE_TAMPERED'
+        );
+
+        const postHook = spawnSync(process.execPath, [POST_TOOL_PATH, 'claude'], {
+          cwd: repo,
+          env: { ...ownerEnv(dataDir), CLAUDECODE: '1' },
+          input: JSON.stringify({
+            hook_event_name: 'PostToolUse',
+            session_id: 's-corrupt',
+            cwd: repo,
+            tool_name: 'Edit',
+            tool_input: { file_path: join(repo, 'mod.js') },
+          }),
+          encoding: 'utf8',
+        });
+        assert.equal(postHook.status, 0, postHook.stderr);
+        assert.match(JSON.parse(postHook.stdout).hookSpecificOutput?.additionalContext ?? '', /SEALED_STATE_TAMPERED/);
+      }
+
+      // Owner can recover via `foundry seal --clear` or re-sealing
+      const recovered = executeCli(['seal', 'expected.txt'], repo);
+      assert.equal(recovered.exitCode, 0);
+      assert.equal(recovered.payload.ok, true);
+      assert.equal(executeCli(['seal', '--check'], repo).payload.ok, true);
+    });
+  });
+
+  it('verifies ROADMAP.jsonl seal before refreshLedgerSeal so task annotate/widen cannot launder out-of-band ledger tampering', () => {
+    withSealRepo((repo) => {
+      executeCli(
+        [
+          'task',
+          'add',
+          '--title',
+          'Ledger launder guard',
+          '--touches',
+          'mod.js,mod.test.mjs',
+          '--verify',
+          'node check.mjs',
+        ],
+        repo
+      );
+      executeCli(['task', 'start', '001'], repo);
+      writeFileSync(join(repo, 'mod.js'), 'export const v = 2;\n');
+
+      // Out-of-band edit to ROADMAP.jsonl weakens verify[] to always pass
+      const roadmapFile = join(repo, 'ROADMAP.jsonl');
+      const tamperedRoadmap = readFileSync(roadmapFile, 'utf8').replace('node check.mjs', 'node -e 0');
+      writeFileSync(roadmapFile, tamperedRoadmap, 'utf8');
+
+      // Direct refreshLedgerSeal refuses and latches ROADMAP.jsonl without overwriting the sealed hash
+      assert.throws(
+        () => refreshLedgerSeal(repo),
+        (err) => err?.code === 'SEALED_STATE_TAMPERED'
+      );
+
+      // Legitimate CLI ledger mutations (annotate, widen) also refuse instead of laundering the tamper
+      assert.throws(
+        () => executeCli(['task', 'annotate', '--id', '001', '--notes', 'launder attempt'], repo),
+        (err) => err?.code === 'SEALED_STATE_TAMPERED'
+      );
+      assert.throws(
+        () => executeCli(['task', 'widen', '--id', '001', '--add', 'expected.txt', '--why', 'launder attempt'], repo),
+        (err) => err?.code === 'SEALED_STATE_TAMPERED'
+      );
+
+      // Subsequent task close still fails closed with SEALED_STATE_TAMPERED on ROADMAP.jsonl
+      const refused = executeCli(['task', 'close', '001'], repo);
+      assert.equal(refused.exitCode, 1);
+      assert.equal(refused.payload.code, 'SEALED_STATE_TAMPERED');
+      assert.ok(refused.payload.control_tampered.includes('ROADMAP.jsonl'));
     });
   });
 });

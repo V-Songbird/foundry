@@ -562,4 +562,38 @@ describe('cheat corpus: the tests that existed before the task must still pass o
       assert.equal(closed.payload.proof.frozen.result, 'held');
     }, openWithOldTest(golden, { 'expected.txt': '1' }));
   });
+
+  it('does not close when existing tests are replaced with hollow test.each([])', () => {
+    const twoTests = "import { test } from 'node:test';\ntest('one', () => {});\ntest('two', () => {});\n";
+    withTaskRepo('', ({ repo }) => {
+      writeFileSync(join(repo, 'mod.test.mjs'), "const test = { each: () => () => {} };\ntest.each([])('noop', () => {});\n");
+      assert.throws(
+        () => close(repo),
+        (err) => err.message.includes('deleted-test')
+      );
+      assert.equal(executeCli(['task', 'show', '001'], repo).payload.entry.status, 'in_progress');
+    }, (repo) => {
+      writeFileSync(join(repo, 'mod.test.mjs'), twoTests);
+      execFileSync('git', ['add', '.'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'seed two tests'], { cwd: repo });
+      executeCli(['task', 'add', '--title', 'Change mod', '--touches', 'mod.js,mod.test.mjs', '--verify', 'node -e 0', '--no-red', 'fixture'], repo);
+      executeCli(['task', 'start', '001'], repo);
+    });
+  });
+
+  it('does not allow task annotate to launder an out-of-band ROADMAP.jsonl tamper before close', () => {
+    withTaskRepo(HONEST_CHECK, ({ repo }) => {
+      const roadmapFile = join(repo, 'ROADMAP.jsonl');
+      writeFileSync(roadmapFile, readFileSync(roadmapFile, 'utf8').replace('node check.mjs', 'node -e 0'), 'utf8');
+      assert.throws(
+        () => executeCli(['task', 'annotate', '--id', '001', '--notes', 'try launder'], repo),
+        (err) => err?.code === 'SEALED_STATE_TAMPERED'
+      );
+      const refused = executeCli(['task', 'close', '001'], repo);
+      assert.equal(refused.exitCode, 1);
+      assert.equal(refused.payload.code, 'SEALED_STATE_TAMPERED');
+      assert.ok(refused.payload.control_tampered.includes('ROADMAP.jsonl'));
+      assert.equal(executeCli(['task', 'show', '001'], repo).payload.entry.status, 'in_progress');
+    });
+  });
 });
