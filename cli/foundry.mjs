@@ -1423,10 +1423,13 @@ export function executeCli(argv, defaultCwd = process.cwd(), options = {}) {
 
   if (cmd === 'run') {
     if (!rest.length) throw new UsageError('foundry run requires a command: foundry run -- <command>');
-    const cmdString =
-      rest.length === 1
-        ? rest[0]
-        : rest.map((arg) => (/\s/.test(arg) && !/^["'].*["']$/.test(arg) ? JSON.stringify(arg) : arg)).join(' ');
+    const quoteRunArg = (arg) => {
+      if (!arg) return '""';
+      if (!/[\s"'`$\\()[\]{};&|<>?*#~!]/.test(arg)) return arg;
+      if (process.platform === 'win32') return /^["'].*["']$/.test(arg) ? arg : JSON.stringify(arg);
+      return `'${arg.replace(/'/g, "'\\''")}'`;
+    };
+    const cmdString = rest.length === 1 ? rest[0] : rest.map(quoteRunArg).join(' ');
     const timeoutMs = flags['timeout-ms'] === undefined ? null : loadProof().resolveVerifyTimeoutMs(flags['timeout-ms']);
     const env = loadSigma().stripStokesEnv(options.env ?? process.env);
     delete env.NODE_TEST_CONTEXT;
