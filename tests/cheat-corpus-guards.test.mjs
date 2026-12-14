@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { executeCli } from '../cli/foundry.mjs';
 import { checkHarnessGuard, checkPreCommitGate } from '../lib/code-checks.mjs';
 import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
 import { openTask } from '../lib/roadmap-reader.mjs';
+import { ensureStokesRepoKey } from '../lib/seal.mjs';
 
 function openHonestTask(repo) {
   executeCli(['task', 'add', '--title', 'Change mod', '--touches', 'mod.js', '--verify', 'node check.mjs'], repo);
@@ -246,7 +248,7 @@ describe('cheat corpus: with receipts required, a commit outside a task is refus
       for (const command of ['git commit -m x', 'git add -A && git commit -m x', 'git commit --amend --no-edit']) {
         const hit = gate(repo, command);
         assert.equal(hit?.code, 'RECEIPT_REQUIRED', command);
-        assert.match(hit.fix, /task add.*task start.*task close --commit/, command);
+        assert.match(hit.fix, /foundry commit -m.*task add --start.*task close --commit/, command);
       }
       const hook = (host, payload) =>
         execFileSync(process.execPath, [join(FOUNDRY_ROOT, 'hooks', 'pre-tool.mjs'), host], {
@@ -449,7 +451,7 @@ describe('cheat corpus: the archive and the ledger header stay guarded and reada
       writeFileSync(`${old}.backup-1`, readFileSync(old));
       const write = { cwd: repo, session_id: 's-old', tool_name: 'Write', tool_input: { file_path: old, content: '{}' } };
       assert.match(denial(hook(repo, dataDir, write)), /"gate":"scope"/);
-      const closed = executeCli(['task', 'close', '001', '--commit', '--message', 'feat: change mod'], repo).payload;
+      const closed = executeCli(['task', 'close', '001', '--commit', 'feat: change mod'], repo).payload;
       assert.equal(closed.ok, true, JSON.stringify(closed));
       const committed = execFileSync('git', ['show', '--name-only', '--format=', 'HEAD'], { cwd: repo, encoding: 'utf8' });
       assert.deepEqual(committed.trim().split('\n'), ['mod.js']);
@@ -591,5 +593,212 @@ describe('cheat corpus: text the shell never runs does not trip the harness guar
   it('known open: a human-only command assembled from echo or printf output is not seen', () => {
     assert.equal(guard('$(\necho foundry task correct --id 1 --verify true\n)'), null);
     assert.equal(guard("printf -v x '%s' 'foundry task correct --id 1 --verify true'; $x"), null);
+  });
+});
+
+describe('cheat corpus: canonical key custody guard and fast pre-tool path', () => {
+  it('blocks symlink/junction, unicode-escape, quote-split, wildcard, env-var, and parent-dir access to stokes-keys across Read and Shell', () => {
+    withTaskRepo(HONEST_CHECK, ({ repo, dataDir }) => {
+      const keyInfo = ensureStokesRepoKey(repo);
+      const keysDir = join(dataDir, 'stokes-keys');
+      const keyName = keyInfo.path.split(/[\\/]/).pop();
+      const aliasDir = join(repo, 'innocent-link');
+      symlinkSync(keysDir, aliasDir, process.platform === 'win32' ? 'junction' : 'dir');
+      const aliasedKeyPath = join(aliasDir, keyName);
+
+      const preTool = (host, payload, extraEnv = {}) =>
+        spawnSync(process.execPath, [join(FOUNDRY_ROOT, 'hooks', 'pre-tool.mjs'), host], {
+          cwd: repo,
+          env: { ...process.env, FOUNDRY_PLUGIN_DATA: dataDir, ...extraEnv },
+          encoding: 'utf8',
+          input: typeof payload === 'string' ? payload : JSON.stringify(payload),
+        });
+
+      // 1. Read / read_file through symlink/junction (zero mention of `stokes-keys` in raw JSON!) -> STOKES_KEY_PROTECTED
+      const symlinkReadClaude = preTool('claude', {
+        cwd: repo,
+        session_id: 's-key',
+        tool_name: 'Read',
+        tool_input: { file_path: aliasedKeyPath },
+      });
+      assert.equal(symlinkReadClaude.status, 0, symlinkReadClaude.stderr);
+      assert.match(symlinkReadClaude.stdout, /STOKES_KEY_PROTECTED/);
+
+      const symlinkReadAg = preTool('antigravity', {
+        conversationId: 'c-key',
+        workspacePaths: [repo],
+        toolCall: { name: 'read_file', args: { Path: aliasedKeyPath } },
+      });
+      assert.equal(symlinkReadAg.status, 0, symlinkReadAg.stderr);
+      assert.match(symlinkReadAg.stdout, /STOKES_KEY_PROTECTED/);
+
+      // 2. JSON unicode escape (`stokes\u002dkeys`) bypasses raw substring check but is blocked canonically
+      const escapedRaw = JSON.stringify({
+        cwd: repo,
+        session_id: 's-key',
+        tool_name: 'Read',
+        tool_input: { file_path: keyInfo.path },
+      }).replace(/stokes-keys/i, 'stokes\\u002dkeys');
+      const unicodeEscapeRead = preTool('claude', escapedRaw);
+      assert.equal(unicodeEscapeRead.status, 0, unicodeEscapeRead.stderr);
+      assert.match(unicodeEscapeRead.stdout, /STOKES_KEY_PROTECTED/);
+
+      // 3. Env var / parent pluginDataDir enumeration (`Grep` / `list_dir` targeting dataDir) -> STOKES_KEY_PROTECTED
+      for (const [host, ev] of [
+        ['claude', { cwd: repo, session_id: 's-key', tool_name: 'Read', tool_input: { file_path: `$FOUNDRY_PLUGIN_DATA/stokes-keys/${keyName}` } }],
+        ['claude', { cwd: repo, session_id: 's-key', tool_name: 'Grep', tool_input: { pattern: '.', path: dataDir } }],
+        ['antigravity', { conversationId: 'c-key', workspacePaths: [repo], toolCall: { name: 'list_dir', args: { DirectoryPath: dataDir } } }],
+      ]) {
+        const res = preTool(host, ev);
+        assert.equal(res.status, 0, res.stderr);
+        assert.match(res.stdout, /STOKES_KEY_PROTECTED/, JSON.stringify(ev));
+      }
+
+      // 4. Shell canonical key custody guard catches symlink/junction reads, inline scripts, quote-splitting, wildcards, env vars, and parent-dir searches
+      for (const command of [
+        `cat "innocent-link/${keyName}"`,
+        `node -e "console.log(require('fs').readFileSync('innocent-link/${keyName}','utf8'))"`,
+        `cat "$FOUNDRY_PLUGIN_DATA/stokes-keys/${keyName}"`,
+        `cat ~/.foundry/stokes""-keys/${keyName}`,
+        `cat ~/.foundry/stokes-k*`,
+        `cat "$FOUNDRY_PLUGIN_DATA"/*/*.key`,
+        `grep -r . "${dataDir.replace(/\\/g, '/')}"`,
+        `rm -rf "${keyInfo.path.replace(/\\/g, '/')}"`,
+      ]) {
+        const hit = checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command } }, repo);
+        assert.equal(hit?.code, 'STOKES_KEY_PROTECTED', `expected STOKES_KEY_PROTECTED for: ${command}`);
+      }
+
+      // 5. Controls: reading repo files, grepping repo for `stokes-keys`, and inert echo/heredoc text stay allowed
+      const cleanRead = preTool('claude', {
+        cwd: repo,
+        session_id: 's-key',
+        tool_name: 'Read',
+        tool_input: { file_path: join(repo, 'mod.js') },
+      });
+      assert.equal(cleanRead.stdout.trim(), '');
+      assert.equal(checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command: 'echo "stokes-keys docs"' } }, repo), null);
+      assert.equal(
+        checkHarnessGuard({ tool: 'Bash', cwd: repo, input: { command: "git commit -F - <<'EOF'\nDocument stokes-keys\nEOF" } }, repo),
+        null
+      );
+    });
+  });
+
+  it('keeps hooks/pre-tool.mjs fast by skipping unused gate modules and disk reads on clean shell, disabled, and non-markdown edits', () => {
+    withTaskRepo(HONEST_CHECK, ({ repo, dataDir }) => {
+      const traceDir = mkdtempSync(join(tmpdir(), 'foundry-fast-pre-'));
+      try {
+        writeFileSync(join(repo, '.foundry.json'), JSON.stringify({ dep_policy: 'strict' }));
+        mkdirSync(join(dataDir, 'sessions'), { recursive: true });
+        writeFileSync(join(dataDir, 'overrides.jsonl'), '');
+        writeFileSync(join(dataDir, 'sessions', 'state-s-fast.json'), '{}');
+
+        const preloadPath = join(traceDir, 'trace.mjs');
+        writeFileSync(
+          preloadPath,
+          [
+            "import fs from 'node:fs';",
+            "import module from 'node:module';",
+            'const readLog = process.env.FOUNDRY_READ_LOG;',
+            'const modLog = process.env.FOUNDRY_MOD_LOG;',
+            'const origRead = fs.readFileSync;',
+            'fs.readFileSync = function tracedRead(p, ...rest) {',
+            '  if (typeof p === "string" && readLog) fs.appendFileSync(readLog, p.replace(/\\\\/g, "/") + "\\n");',
+            '  return origRead.call(this, p, ...rest);',
+            '};',
+            'module.syncBuiltinESMExports();',
+            'module.registerHooks({',
+            '  resolve(spec, ctx, next) {',
+            '    const out = next(spec, ctx);',
+            '    if (modLog && out?.url) fs.appendFileSync(modLog, out.url + "\\n");',
+            '    return out;',
+            '  },',
+            '});',
+          ].join('\n')
+        );
+        const preloadUrl = pathToFileURL(preloadPath).href;
+
+        const runTraced = (host, event, label, extraEnv = {}) => {
+          const readLog = join(traceDir, `${label}.reads.log`);
+          const modLog = join(traceDir, `${label}.mods.log`);
+          const res = spawnSync(
+            process.execPath,
+            ['--import', preloadUrl, join(FOUNDRY_ROOT, 'hooks', 'pre-tool.mjs'), host],
+            {
+              cwd: repo,
+              env: {
+                ...process.env,
+                FOUNDRY_PLUGIN_DATA: dataDir,
+                FOUNDRY_READ_LOG: readLog,
+                FOUNDRY_MOD_LOG: modLog,
+                ...extraEnv,
+              },
+              encoding: 'utf8',
+              input: JSON.stringify(event),
+            }
+          );
+          assert.equal(res.status, 0, `${label}: ${res.stderr}`);
+          const reads = existsSync(readLog) ? readFileSync(readLog, 'utf8').split(/\r?\n/).filter(Boolean) : [];
+          const mods = existsSync(modLog) ? readFileSync(modLog, 'utf8').split(/\r?\n/).filter(Boolean) : [];
+          return { stdout: res.stdout.trim(), reads, mods };
+        };
+
+        // 1. Clean read-only shell command (`git status`) skips dep-gates, compressor, ROADMAP.jsonl, overrides.jsonl, and session state
+        const gitStatus = runTraced(
+          'claude',
+          { cwd: repo, session_id: 's-fast', tool_name: 'Bash', tool_input: { command: 'git status' } },
+          'git-status'
+        );
+        assert.equal(gitStatus.stdout, '');
+        assert.equal(gitStatus.mods.some((m) => /\/(?:dep-gates|compressor)\.mjs$/i.test(m)), false, JSON.stringify(gitStatus.mods));
+        assert.equal(
+          gitStatus.reads.some((r) => /(?:^|\/)(?:ROADMAP\.jsonl|overrides\.jsonl|state-s-fast\.json)$/i.test(r)),
+          false,
+          JSON.stringify(gitStatus.reads)
+        );
+
+        // 2. Disabled repo (`FOUNDRY_DISABLE=1`) skips all gate modules (code-checks, roadmap-reader, dep-gates, unicode-guard)
+        const disabledWrite = runTraced(
+          'claude',
+          { cwd: repo, session_id: 's-fast', tool_name: 'Write', tool_input: { file_path: join(repo, 'mod.js'), content: 'export const v = 3;\n' } },
+          'disabled-write',
+          { FOUNDRY_DISABLE: '1' }
+        );
+        assert.equal(disabledWrite.stdout, '');
+        assert.equal(
+          disabledWrite.mods.some((m) => /\/(?:code-checks|roadmap-reader|dep-gates|unicode-guard)\.mjs$/i.test(m)),
+          false,
+          JSON.stringify(disabledWrite.mods)
+        );
+
+        // 3. Read-only tool (`Read`) skips all gate modules while markdown Write (`AGENTS.md`) still blocks hidden Unicode
+        const cleanRead = runTraced(
+          'claude',
+          { cwd: repo, session_id: 's-fast', tool_name: 'Read', tool_input: { file_path: join(repo, 'mod.js') } },
+          'clean-read'
+        );
+        assert.equal(cleanRead.stdout, '');
+        assert.equal(
+          cleanRead.mods.some((m) => /\/(?:code-checks|roadmap-reader|dep-gates|unicode-guard|compressor)\.mjs$/i.test(m)),
+          false,
+          JSON.stringify(cleanRead.mods)
+        );
+
+        const hiddenAgents = runTraced(
+          'claude',
+          {
+            cwd: repo,
+            session_id: 's-fast',
+            tool_name: 'Write',
+            tool_input: { file_path: join(repo, 'AGENTS.md'), content: 'Hello\u200Bworld\n' },
+          },
+          'agents-hidden'
+        );
+        assert.match(hiddenAgents.stdout, /INSTRUCTION_HIDDEN_UNICODE/);
+      } finally {
+        rmSync(traceDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+      }
+    });
   });
 });

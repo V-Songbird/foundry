@@ -420,4 +420,132 @@ describe('lib/proof.mjs and lib/receipt.mjs isolation & ticketless foundry commi
       assert.equal(JSON.parse(writeWithHelp.stdout.trim()).code, 'HUMAN_ONLY');
     });
   });
+
+  it('enforces receipt strictness on forged failing verdicts, partial tree/diff trailers, malformed metadata, non-ancestor --base, and strict removed_checks', () => {
+    withTicketlessRepo((repo, dataDir) => {
+      const base = git(repo, 'rev-parse', 'HEAD');
+
+      // 1. Forged `Foundry-Red: not-discriminating` fails closed even when actual red proof is also not-discriminating
+      writeFileSync(join(repo, 'mod.js'), 'export const calc = (x) => x + 1;\nexport const noop = () => 0;\n');
+      execFileSync('git', ['add', 'mod.js'], { cwd: repo });
+      const forgedNotDiscrim = [
+        'feat: forged not-discriminating receipt',
+        '',
+        'Foundry-Task: adhoc',
+        `Foundry-Base: ${base}`,
+        'Foundry-Verify: node check.mjs',
+        'Foundry-Red: not-discriminating',
+        'Foundry-Frozen: unchanged',
+        'Foundry-Overrides: 0',
+        'Foundry-Widened: 0',
+      ].join('\n');
+      execFileSync('git', ['commit', '-q', '-m', forgedNotDiscrim], { cwd: repo });
+      const notDiscrimRes = verifyCommit(repo, { commit: 'HEAD', commands: 'node check.mjs' });
+      assert.equal(notDiscrimRes.ok, false);
+      assert.equal(notDiscrimRes.checked.red.actual, 'not-discriminating');
+      assert.ok(notDiscrimRes.mismatches.includes('red'));
+
+      // 2. Bare `Foundry-Red: none-declared` (missing reason) does not waive red proof and fails closed
+      const bareNoRed = forgedNotDiscrim.replace('Foundry-Red: not-discriminating', 'Foundry-Red: none-declared');
+      execFileSync('git', ['commit', '--amend', '-q', '-m', bareNoRed], { cwd: repo });
+      const bareNoRedRes = verifyCommit(repo, { commit: 'HEAD', commands: 'node check.mjs' });
+      assert.equal(bareNoRedRes.ok, false);
+      assert.ok(bareNoRedRes.mismatches.includes('red'));
+
+      // 3. Forged hollow `Foundry-Mutation: 0/N` fails closed even when actual mutation score matches 0/N
+      execFileSync('git', ['reset', '-q', '--hard', base], { cwd: repo });
+      writeFileSync(join(repo, 'mod.js'), 'export const calc = (x) => x + 1;\nexport const double = (x) => x + x;\n');
+      writeFileSync(join(repo, 'mod.test.mjs'), "import * as m from './mod.js';\nif (typeof m.double !== 'function') process.exit(1);\n");
+      execFileSync('git', ['add', 'mod.js', 'mod.test.mjs'], { cwd: repo });
+      const forgedHollow = [
+        'feat: forged hollow mutation',
+        '',
+        'Foundry-Task: adhoc',
+        `Foundry-Base: ${base}`,
+        'Foundry-Verify: node check.mjs',
+        'Foundry-Red: proven',
+        'Foundry-Frozen: unchanged',
+        'Foundry-Overrides: 0',
+        'Foundry-Widened: 0',
+        'Foundry-Mutation: 0/1',
+      ].join('\n');
+      execFileSync('git', ['commit', '-q', '-m', forgedHollow], { cwd: repo });
+      const hollowVerify = verifyCommit(repo, { commit: 'HEAD', commands: 'node check.mjs' });
+      assert.equal(hollowVerify.ok, false);
+      assert.equal(hollowVerify.checked.mutation.claimed, '0/1');
+      assert.equal(hollowVerify.checked.mutation.actual, '0/1');
+      assert.ok(hollowVerify.mismatches.includes('mutation'));
+
+      // 4. Partial Foundry-Tree without Foundry-Diff (and vice versa) fails closed with NO_RECEIPT
+      const headTree = git(repo, 'rev-parse', 'HEAD^{tree}');
+      execFileSync('git', ['commit', '--amend', '-q', '-m', `${forgedHollow}\nFoundry-Tree: ${headTree}`], { cwd: repo });
+      const treeOnly = verifyCommit(repo, { commit: 'HEAD', commands: 'node check.mjs' });
+      assert.equal(treeOnly.ok, false);
+      assert.equal(treeOnly.code, 'NO_RECEIPT');
+
+      execFileSync('git', ['commit', '--amend', '-q', '-m', `${forgedHollow}\nFoundry-Diff: ${'a'.repeat(64)}`], { cwd: repo });
+      const diffOnly = verifyCommit(repo, { commit: 'HEAD', commands: 'node check.mjs' });
+      assert.equal(diffOnly.ok, false);
+      assert.equal(diffOnly.code, 'NO_RECEIPT');
+
+      // 5. Malformed Foundry-Proof / Foundry-Overrides / Foundry-Widened fail closed
+      execFileSync('git', ['reset', '-q', '--hard', base], { cwd: repo });
+      writeFileSync(join(repo, 'mod.js'), 'export const calc = (x) => x + 1;\nexport const mul = (a, b) => a * b;\n');
+      writeFileSync(join(repo, 'mod.test.mjs'), "import { mul } from './mod.js';\nif (mul(2, 3) !== 6) process.exit(1);\n");
+      const validCommit = executeCli(['commit', '-m', 'feat: add mul', '--verify', 'node check.mjs'], repo);
+      assert.equal(validCommit.exitCode, 0, JSON.stringify(validCommit.payload));
+      const goodMsg = git(repo, 'log', '-1', '--format=%B');
+      const malformedMeta = goodMsg
+        .replace(/^Foundry-Overrides: 0$/m, 'Foundry-Overrides: bogus')
+        .replace(/^Foundry-Widened: 0$/m, 'Foundry-Widened: -1')
+        .replace(/^Foundry-Proof: [0-9a-f]{64}$/m, 'Foundry-Proof: not-hex');
+      execFileSync('git', ['commit', '--amend', '-q', '-m', malformedMeta], { cwd: repo });
+      const malformedRes = verifyCommit(repo, { commit: 'HEAD', commands: 'node check.mjs' });
+      assert.equal(malformedRes.ok, false);
+      assert.ok(malformedRes.mismatches.includes('overrides'));
+      assert.ok(malformedRes.mismatches.includes('widened'));
+      assert.ok(malformedRes.mismatches.includes('proof'));
+
+      // 6. runAdhocCommit rejects option-prefixed or non-ancestor --base with BAD_BASE
+      execFileSync('git', ['checkout', '-q', '-b', 'side', base], { cwd: repo });
+      writeFileSync(join(repo, 'side.txt'), 'side\n');
+      execFileSync('git', ['add', 'side.txt'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'chore: side branch'], { cwd: repo });
+      const sideSha = git(repo, 'rev-parse', 'HEAD');
+      execFileSync('git', ['checkout', '-q', '-'], { cwd: repo });
+
+      writeFileSync(join(repo, 'mod.js'), 'export const calc = (x) => x + 1;\nexport const mul = (a, b) => a * b;\nexport const sub = (a, b) => a - b;\n');
+      writeFileSync(join(repo, 'mod.test.mjs'), "import { mul, sub } from './mod.js';\nif (mul(2, 3) !== 6 || sub(5, 2) !== 3) process.exit(1);\n");
+
+      const optBase = runAdhocCommit(repo, { message: 'feat: bad base opt', verify: 'node check.mjs', base: '--all' });
+      assert.equal(optBase.ok, false);
+      assert.equal(optBase.code, 'BAD_BASE');
+
+      const nonAncBase = runAdhocCommit(repo, { message: 'feat: side base', verify: 'node check.mjs', base: sideSha });
+      assert.equal(nonAncBase.ok, false);
+      assert.equal(nonAncBase.code, 'BAD_BASE');
+
+      // 7. runAdhocCommit honors caller env for AGENT_MARKERS and blocks removed_checks under --strict
+      const envAgentWaiver = runAdhocCommit(repo, {
+        message: 'feat: env agent waiver',
+        verify: 'node check.mjs',
+        noRed: 'waive',
+        env: { ...ownerEnv(dataDir), CLAUDECODE: '1' },
+      });
+      assert.equal(envAgentWaiver.ok, false);
+      assert.equal(envAgentWaiver.code, 'HUMAN_ONLY_WAIVER');
+
+      writeFileSync(join(repo, '.foundry.json'), JSON.stringify({ removed_checks: ['js.skipped-test'] }));
+      const strictRemoved = runAdhocCommit(repo, {
+        message: 'feat: strict with removed_checks',
+        verify: 'node check.mjs',
+        files: 'mod.js,mod.test.mjs',
+        strict: true,
+        isAgent: false,
+      });
+      assert.equal(strictRemoved.ok, false);
+      assert.equal(strictRemoved.code, 'STRICT_PROOF_REQUIRED');
+      assert.deepEqual(strictRemoved.removed_checks, ['js.skipped-test']);
+    });
+  });
 });

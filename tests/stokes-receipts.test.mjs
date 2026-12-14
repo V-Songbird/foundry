@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -723,6 +723,197 @@ describe('Task lifecycle (--stokes across add|correct|widen|close) and text|md|j
       const untrustedErr = executeCli(['verify', '--commit', 'HEAD', '--verify', 'node check.mjs'], repo).payload;
       assert.match(formatCliOutput(untrustedErr, 'text'), /Claimed stokes \(untrusted\):/);
       assert.match(formatCliOutput(untrustedErr, 'md'), /\*\*Claimed stokes \(untrusted\):\*\*/);
+    });
+  });
+
+  it('enforces tip Stokes verification on multi-commit ranges, rejects empty Foundry-Squash-Stokes and corrupt repo keys, and fails closed in CI audit mode', () => {
+    withStokesRepo((repo, dataDir) => {
+      const callerKey = 'd'.repeat(64);
+      const envWithKey = ownerEnv(dataDir, { STOKES_SIGMA_HMAC_KEY: callerKey });
+
+      // Commit owner-sealed manifest on main
+      const sealed = executeCli(
+        ['seal', '--stokes', '--contract', JSON.stringify(GOOD_CONTRACT), '--out', 'stokes/calc.seal.json'],
+        repo,
+        { env: envWithKey }
+      );
+      assert.equal(sealed.exitCode, 0, JSON.stringify(sealed.payload));
+      execFileSync('git', ['add', 'stokes/calc.seal.json'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'chore: add owner-sealed manifest'], { cwd: repo });
+      const mainBase = git(repo, 'rev-parse', 'HEAD');
+
+      // Branch: commit 1 passes Stokes; commit 2 (HEAD) drops Foundry-Stokes and breaks linearity
+      execFileSync('git', ['checkout', '-q', '-b', 'drop-stokes'], { cwd: repo });
+      writeFileSync(
+        join(repo, 'calc.mjs'),
+        [
+          'export function doubleVal(x) { return Number(x) * 2; }',
+          'export function addOne(x) { return Number(x) + 1; }',
+          'if (process.argv[1] && process.argv[1].endsWith("calc.mjs")) {',
+          '  const n = Number(process.argv[2] ?? 0);',
+          '  process.stdout.write(String(doubleVal(n)));',
+          '}',
+          '',
+        ].join('\n')
+      );
+      writeFileSync(
+        join(repo, 'calc.test.mjs'),
+        "import { addOne } from './calc.mjs';\nif (addOne(2) !== 3) process.exit(1);\n"
+      );
+      const c1 = executeCli(['commit', '-m', 'feat: addOne with stokes', '--verify', 'node check.mjs'], repo, {
+        env: envWithKey,
+      });
+      assert.equal(c1.exitCode, 0, JSON.stringify(c1.payload));
+
+      // Clear local seal state so commit 2 can simulate an unstoked follow-up commit (e.g. from another clone)
+      assert.equal(executeCli(['seal', '--clear'], repo, { env: envWithKey }).exitCode, 0);
+      writeFileSync(
+        join(repo, 'calc.mjs'),
+        [
+          'export function doubleVal(x) { return Number(x) === 2 ? 4 : Number(x) * 2 + 1; }',
+          'export function addOne(x) { return Number(x) + 1; }',
+          'export function subOne(x) { return Number(x) - 1; }',
+          'if (process.argv[1] && process.argv[1].endsWith("calc.mjs")) {',
+          '  const n = Number(process.argv[2] ?? 0);',
+          '  process.stdout.write(String(doubleVal(n)));',
+          '}',
+          '',
+        ].join('\n')
+      );
+      writeFileSync(
+        join(repo, 'calc.test.mjs'),
+        "import { addOne, subOne } from './calc.mjs';\nif (addOne(2) !== 3 || subOne(5) !== 4) process.exit(1);\n"
+      );
+      const c2 = executeCli(
+        ['commit', '-m', 'feat: subOne without stokes', '--verify', 'node check.mjs', '--changed-behaviour', 'add subOne test'],
+        repo,
+        { env: envWithKey }
+      );
+      assert.equal(c2.exitCode, 0, JSON.stringify(c2.payload));
+      const tipSha = git(repo, 'rev-parse', 'HEAD');
+
+      // 1. verify --range --stokes rejects unstoked tip commit and refuses --attest-squash
+      const rangeByFlag = executeCli(
+        ['verify', '--range', `${mainBase}..HEAD`, '--verify', 'node check.mjs', '--stokes', 'stokes/calc.seal.json', '--attest-squash'],
+        repo,
+        { env: envWithKey }
+      );
+      assert.equal(rangeByFlag.exitCode, 1);
+      assert.equal(rangeByFlag.payload.code, 'RECEIPT_MISMATCH');
+      assert.equal(rangeByFlag.payload.squash_trailers, undefined);
+      assert.ok(rangeByFlag.payload.commits.at(-1).mismatches.includes('stokes'));
+
+      // 2. verify --range --stokes-ancestor ALSO rejects tip commit dropping Stokes established earlier in the chain
+      const rangeByAncestor = executeCli(
+        ['verify', '--range', `${mainBase}..HEAD`, '--verify', 'node check.mjs', '--stokes-ancestor', '--attest-squash'],
+        repo,
+        { env: envWithKey }
+      );
+      assert.equal(rangeByAncestor.exitCode, 1);
+      assert.equal(rangeByAncestor.payload.code, 'RECEIPT_MISMATCH');
+      assert.equal(rangeByAncestor.payload.squash_trailers, undefined);
+      assert.match(rangeByAncestor.payload.error, /Range tip .* missing verified Foundry-Stokes/);
+
+      // 3. Embedded docs/ci/foundry-pr-check.yml fails closed in audit mode on tip-missing Stokes, option-prefixed BASE_SHA, strict empty BASE_SHA, and CLI exit mismatch
+      const workflowSrc = readFileSync(join(FOUNDRY_ROOT, 'docs', 'ci', 'foundry-pr-check.yml'), 'utf8');
+      const match = /node - <<'EOF'\r?\n([\s\S]*?)\r?\n\s*EOF/.exec(workflowSrc);
+      assert.ok(match, 'expected embedded node script in docs/ci/foundry-pr-check.yml');
+      const runPr = (envOverrides = {}) => {
+        const summaryFile = join(repo, `.gh-audit-${Math.random().toString(36).slice(2)}.md`);
+        const res = spawnSync(process.execPath, ['-'], {
+          cwd: repo,
+          input: match[1],
+          encoding: 'utf8',
+          windowsHide: true,
+          env: {
+            ...ownerEnv(dataDir),
+            FOUNDRY_CLI: CLI_PATH,
+            BASE_SHA: mainBase,
+            HEAD_SHA: tipSha,
+            VERIFY_CMD: 'node check.mjs',
+            STRICT_MODE: 'false',
+            ATTEST_SQUASH: 'false',
+            STOKES_MANIFESTS: '',
+            STOKES_ANCESTOR: '',
+            STOKES_SIGMA_HMAC_KEY: '',
+            TIMEOUT_MS: '60000',
+            GITHUB_STEP_SUMMARY: summaryFile,
+            ...envOverrides,
+          },
+        });
+        const summary = existsSync(summaryFile) ? readFileSync(summaryFile, 'utf8') : '';
+        rmSync(summaryFile, { force: true });
+        return { ...res, summary };
+      };
+
+      const auditDropByManifest = runPr({ STRICT_MODE: 'false', STOKES_MANIFESTS: 'stokes/calc.seal.json' });
+      assert.equal(auditDropByManifest.status, 1, 'audit mode must fail closed when tip omits caller STOKES_MANIFESTS');
+
+      const auditDropByAncestor = runPr({ STRICT_MODE: 'false', STOKES_ANCESTOR: 'true' });
+      assert.equal(auditDropByAncestor.status, 1, 'audit mode must fail closed when tip drops Stokes from earlier chain commit');
+
+      const badFlagBase = runPr({ BASE_SHA: '--all' });
+      assert.equal(badFlagBase.status, 1);
+      assert.match(badFlagBase.summary, /INVALID_RANGE/);
+
+      const strictZeroBase = runPr({ BASE_SHA: '0'.repeat(40), STRICT_MODE: 'true' });
+      assert.equal(strictZeroBase.status, 1);
+      assert.match(strictZeroBase.summary, /INVALID_RANGE/);
+
+      // Stub CLI exiting 0 while reporting ok:false must fail closed with CLI_EXIT_MISMATCH
+      const stubCli = join(repo, 'stub-cli.mjs');
+      writeFileSync(stubCli, 'console.log(JSON.stringify({ ok: false, code: "FOUNDRY_ERROR", error: "boom" }));\n');
+      const exitMismatch = runPr({ FOUNDRY_CLI: stubCli, STRICT_MODE: 'false' });
+      assert.equal(exitMismatch.status, 1);
+      assert.match(exitMismatch.summary, /CLI_EXIT_MISMATCH/);
+
+      // Stub CLI returning ok:false RECEIPT_MISMATCH with all commits ok:true must fail closed in audit mode
+      writeFileSync(
+        stubCli,
+        'console.log(JSON.stringify({ ok: false, code: "RECEIPT_MISMATCH", error: "missing stokes", chain_continuous: false, commits: [{ commit: "a".repeat(40), receipted: true, ok: true, mismatches: [] }] })); process.exit(1);\n'
+      );
+      const syntheticAuditFail = runPr({ FOUNDRY_CLI: stubCli, STRICT_MODE: 'false' });
+      assert.equal(syntheticAuditFail.status, 1);
+      assert.match(syntheticAuditFail.stderr, /Foundry audit check failed \(RECEIPT_MISMATCH\)/);
+      rmSync(stubCli, { force: true });
+
+      // 4. Empty Foundry-Squash-Stokes trailer fails closed with NO_RECEIPT
+      const headTree = git(repo, 'rev-parse', 'HEAD^{tree}');
+      const emptySquashMsg = [
+        'feat: empty squash stokes',
+        '',
+        `Foundry-Squash-Base: ${mainBase}`,
+        'Foundry-Squash-Verify: node check.mjs',
+        'Foundry-Squash-Stokes:',
+        `Foundry-Squash-Tree: ${headTree}`,
+        `Foundry-Squash-Diff: ${'a'.repeat(64)}`,
+        `Foundry-Squash-Chain: ${'b'.repeat(64)}`,
+      ].join('\n');
+      execFileSync('git', ['commit', '--amend', '-q', '-m', emptySquashMsg], { cwd: repo });
+      const emptySquashRes = executeCli(['verify', '--commit', 'HEAD', '--verify', 'node check.mjs'], repo, {
+        env: ownerEnv(dataDir),
+      });
+      assert.equal(emptySquashRes.exitCode, 1);
+      assert.equal(emptySquashRes.payload.code, 'NO_RECEIPT');
+      assert.match(emptySquashRes.payload.error, /Empty Foundry-Squash-Stokes/);
+
+      // 5. Corrupt local repo HMAC key fails closed with STOKES_KEY_CORRUPT on verify --commit --stokes
+      execFileSync('git', ['checkout', '-q', c1.payload.commit.head], { cwd: repo });
+      const keyFile = executeCli(['seal', '--stokes', '--contract', JSON.stringify(GOOD_CONTRACT), '--out', 'stokes/tmp.seal.json'], repo, {
+        env: ownerEnv(dataDir),
+      });
+      assert.equal(keyFile.exitCode, 0, JSON.stringify(keyFile.payload));
+      const keysDir = join(dataDir, 'stokes-keys');
+      const keyName = readdirSync(keysDir).find((n) => n.endsWith('.key'));
+      assert.ok(keyName, 'expected per-repo stokes key file');
+      writeFileSync(join(keysDir, keyName), 'corrupt-not-hex\n');
+      const corruptKeyVerify = executeCli(
+        ['verify', '--commit', 'HEAD', '--verify', 'node check.mjs', '--stokes', 'stokes/calc.seal.json'],
+        repo,
+        { env: ownerEnv(dataDir) }
+      );
+      assert.equal(corruptKeyVerify.exitCode, 1);
+      assert.equal(corruptKeyVerify.payload.code, 'STOKES_KEY_CORRUPT');
     });
   });
 });

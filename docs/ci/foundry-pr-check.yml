@@ -160,7 +160,13 @@ jobs:
             process.exit(exitCode || 1);
           };
 
+          if (baseSha.startsWith('-') || headSha.startsWith('-')) {
+            failWorkflow('INVALID_RANGE', 'BASE_SHA and HEAD_SHA must not start with "-".');
+          }
           if (!baseSha || !headSha || /^0+$/.test(baseSha)) {
+            if (strict) {
+              failWorkflow('INVALID_RANGE', 'No valid base..head commit range available in strict mode.');
+            }
             console.log('No valid base..head commit range available; skipping range receipt check.');
             process.exit(0);
           }
@@ -263,6 +269,14 @@ jobs:
               res.stderr || ''
             );
           }
+          if (res.status === 0 && payload.ok === false) {
+            failWorkflow(
+              'CLI_EXIT_MISMATCH',
+              'Foundry CLI exited 0 despite reporting ok:false.',
+              1,
+              res.stderr || ''
+            );
+          }
 
           if (payload.code === 'EMPTY_RANGE') {
             const lines = [
@@ -291,9 +305,18 @@ jobs:
             );
           }
 
-          const commits = Array.isArray(payload.commits) ? payload.commits : [];
-          const integrityMismatches = commits.filter((c) => {
-            if (!c.receipted || c.ok) return false;
+          if (!Array.isArray(payload.commits)) {
+            failWorkflow(
+              'INVALID_PAYLOAD',
+              'Foundry range payload is missing a commits array.',
+              res.status || 1,
+              rawLine
+            );
+          }
+
+          const commits = payload.commits;
+          const failedCommits = commits.filter((c) => c.receipted && !c.ok);
+          const integrityMismatches = failedCommits.filter((c) => {
             const list = Array.isArray(c.mismatches) ? c.mismatches : [];
             if (list.length === 0) return true;
             return list.some((m) => m !== 'verify-commands');
@@ -369,6 +392,23 @@ jobs:
           if (integrityMismatches.length > 0) {
             console.error(
               `Foundry receipt integrity failure on commit(s): ${integrityMismatches.map((c) => short(c.commit)).join(', ')}`
+            );
+            process.exit(1);
+          }
+
+          const onlyCommandMismatches =
+            payload.code === 'RECEIPT_MISMATCH' &&
+            failedCommits.length > 0 &&
+            failedCommits.every(
+              (c) =>
+                Array.isArray(c.mismatches) &&
+                c.mismatches.length > 0 &&
+                c.mismatches.every((m) => m === 'verify-commands')
+            );
+          const auditAllowedFailure = payload.code === 'INCOMPLETE_PROOF_CHAIN' || onlyCommandMismatches;
+          if (!payload.ok && !auditAllowedFailure) {
+            console.error(
+              `Foundry audit check failed (${payload.code || 'FOUNDRY_ERROR'}): ${payload.error || 'Verification did not pass.'}`
             );
             process.exit(1);
           }
