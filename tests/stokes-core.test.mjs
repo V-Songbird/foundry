@@ -248,16 +248,29 @@ holonomy mass: conserve(total) across xfer_ab -> xfer_bc tol=0
       ['node', '-p', 'process.env'],
       ['node', '-pe', '1+1'],
       ['node', '-r', './preload.mjs', '-e', '1'],
+      ['node', '--input-type', 'module', '-e', '1'],
+      ['node', '--title', 'x', '-e', '1'],
+      ['node', '--unknown-opt', 'val', '-e', '1'],
+      ['nodejs20', '-e', '1'],
+      ['tsx', '-e', '1'],
+      ['ts-node', '-e', '1'],
       ['node', '-'],
       ['python3', '-c', 'print(1)'],
+      ['/usr/bin/python3.12', '-c', 'print(1)'],
+      ['python', '-B', '-X', 'dev', '-c', 'print(1)'],
       ['bash', '-c', 'echo hi'],
+      ['bash5', '-c', 'echo hi'],
       ['pwsh', '-Command', 'Write-Host 1'],
-      ['perl', '-ne', 'print'],
-      ['ruby', '-pe', '1'],
+      ['perl5.38', '-ne', 'print'],
+      ['ruby3.3', '-pe', '1'],
       ['env', 'FOO=1', 'node', '-e', '1'],
       ['env', '-i', 'node', '-e', '1'],
       ['env', '-u', 'HOME', 'node', '-pe', '1'],
       ['env', '-S', 'node -e 1'],
+      ['timeout', '10', 'node', '-e', '1'],
+      ['nohup', 'python3.12', '-c', '1'],
+      ['sudo', '-u', 'nobody', 'bash', '-c', 'echo 1'],
+      ['npm', 'exec', '-c', 'echo 1'],
     ];
     for (const argv of evalCmds) {
       const check = checkInlineEvalFlags(argv);
@@ -265,19 +278,33 @@ holonomy mass: conserve(total) across xfer_ab -> xfer_bc tol=0
       assert.equal(check.code, 'INLINE_EVAL_FORBIDDEN');
     }
 
-    // Legitimate script flags AFTER the script path must NOT trigger false positives
+    // Injection env vars in `env` wrapper are blocked with FORBIDDEN_ENV_KEY
+    for (const badEnvCmd of [
+      ['env', 'NODE_OPTIONS=--require=./x.js', 'node', 'app.mjs'],
+      ['env', 'LD_PRELOAD=/tmp/x.so', 'node', 'app.mjs'],
+      ['env', 'PYTHONPATH=/tmp', 'python3', 'app.py'],
+      ['env', 'DYLD_INSERT_LIBRARIES=/tmp/x.dylib', 'node', 'app.mjs'],
+    ]) {
+      const check = checkInlineEvalFlags(badEnvCmd);
+      assert.equal(check.ok, false, `should reject ${badEnvCmd.join(' ')}`);
+      assert.equal(check.code, 'FORBIDDEN_ENV_KEY');
+    }
+
+    // Legitimate script flags AFTER the script path or python -m module must NOT trigger false positives
     const allowedCmds = [
       ['node', 'cli.mjs', '-p', '8080'],
+      ['node', '--no-warnings', 'cli.mjs', '-p', '8080'],
       ['node', 'app.mjs', '-e', 'prod'],
       ['bash', 'run.sh', '-c', 'config.yml'],
       ['python3', 'tool.py', '-vc'],
+      ['python3', '-m', 'pytest', '-c', 'conf.ini'],
     ];
     for (const argv of allowedCmds) {
       const check = checkInlineEvalFlags(argv);
       assert.equal(check.ok, true, `should allow ${argv.join(' ')}: ${check.message || ''}`);
     }
 
-    // Decimal numeric domains parse cleanly
+    // Decimal numeric domains parse cleanly; null/empty bounds and unbounded str/list lengths fail closed
     const dec1 = parseDomainSpec('num(0.5..1.5)');
     assert.equal(dec1.ok, true);
     assert.deepEqual(dec1.spec, { kind: 'num', min: 0.5, max: 1.5 });
@@ -285,6 +312,10 @@ holonomy mass: conserve(total) across xfer_ab -> xfer_bc tol=0
     assert.equal(dec2.ok, true);
     assert.deepEqual(dec2.spec, { kind: 'delta', base: { kind: 'num', min: -0.1, max: 0.1 }, step: 0.05 });
     assert.equal(parseDomainSpec('num(1..2..3)').ok, false);
+    assert.equal(parseDomainSpec({ kind: 'int', min: null, max: 5 }).ok, false);
+    assert.equal(parseDomainSpec({ kind: 'int', min: '', max: 5 }).ok, false);
+    assert.equal(parseDomainSpec({ kind: 'str', minLen: 0, maxLen: 1e9 }).code, 'INVALID_DOMAIN_RANGE');
+    assert.equal(parseDomainSpec({ kind: 'list', item: 'int(0..10)', minLen: 0, maxLen: 1e9 }).code, 'INVALID_DOMAIN_RANGE');
 
     // Invalid holonomy tol=, prototype pollution identifiers, and env directive guards
     const dslGuards = [
@@ -294,6 +325,9 @@ holonomy mass: conserve(total) across xfer_ab -> xfer_bc tol=0
       ['sigma v1 t\ntarget node a.mjs\ndomain __proto__: int(0..10)\n', 'INVALID_IDENTIFIER'],
       ['sigma v1 t\ntarget node a.mjs\nsensor constructor: stdout\n', 'INVALID_IDENTIFIER'],
       ['sigma v1 t\ntarget node a.mjs\nenv STOKES_SIGMA_HMAC_KEY=leak\n', 'FORBIDDEN_ENV_KEY'],
+      ['sigma v1 t\ntarget node a.mjs\nenv NODE_OPTIONS=--eval=1\n', 'FORBIDDEN_ENV_KEY'],
+      ['sigma v1 t\ntarget node a.mjs\nenv LD_PRELOAD=/tmp/a.so\n', 'FORBIDDEN_ENV_KEY'],
+      ['sigma v1 t\ntarget node a.mjs\nenv PYTHONSTARTUP=/tmp/x.py\n', 'FORBIDDEN_ENV_KEY'],
       ['sigma v1 t\ntarget node a.mjs\nenv 1BAD=val\n', 'INVALID_ENV'],
     ];
     for (const [text, code] of dslGuards) {
