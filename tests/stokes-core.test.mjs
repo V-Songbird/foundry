@@ -251,26 +251,43 @@ holonomy mass: conserve(total) across xfer_ab -> xfer_bc tol=0
       ['node', '--input-type', 'module', '-e', '1'],
       ['node', '--title', 'x', '-e', '1'],
       ['node', '--unknown-opt', 'val', '-e', '1'],
+      ['node', '--foo', 'x.json', '-e', '1'],
       ['nodejs20', '-e', '1'],
       ['tsx', '-e', '1'],
       ['ts-node', '-e', '1'],
       ['node', '-'],
       ['python3', '-c', 'print(1)'],
       ['/usr/bin/python3.12', '-c', 'print(1)'],
+      ['pypy3', '-c', 'print(1)'],
       ['python', '-B', '-X', 'dev', '-c', 'print(1)'],
       ['bash', '-c', 'echo hi'],
+      ['bash', '--rcfile', './rc.sh', '-c', 'echo hi'],
+      ['bash', '--init-file', 'x.sh', '-c', 'echo hi'],
       ['bash5', '-c', 'echo hi'],
+      ['cmd', '/cecho hi'],
+      ['cmd', '/Ccmd'],
       ['pwsh', '-Command', 'Write-Host 1'],
+      ['pwsh', '-com', 'Write-Host 1'],
+      ['pwsh', '-ec', 'MQ=='],
+      ['pwsh', '-WindowStyle', 'Hidden', '-Command', '1'],
+      ['pwsh', '-UnknownFlag', 'Hidden', '-comm', '1'],
       ['perl5.38', '-ne', 'print'],
       ['ruby3.3', '-pe', '1'],
+      ['julia', '-e', 'println(1)'],
+      ['Rscript', '-e', '1+1'],
+      ['osascript', '-e', 'return 1'],
+      ['awk', '{print $1}', 'file.txt'],
       ['env', 'FOO=1', 'node', '-e', '1'],
       ['env', '-i', 'node', '-e', '1'],
       ['env', '-u', 'HOME', 'node', '-pe', '1'],
       ['env', '-S', 'node -e 1'],
+      ['env', '-iS', 'node -e 1'],
+      ['busybox', 'sh', '-c', 'echo 1'],
       ['timeout', '10', 'node', '-e', '1'],
       ['nohup', 'python3.12', '-c', '1'],
       ['sudo', '-u', 'nobody', 'bash', '-c', 'echo 1'],
       ['npm', 'exec', '-c', 'echo 1'],
+      ['pnpm', 'dlx', '-c', 'echo 1'],
     ];
     for (const argv of evalCmds) {
       const check = checkInlineEvalFlags(argv);
@@ -324,10 +341,16 @@ holonomy mass: conserve(total) across xfer_ab -> xfer_bc tol=0
       ['sigma v1 t\ntarget node a.mjs\nholonomy h: conserve(x) across a -> b tol=NaN\n', 'INVALID_TOLERANCE'],
       ['sigma v1 t\ntarget node a.mjs\ndomain __proto__: int(0..10)\n', 'INVALID_IDENTIFIER'],
       ['sigma v1 t\ntarget node a.mjs\nsensor constructor: stdout\n', 'INVALID_IDENTIFIER'],
+      ['sigma v1 t\ntarget node a.mjs\nholonomy h [diamond]: a -> b == id\n', 'INVALID_HOLONOMY'],
+      ['sigma v1 t\ntarget node a.mjs\nholonomy h [bogus]: a -> b == id\n', 'INVALID_HOLONOMY_KIND'],
+      ['sigma v1 t\ntarget node a.mjs\nholonomy h [loop]: a -> b == b -> a\n', 'INVALID_HOLONOMY'],
       ['sigma v1 t\ntarget node a.mjs\nenv STOKES_SIGMA_HMAC_KEY=leak\n', 'FORBIDDEN_ENV_KEY'],
       ['sigma v1 t\ntarget node a.mjs\nenv NODE_OPTIONS=--eval=1\n', 'FORBIDDEN_ENV_KEY'],
+      ['sigma v1 t\ntarget node a.mjs\nenv NODE_EXTRA_CA_CERTS=/tmp/ca.pem\n', 'FORBIDDEN_ENV_KEY'],
+      ['sigma v1 t\ntarget node a.mjs\nenv GIT_SSH_COMMAND=sh\n', 'FORBIDDEN_ENV_KEY'],
       ['sigma v1 t\ntarget node a.mjs\nenv LD_PRELOAD=/tmp/a.so\n', 'FORBIDDEN_ENV_KEY'],
       ['sigma v1 t\ntarget node a.mjs\nenv PYTHONSTARTUP=/tmp/x.py\n', 'FORBIDDEN_ENV_KEY'],
+      ['sigma v1 t\ntarget node a.mjs\nenv SHELLOPTS=xtrace\n', 'FORBIDDEN_ENV_KEY'],
       ['sigma v1 t\ntarget node a.mjs\nenv 1BAD=val\n', 'INVALID_ENV'],
     ];
     for (const [text, code] of dslGuards) {
@@ -336,16 +359,25 @@ holonomy mass: conserve(total) across xfer_ab -> xfer_bc tol=0
       assert.equal(r.code, code);
     }
 
-    // resolveTargetSources fails closed when repoRoot is omitted, and permits legitimate "..cache" dirs inside repo
+    // resolveTargetSources fails closed when repoRoot is omitted, blocks cwd symlink escapes, and permits legitimate "..cache" dirs
     const missingRoot = resolveTargetSources({ target: { cmd: ['node', 'app.mjs'] } }, null);
     assert.equal(missingRoot.ok, false);
     assert.equal(missingRoot.code, 'REPO_ROOT_REQUIRED');
-    withTempDir((repo) => {
+    withTempDir((base) => {
+      const repo = join(base, 'repo');
+      const outside = join(base, 'outside');
       mkdirSync(join(repo, '..cache'), { recursive: true });
+      mkdirSync(outside, { recursive: true });
       writeFileSync(join(repo, '..cache', 'app.mjs'), 'console.log(1);\n');
+      writeFileSync(join(outside, 'evil.mjs'), 'console.log(2);\n');
       const okDotDotName = resolveTargetSources({ target: { cmd: ['node', '..cache/app.mjs'] } }, repo);
       assert.equal(okDotDotName.ok, true);
       assert.deepEqual(okDotDotName.sources, ['..cache/app.mjs']);
+
+      symlinkSync(outside, join(repo, 'linkdir'), process.platform === 'win32' ? 'junction' : 'dir');
+      const cwdEscape = resolveTargetSources({ target: { cwd: 'linkdir', cmd: ['node', 'evil.mjs'] } }, repo);
+      assert.equal(cwdEscape.ok, false);
+      assert.equal(cwdEscape.code, 'PATH_ESCAPE');
     });
 
     // Rejects STOKES_SIGMA_HMAC_KEY in target.env
