@@ -1,0 +1,122 @@
+[
+  {
+    "query": "Author a Sigma Compact DSL contract for src/calc.mjs with integer domains and metamorphic linearity laws, then seal it with foundry stokes seal.",
+    "should_trigger": true
+  },
+  {
+    "query": "Verify contracts/calc.seal.json in a Copy-on-Write sandbox with checkout-free diff-hunk ablation against base_head using 12 concolic samples.",
+    "should_trigger": true
+  },
+  {
+    "query": "Our agent hit STOKES_WRITE_ONCE_VIOLATION trying to update an existing sealed Sigma manifest—explain the owner-sealed foundry seal --stokes command.",
+    "should_trigger": true
+  },
+  {
+    "query": "Add a read-only SQLite physical sensor and a closed-loop add -> undo == id holonomy check over seed/state.db in a Stokes contract.",
+    "should_trigger": true
+  },
+  {
+    "query": "Commit our parser change with both unit tests and a sealed Stokes manifest attached so Foundry-Stokes-Digest and Foundry-Stokes-Token are stamped onto Git.",
+    "should_trigger": true
+  },
+  {
+    "query": "Independently re-verify HEAD's Foundry-Stokes-* commit trailers using --stokes-ancestor main without executing untrusted commit message text.",
+    "should_trigger": true
+  },
+  {
+    "query": "Why did foundry stokes seal reject our law with POINT_ASSERTION_FORBIDDEN and INLINE_EVAL_FORBIDDEN, and how do we rewrite it into a valid relational law?",
+    "should_trigger": true
+  },
+  {
+    "query": "Verify a rendered PNG chart and synthesized WAV audio file in a Stokes contract for non-finite samples, clipping, and pixel integrity.",
+    "should_trigger": true
+  },
+  {
+    "query": "Configure a loopback HTTP sensor and a headless Edge CDP sensor inside a Sigma contract while keeping allow_net false.",
+    "should_trigger": true
+  },
+  {
+    "query": "Set up a commuting diamond holonomy check and a conserve(balance) across debit -> credit invariant in Sigma Compact DSL.",
+    "should_trigger": true
+  },
+  {
+    "query": "Require an HMAC-SHA256 sealed Stokes manifest during verification with --require-hmac and explain how STOKES_SIGMA_HMAC_KEY is scrubbed from child runs.",
+    "should_trigger": true
+  },
+  {
+    "query": "Audit why stokes verify --ablate returned ABLATION_CONTROL_FAILED and HOLLOW_STOKES_CONTRACT against our diff hunks.",
+    "should_trigger": true
+  },
+  {
+    "query": "Close active task 014 attaching contracts/router.seal.json via --stokes so the task receipt proves both verify[] and physical laws.",
+    "should_trigger": true
+  },
+  {
+    "query": "Seal an inline Sigma Compact DSL contract without per-repo HMAC using --no-hmac so a contributor without the repo key can still check the sha256 manifest.",
+    "should_trigger": true
+  },
+  {
+    "query": "Inspect a range of PR commits with foundry verify --range main..HEAD --stokes contracts/app.seal.json and verify why tip-missing Stokes failed closed.",
+    "should_trigger": true
+  },
+  {
+    "query": "Pick the next ready task from ROADMAP.jsonl, start it to seal base_head, and widen planned_touches when editing an extra helper file.",
+    "should_trigger": false
+  },
+  {
+    "query": "Run foundry doctor --hooks --refs --unused-deps to check host cache parity and broken Markdown anchors across the repository.",
+    "should_trigger": false
+  },
+  {
+    "query": "Commit a typo fix in README.md using ticketless foundry commit --no-red \"docs typo\" with no physical contract.",
+    "should_trigger": false
+  },
+  {
+    "query": "Write standard unit tests in tests/parser.test.mjs using node:test and node:assert/strict to test edge cases of parseArgs.",
+    "should_trigger": false
+  },
+  {
+    "query": "Add property-based tests using fast-check in Jest or Hypothesis in pytest without Foundry or Sigma contracts.",
+    "should_trigger": false
+  },
+  {
+    "query": "Use Foundry's human-only acceptance oracle seal (foundry seal --accept tests/e2e.test.mjs) and fixture globs without Stokes.",
+    "should_trigger": false
+  },
+  {
+    "query": "Run a slow integration test suite under foundry run --timeout-ms 60000 --json to get compressed failure output.",
+    "should_trigger": false
+  },
+  {
+    "query": "Write a Playwright end-to-end browser test suite in tests/e2e.spec.ts that tests login redirects against staging.",
+    "should_trigger": false
+  },
+  {
+    "query": "Create a SQLite database schema migration script and connection pool helper in Python using sqlite3.",
+    "should_trigger": false
+  },
+  {
+    "query": "Normalize loudness and export 24-bit WAV audio stems using ffmpeg and SoX from the command line.",
+    "should_trigger": false
+  },
+  {
+    "query": "Run StrykerJS mutation testing in stryker.config.mjs and upload the coverage HTML report to GitLab Pages.",
+    "should_trigger": false
+  },
+  {
+    "query": "Use git rebase -i HEAD~3 to squash local feature branch commits and rewrite the commit messages cleanly.",
+    "should_trigger": false
+  },
+  {
+    "query": "Check which downstream modules import lib/ledger.mjs using foundry impact --map.",
+    "should_trigger": false
+  },
+  {
+    "query": "Debug why our Claude Code PostToolUse compressor sidecar did not emit for a 3,000-character stdout response.",
+    "should_trigger": false
+  },
+  {
+    "query": "Enable Foundry's strict receipt switch with foundry require-receipt on and audit active guard overrides with foundry allow --list.",
+    "should_trigger": false
+  }
+]

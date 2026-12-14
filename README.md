@@ -38,7 +38,7 @@ codex plugin marketplace add V-Songbird/foundry
 codex plugin add foundry@foundry
 ```
 
-Trust the workspace hooks in `/hooks`, then start a new session.
+Ensure your repository has `trust_level = "trusted"` in your Codex project configuration (or trust hooks in `/hooks`), then start a new session.
 
 #### Antigravity
 
@@ -55,7 +55,7 @@ node "<foundry-root>/cli/foundry.mjs" doctor --link
 node "<foundry-root>/cli/foundry.mjs" doctor --hooks
 ```
 
-`doctor --link` writes a managed shim into `~/.local/bin` (override with `--link-dir <dir>`) so you can run `foundry ...` directly instead of calling `cli/foundry.mjs` by path, and reports host cache sync commands if an installed copy has drifted.
+`doctor --link` writes a managed shim into `~/.local/bin` (override with `--link-dir <dir>`) so you can run `foundry ...` directly instead of calling `cli/foundry.mjs` by path. `doctor --hooks` checks 3-host cache sync, Codex trust settings, and stale or prunable `foundry-*` temp worktrees.
 
 ### 3. Prove a commit in 3 commands (no `ROADMAP.jsonl` needed)
 
@@ -70,7 +70,7 @@ foundry verify --commit HEAD --verify "node --test"
 foundry verify --range main..HEAD --verify "node --test"
 ```
 
-Add `--mutate` on critical fixes to catch hollow tests, or `--strict` to require mutation proof with zero waivers or overrides.
+Add `--mutate` on critical fixes to catch hollow tests, or `--strict` to require mutation proof with zero waivers or overrides. In GitHub Actions, [docs/ci/foundry-pr-check.yml](docs/ci/foundry-pr-check.yml) verifies PR ranges fail-closed across Node.js, Python, Go, Rust (isolated `CARGO_TARGET_DIR`), Java, and .NET using an explicit trusted `verify_command` (or `vars.FOUNDRY_VERIFY_COMMAND`).
 
 ### Adoption ladder
 
@@ -113,7 +113,7 @@ Inconclusive runs (`base-fails`, `timed-out`, `unavailable`, `inconclusive`) fai
 
 ### Physical verification with Stokes
 
-When unit tests alone leave room for narrow mocks, Foundry ships **Stokes** alongside the companion multi-host skill `skills/stokes/SKILL.md`:
+When unit tests alone leave room for narrow mocks, Foundry ships **Stokes** alongside the companion multi-host skill `skills/stokes/SKILL.md` (full contract: [docs/stokes-spec.md](docs/stokes-spec.md)):
 
 - **Sigma Compact DSL & physical sensors:** Write relational, metamorphic, conservation, monotonic, or holonomy laws over 12 bounded sensors (`stdout`, `stderr`, `exit_code`, `file`, `json`, `regex`, `sqlite`, `png`, `wav`, `cdp`, `http`, `fs`) executed in deterministic Copy-on-Write sandboxes.
 - **Anti-vacuity & write-once custody:** Contracts require at least one resolved repo source file, forbid inline eval flags, and reject point-only laws. Owners seal via `foundry seal --stokes` (`owner-sealed`); agents seal once via `foundry stokes seal` (`agent-write-once`) without overwriting an existing manifest path, `sigma.id`, or target.
@@ -220,7 +220,7 @@ claude plugin validate --profile directory .
 agy plugin validate .
 ```
 
-See [AGENTS.md](AGENTS.md) for invariants, [docs/receipt-spec.md](docs/receipt-spec.md) for the v1.1 receipt specification, and [docs/ci/foundry-pr-check.yml](docs/ci/foundry-pr-check.yml) for the reusable GitHub Actions PR workflow.
+See [AGENTS.md](AGENTS.md) for invariants, [docs/receipt-spec.md](docs/receipt-spec.md) for the v1.1 receipt specification, [docs/stokes-spec.md](docs/stokes-spec.md) for the Stokes physical verification specification, and [docs/ci/foundry-pr-check.yml](docs/ci/foundry-pr-check.yml) for the reusable GitHub Actions PR workflow.
 
 ## Security and license
 

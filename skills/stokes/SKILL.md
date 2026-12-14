@@ -35,3 +35,4 @@ Sensors: `stdout`, `stderr`, `exit_code`, `file`, `json`, `regex`, `sqlite`, `pn
 - Write-once: never overwrite path, `sigma.id`, or target (`STOKES_WRITE_ONCE_VIOLATION`); ask owner for `foundry seal --stokes`.
 - Anti-vacuity: >=1 repo source, no inline eval (`node -e`, `python -c`, `sh -c`), relational laws only; fail closed.
 - Zero-RCE: `verify --commit`/`--range` needs `--stokes`, `--stokes-ancestor`, or `STOKES_SIGMA_HMAC_KEY`.
+- Spec: [stokes-spec.md](../../docs/stokes-spec.md)

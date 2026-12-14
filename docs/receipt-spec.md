@@ -82,7 +82,7 @@ If `verify[]` explicitly names one or more files and omits an edited pre-existin
 
 ### Physical verification verdicts
 
-When a commit or task verifies one or more sealed Stokes manifests (`--stokes <manifest>`), Foundry records the outcome in `Foundry-Stokes`, `Foundry-Stokes-Digest`, and `Foundry-Stokes-Token`:
+When a commit or task verifies one or more sealed Stokes manifests (`--stokes <manifest>`), Foundry records the outcome in `Foundry-Stokes`, `Foundry-Stokes-Digest`, and `Foundry-Stokes-Token` per the [Foundry Stokes Physical Verification Specification](stokes-spec.md):
 
 | Token field | Values | Semantics |
 | --- | --- | --- |
@@ -221,4 +221,4 @@ Whenever a commit carries `Foundry-Stokes-*` or `Foundry-Squash-Stokes` trailers
 
 ## CI integration
 
-See [docs/ci/foundry-pr-check.yml](ci/foundry-pr-check.yml) for a ready-to-use GitHub Actions workflow that verifies pull request receipts in audit-summary mode by default and supports opt-in strict blocking (`strict: true`), squash-trailer generation (`attest_squash: true`), and optional trusted physical verification inputs (`stokes_manifests`, `stokes_ancestor`, and optional `STOKES_SIGMA_HMAC_KEY` secret). Both audit and strict modes fail closed on CLI invocation errors, empty/unparseable output, `INVALID_RANGE`, `USAGE_ERROR`, `NO_COMMANDS`, and `NO_STOKES_TRUST`, while audit mode allows unreceipted commits and command-only (`verify-commands`) mismatches.
+See [docs/ci/foundry-pr-check.yml](ci/foundry-pr-check.yml) for a ready-to-use GitHub Actions workflow that verifies pull request receipts in audit-summary mode by default and supports opt-in strict blocking (`strict: true`), squash-trailer generation (`attest_squash: true`), polyglot toolchain setup (`python_version`, `go_version`, `rust_toolchain` with isolated worktree `CARGO_TARGET_DIR`, `java_version`, `java_distribution`, `dotnet_version`, `setup_command`), and optional trusted physical verification inputs (`stokes_manifests`, `stokes_ancestor`, and optional `STOKES_SIGMA_HMAC_KEY` secret; see [stokes-spec.md](stokes-spec.md)). Callers must provide an explicit trusted `verify_command` (or repository `vars.FOUNDRY_VERIFY_COMMAND`) with no silent test-runner fallback. Both audit and strict modes fail closed on `MISSING_VERIFY_COMMAND`, CLI invocation errors, empty/unparseable output, `INVALID_RANGE`, `USAGE_ERROR`, `NO_COMMANDS`, `INVALID_STOKES_MANIFESTS`, `INVALID_STOKES_ANCESTOR`, and `NO_STOKES_TRUST`, while audit mode allows unreceipted commits and command-only (`verify-commands`) mismatches.

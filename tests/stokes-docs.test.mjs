@@ -1,12 +1,20 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { executeCli } from '../cli/foundry.mjs';
 import { AGENT_MARKERS } from '../lib/code-checks.mjs';
-import { checkFoundryPackage, checkSkillPackage, checkSkillPackages, SKILL_HEADROOM_WARN_BYTES, SKILL_MAX_BYTES } from '../lib/doctor-hooks.mjs';
+import {
+  checkFoundryPackage,
+  checkSkillPackage,
+  checkSkillPackages,
+  inspectInstalledHosts,
+  inspectTempWorktrees,
+  SKILL_HEADROOM_WARN_BYTES,
+  SKILL_MAX_BYTES,
+} from '../lib/doctor-hooks.mjs';
 import { FOUNDRY_ROOT } from '../lib/host-adapter.mjs';
 import { parseSigmaCompact } from '../lib/stokes/sigma.mjs';
 
@@ -477,6 +485,208 @@ describe('Receipt spec v1.1, public docs, and PR workflow Stokes verification', 
       const badMan = runPrScript({ STOKES_MANIFESTS: '--bad-flag' });
       assert.equal(badMan.status, 1);
       assert.match(badMan.summary, /INVALID_STOKES_MANIFESTS/);
+
+      // 6. Missing VERIFY_CMD fails closed without falling back to node --test
+      const missingVerify = runPrScript({ VERIFY_CMD: '' });
+      assert.equal(missingVerify.status, 1);
+      assert.match(missingVerify.summary, /MISSING_VERIFY_COMMAND/);
+
+      // 7. Invalid BASE_SHA / strict zero HEAD_SHA fail closed
+      const badBase = runPrScript({ BASE_SHA: `${mainBase}..${headSha}` });
+      assert.equal(badBase.status, 1);
+      assert.match(badBase.summary, /INVALID_RANGE/);
+      const strictZeroHead = runPrScript({ HEAD_SHA: '0000000000000000000000000000000000000000', STRICT_MODE: 'true' });
+      assert.equal(strictZeroHead.status, 1);
+      assert.match(strictZeroHead.summary, /INVALID_RANGE/);
     });
+  });
+
+  it('documents full Stokes v1 spec, trigger evals, polyglot SHA-pinned PR CI, and doctor temp-worktree advisories', () => {
+    const stokesSpec = readFileSync(join(FOUNDRY_ROOT, 'docs', 'stokes-spec.md'), 'utf8');
+    const receiptSpec = readFileSync(join(FOUNDRY_ROOT, 'docs', 'receipt-spec.md'), 'utf8');
+    const readme = readFileSync(join(FOUNDRY_ROOT, 'README.md'), 'utf8');
+    const stokesSkillPath = join(FOUNDRY_ROOT, 'skills', 'stokes', 'SKILL.md');
+    const stokesSkill = readFileSync(stokesSkillPath, 'utf8');
+    const workflowSrc = readFileSync(join(FOUNDRY_ROOT, 'docs', 'ci', 'foundry-pr-check.yml'), 'utf8');
+
+    for (const heading of [
+      '# Foundry Stokes Physical Verification Specification (v1)',
+      '## Design principles',
+      '## Sigma Compact DSL and schema',
+      '## Bounded physical sensors',
+      '## Sandbox confinement and runtime guards',
+      '## Concolic probing and diff-hunk ablation',
+      '## Cryptographic sealing and write-once custody',
+      '## Law-code digests and proof tokens',
+      '## Machine-readable error codes',
+    ]) {
+      assert.ok(stokesSpec.includes(heading), `docs/stokes-spec.md missing heading: ${heading}`);
+    }
+    for (const sensor of ['stdout', 'stderr', 'exit_code', 'file', 'json', 'regex', 'sqlite', 'png', 'wav', 'cdp', 'http', 'fs']) {
+      assert.ok(stokesSpec.includes(`\`${sensor}\``), `docs/stokes-spec.md missing sensor ${sensor}`);
+    }
+    for (const errCode of [
+      'STOKES_WRITE_ONCE_VIOLATION',
+      'POINT_ASSERTION_FORBIDDEN',
+      'INLINE_EVAL_FORBIDDEN',
+      'NO_RESOLVED_SOURCE',
+      'SEAL_MANIFEST_INVALID',
+      'LAW_VIOLATED',
+      'HOLONOMY_DEFECT',
+      'REGEX_UNSAFE_PATTERN',
+      'HOLLOW_STOKES_CONTRACT',
+      'STOKES_VERIFY_FAILED',
+      'NO_STOKES_TRUST',
+    ]) {
+      assert.ok(stokesSpec.includes(errCode), `docs/stokes-spec.md missing error code ${errCode}`);
+    }
+    assert.doesNotMatch(stokesSpec, /\[(?:SKILL|KERNEL):/);
+
+    // Cross-links and skill budget headroom
+    assert.match(readme, /\(docs\/stokes-spec\.md\)/);
+    assert.match(readme, /trust_level\s*=\s*"trusted"/);
+    assert.match(receiptSpec, /\(stokes-spec\.md\)/);
+    assert.match(stokesSkill, /\(\.\.\/\.\.\/docs\/stokes-spec\.md\)/);
+    assert.ok(
+      Buffer.byteLength(stokesSkill, 'utf8') < SKILL_MAX_BYTES - SKILL_HEADROOM_WARN_BYTES,
+      'skills/stokes/SKILL.md must preserve >= 256 bytes headroom'
+    );
+    const skillCheck = checkSkillPackage(FOUNDRY_ROOT, 'stokes');
+    assert.equal(skillCheck.ok, true, JSON.stringify(skillCheck.problems));
+
+    // Trigger evaluation corpus structure and balance
+    const triggersRaw = JSON.parse(
+      readFileSync(join(FOUNDRY_ROOT, 'skills', 'stokes', 'evals', 'triggers.json'), 'utf8')
+    );
+    assert.ok(Array.isArray(triggersRaw) && triggersRaw.length >= 20);
+    const seenQueries = new Set();
+    let positives = 0;
+    let negatives = 0;
+    for (const entry of triggersRaw) {
+      assert.equal(typeof entry.query, 'string');
+      assert.ok(entry.query.trim().length > 0);
+      assert.equal(typeof entry.should_trigger, 'boolean');
+      assert.equal(seenQueries.has(entry.query), false, `duplicate trigger query: ${entry.query}`);
+      seenQueries.add(entry.query);
+      if (entry.should_trigger) positives++;
+      else negatives++;
+    }
+    assert.ok(positives >= 10 && negatives >= 10, `expected balanced triggers (pos=${positives}, neg=${negatives})`);
+
+    // Polyglot workflow inputs, SHA-pinned actions, isolated CARGO_TARGET_DIR, no silent node --test fallback
+    for (const token of [
+      'python_version:',
+      'go_version:',
+      'rust_toolchain:',
+      'java_version:',
+      'java_distribution:',
+      'dotnet_version:',
+      'setup_command:',
+      'actions/setup-python@',
+      'actions/setup-go@',
+      'actions/setup-java@',
+      'actions/setup-dotnet@',
+      'CARGO_TARGET_DIR',
+    ]) {
+      assert.ok(workflowSrc.includes(token), `docs/ci/foundry-pr-check.yml missing ${token}`);
+    }
+    assert.doesNotMatch(workflowSrc, /VERIFY_CMD:\s*\$\{\{[^}]*node --test/);
+    const match = /node - <<'EOF'\r?\n([\s\S]*?)\r?\n\s*EOF/.exec(workflowSrc);
+    assert.ok(match);
+    const wfScript = match[1];
+    const tmpCiDir = mkdtempSync(join(tmpdir(), 'stokes-ci-audit-'));
+    try {
+      const fakeCli = join(tmpCiDir, 'fake-cli.mjs');
+      const summaryOut = join(tmpCiDir, 'summary.md');
+      writeFileSync(
+        fakeCli,
+        "process.stdout.write(JSON.stringify({ ok: false, code: 'INCOMPLETE_PROOF_CHAIN', chain_continuous: false, receipted_commits: 1, total_commits: 2, failed_receipts: ['deadbeef'], commits: [] }) + '\\n'); process.exit(1);\n"
+      );
+      const fakeRes = spawnSync(process.execPath, ['-'], {
+        cwd: tmpCiDir,
+        input: wfScript,
+        encoding: 'utf8',
+        windowsHide: true,
+        env: {
+          ...process.env,
+          FOUNDRY_CLI: fakeCli,
+          BASE_SHA: '1111111111111111111111111111111111111111',
+          HEAD_SHA: '2222222222222222222222222222222222222222',
+          VERIFY_CMD: 'pytest -q',
+          STRICT_MODE: 'false',
+          GITHUB_STEP_SUMMARY: summaryOut,
+        },
+      });
+      assert.equal(fakeRes.status, 1, 'audit mode must still fail closed when failed_receipts is non-empty');
+      assert.match(fakeRes.stderr, /Foundry audit check failed/);
+    } finally {
+      rmSync(tmpCiDir, { recursive: true, force: true });
+    }
+
+    // Temp worktree detection & doctor advisories
+    const sandbox = mkdtempSync(join(tmpdir(), 'stokes-wt-doc-'));
+    try {
+      const fakeHome = join(sandbox, 'home');
+      const fakeTemp = join(sandbox, 'temp');
+      const fakeRepo = join(sandbox, 'repo');
+      mkdirSync(fakeHome, { recursive: true });
+      mkdirSync(fakeTemp, { recursive: true });
+      mkdirSync(fakeRepo, { recursive: true });
+
+      execFileSync('git', ['init', '-q'], { cwd: fakeRepo });
+      execFileSync('git', ['config', 'user.email', 'ci@example.com'], { cwd: fakeRepo });
+      execFileSync('git', ['config', 'user.name', 'CI'], { cwd: fakeRepo });
+      writeFileSync(join(fakeRepo, 'a.txt'), 'v1\n');
+      execFileSync('git', ['add', 'a.txt'], { cwd: fakeRepo });
+      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: fakeRepo });
+
+      const deadPid = spawnSync(process.execPath, ['-e', 'process.exit(0)']).pid;
+      const deadRoot = join(fakeTemp, 'foundry-verifywt-dead1');
+      const deadWt = join(deadRoot, 'wt');
+      mkdirSync(deadRoot, { recursive: true });
+      execFileSync('git', ['worktree', 'add', '--detach', '-q', deadWt, 'HEAD'], { cwd: fakeRepo });
+      writeFileSync(join(deadRoot, '.foundry-owner.json'), JSON.stringify({ pid: deadPid, repo: fakeRepo }));
+
+      const prunableRoot = join(fakeTemp, 'foundry-mutatewt-gone1');
+      const prunableWt = join(prunableRoot, 'wt');
+      mkdirSync(prunableRoot, { recursive: true });
+      execFileSync('git', ['worktree', 'add', '--detach', '-q', prunableWt, 'HEAD'], { cwd: fakeRepo });
+      rmSync(prunableRoot, { recursive: true, force: true });
+
+      const liveRoot = join(fakeTemp, 'foundry-verifywt-live1');
+      mkdirSync(liveRoot, { recursive: true });
+      writeFileSync(join(liveRoot, '.foundry-owner.json'), JSON.stringify({ pid: process.pid, repo: fakeRepo }));
+
+      const expiredDir = join(fakeTemp, 'foundry-basewt-old1');
+      mkdirSync(expiredDir, { recursive: true });
+      const oldDate = new Date(Date.now() - 2 * 60 * 60 * 1000);
+      utimesSync(expiredDir, oldDate, oldDate);
+
+      const wt = inspectTempWorktrees(fakeRepo, { tempRoot: fakeTemp });
+      assert.equal(wt.in_temp_worktree, false);
+      assert.equal(wt.prunable_worktrees.length, 1);
+      assert.equal(wt.stale_git_worktrees.length, 1);
+      assert.equal(wt.stale_git_worktrees[0].reason, 'dead_owner');
+      assert.ok(wt.stale_temp_dirs.some((d) => d.name === 'foundry-basewt-old1' && d.reason === 'expired'));
+      assert.equal(wt.stale_temp_dirs.some((d) => d.name === 'foundry-verifywt-live1'), false);
+      assert.ok(wt.advisories.some((a) => a.includes('prunable Git worktree')));
+      assert.ok(wt.advisories.some((a) => a.includes('orphaned Foundry temp worktree')));
+      assert.ok(wt.advisories.some((a) => a.includes('stale Foundry temp')));
+
+      const insideWt = inspectTempWorktrees(deadWt, { tempRoot: fakeTemp });
+      assert.equal(insideWt.in_temp_worktree, true);
+      assert.equal(basename(insideWt.primary_root), 'repo');
+      assert.ok(insideWt.advisories.some((a) => a.includes('temporary Foundry proof worktree')));
+
+      const hosted = inspectInstalledHosts(fakeHome, FOUNDRY_ROOT, fakeRepo, null, { tempRoot: fakeTemp });
+      assert.ok(hosted.temp_worktrees);
+      assert.ok(hosted.advisories.some((a) => a.startsWith('worktree:')));
+
+      const globalClean = inspectInstalledHosts(fakeHome, FOUNDRY_ROOT);
+      assert.equal(globalClean.temp_worktrees, undefined);
+      assert.equal(globalClean.advisories.some((a) => a.startsWith('worktree:')), false);
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+    }
   });
 });

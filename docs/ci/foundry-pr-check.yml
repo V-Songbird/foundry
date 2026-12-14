@@ -1,10 +1,14 @@
 # Reusable GitHub Actions workflow template for Foundry Proof Receipt verification on pull requests.
 #
 # Copy this file to `.github/workflows/foundry-pr-check.yml` in your repository.
-# It runs in audit-summary mode by default on `pull_request` (writing a Markdown summary
-# table to the GitHub Actions job summary and failing only on tampered, untrusted, or broken receipts),
-# and also exposes `workflow_call` so other workflows in your repo can call it with custom
-# inputs such as `strict: true`, `attest_squash: true`, or trusted Stokes physical verification.
+# It supports Node.js, Python, Go, Rust, Java/JVM, and .NET repositories, runs in audit-summary
+# mode by default on `pull_request`, and exposes `workflow_call` for custom inputs such as
+# `strict: true`, `attest_squash: true`, toolchain versions, or trusted Stokes verification.
+#
+# When triggered directly on `pull_request` (instead of `workflow_call`), set the repository
+# variable `FOUNDRY_VERIFY_COMMAND` (and optional `FOUNDRY_SETUP_COMMAND`, `FOUNDRY_STRICT`,
+# `FOUNDRY_ATTEST_SQUASH`). Missing `verify_command` always fails closed (`MISSING_VERIFY_COMMAND`)
+# instead of silently defaulting to another ecosystem's test runner.
 #
 # Example caller workflow once copied into `.github/workflows/foundry-pr-check.yml`:
 #
@@ -12,11 +16,13 @@
 #     foundry:
 #       uses: ./.github/workflows/foundry-pr-check.yml
 #       with:
-#         verify_command: "node --test"
+#         verify_command: "pytest -q"     # or "node --test", "go test ./...", "cargo test"
+#         python_version: "3.13"          # optional: python_version, go_version, rust_toolchain, java_version, dotnet_version
+#         setup_command: "pip install -e .[test]"
 #         strict: false
 #         attest_squash: false
-#         stokes_manifests: ""          # optional: "contracts/app.seal.json"
-#         stokes_ancestor: ""           # optional: "true" (PR base) or "<trusted-ref>"
+#         stokes_manifests: ""            # optional: "contracts/app.seal.json"
+#         stokes_ancestor: ""             # optional: "true" (PR base) or "<trusted-ref>"
 #       secrets:
 #         STOKES_SIGMA_HMAC_KEY: ${{ secrets.STOKES_SIGMA_HMAC_KEY }}
 
@@ -61,6 +67,36 @@ on:
         required: false
         default: "22"
         type: string
+      python_version:
+        description: "Optional Python version to install via actions/setup-python"
+        required: false
+        default: ""
+        type: string
+      go_version:
+        description: "Optional Go version to install via actions/setup-go"
+        required: false
+        default: ""
+        type: string
+      rust_toolchain:
+        description: "Optional Rust toolchain to install via rustup (for example: stable)"
+        required: false
+        default: ""
+        type: string
+      java_version:
+        description: "Optional Java version to install via actions/setup-java"
+        required: false
+        default: ""
+        type: string
+      java_distribution:
+        description: "Java distribution when java_version is set (default: temurin)"
+        required: false
+        default: "temurin"
+        type: string
+      dotnet_version:
+        description: "Optional .NET SDK version to install via actions/setup-dotnet"
+        required: false
+        default: ""
+        type: string
       foundry_ref:
         description: "Git ref (tag or commit SHA) of V-Songbird/foundry to check out"
         required: false
@@ -103,11 +139,51 @@ jobs:
         with:
           node-version: ${{ inputs.node_version || '22' }}
 
+      - name: Set up Python (optional)
+        if: inputs.python_version != ''
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ inputs.python_version }}
+
+      - name: Set up Go (optional)
+        if: inputs.go_version != ''
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version: ${{ inputs.go_version }}
+
+      - name: Set up Rust (optional)
+        if: inputs.rust_toolchain != ''
+        env:
+          RUST_TOOLCHAIN: ${{ inputs.rust_toolchain }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+
+      - name: Set up Java (optional)
+        if: inputs.java_version != ''
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: ${{ inputs.java_distribution || 'temurin' }}
+          java-version: ${{ inputs.java_version }}
+
+      - name: Set up .NET (optional)
+        if: inputs.dotnet_version != ''
+        uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
+        with:
+          dotnet-version: ${{ inputs.dotnet_version }}
+
+      - name: Isolate Cargo target directory for proof worktrees
+        if: hashFiles('repo/Cargo.toml') != ''
+        run: |
+          if [ -z "${CARGO_TARGET_DIR:-}" ]; then
+            echo "CARGO_TARGET_DIR=${RUNNER_TEMP:-/tmp}/foundry-cargo-target" >> "$GITHUB_ENV"
+          fi
+
       - name: Install project dependencies (optional)
-        if: inputs.setup_command != ''
+        if: inputs.setup_command != '' || vars.FOUNDRY_SETUP_COMMAND != ''
         working-directory: repo
         env:
-          SETUP_CMD: ${{ inputs.setup_command }}
+          SETUP_CMD: ${{ inputs.setup_command || vars.FOUNDRY_SETUP_COMMAND }}
         run: bash -euo pipefail -c "$SETUP_CMD"
 
       - name: Verify Foundry receipts across pull request range
@@ -116,9 +192,9 @@ jobs:
           FOUNDRY_CLI: ${{ github.workspace }}/foundry-cli/cli/foundry.mjs
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          VERIFY_CMD: ${{ inputs.verify_command || 'node --test' }}
-          STRICT_MODE: ${{ inputs.strict || false }}
-          ATTEST_SQUASH: ${{ inputs.attest_squash || false }}
+          VERIFY_CMD: ${{ inputs.verify_command || vars.FOUNDRY_VERIFY_COMMAND || '' }}
+          STRICT_MODE: ${{ inputs.strict || vars.FOUNDRY_STRICT == 'true' }}
+          ATTEST_SQUASH: ${{ inputs.attest_squash || vars.FOUNDRY_ATTEST_SQUASH == 'true' }}
           STOKES_MANIFESTS: ${{ inputs.stokes_manifests || '' }}
           STOKES_ANCESTOR: ${{ inputs.stokes_ancestor || '' }}
           STOKES_SIGMA_HMAC_KEY: ${{ secrets.STOKES_SIGMA_HMAC_KEY || '' }}
@@ -126,7 +202,9 @@ jobs:
         run: |
           node - <<'EOF'
           const { spawnSync } = require('node:child_process');
-          const { appendFileSync } = require('node:fs');
+          const { appendFileSync, existsSync } = require('node:fs');
+          const { tmpdir } = require('node:os');
+          const { join } = require('node:path');
 
           const foundryCli = (process.env.FOUNDRY_CLI || '').trim();
           const baseSha = (process.env.BASE_SHA || '').trim();
@@ -160,10 +238,10 @@ jobs:
             process.exit(exitCode || 1);
           };
 
-          if (baseSha.startsWith('-') || headSha.startsWith('-')) {
-            failWorkflow('INVALID_RANGE', 'BASE_SHA and HEAD_SHA must not start with "-".');
+          if (baseSha.startsWith('-') || headSha.startsWith('-') || /\s|\.\./.test(baseSha) || /\s|\.\./.test(headSha)) {
+            failWorkflow('INVALID_RANGE', 'BASE_SHA and HEAD_SHA must be valid single refs not starting with "-".');
           }
-          if (!baseSha || !headSha || /^0+$/.test(baseSha)) {
+          if (!baseSha || !headSha || /^0+$/.test(baseSha) || /^0+$/.test(headSha)) {
             if (strict) {
               failWorkflow('INVALID_RANGE', 'No valid base..head commit range available in strict mode.');
             }
@@ -174,14 +252,17 @@ jobs:
             failWorkflow('MISSING_CLI', 'FOUNDRY_CLI environment variable is empty.');
           }
           if (!verifyCmd) {
-            failWorkflow('MISSING_VERIFY_COMMAND', 'verify_command input is empty; pass a trusted verification command.');
+            failWorkflow(
+              'MISSING_VERIFY_COMMAND',
+              'verify_command input (or vars.FOUNDRY_VERIFY_COMMAND) is empty; pass a trusted verification command.'
+            );
           }
 
           const stokesManifestList = stokesManifests
             ? stokesManifests.split(',').map((s) => s.trim()).filter(Boolean)
             : [];
-          if (stokesManifestList.some((p) => p.startsWith('-'))) {
-            failWorkflow('INVALID_STOKES_MANIFESTS', 'stokes_manifests entries must not start with "-".');
+          if (stokesManifestList.some((p) => p.startsWith('-') || p.split(/[\\/]/).includes('..'))) {
+            failWorkflow('INVALID_STOKES_MANIFESTS', 'stokes_manifests entries must be safe paths not starting with "-".');
           }
 
           let stokesAncestorMode = 'off';
@@ -190,8 +271,8 @@ jobs:
             if (stokesAncestorRaw.toLowerCase() === 'true') {
               stokesAncestorMode = 'base';
             } else {
-              if (stokesAncestorRaw.startsWith('-')) {
-                failWorkflow('INVALID_STOKES_ANCESTOR', 'stokes_ancestor ref must not start with "-".');
+              if (stokesAncestorRaw.startsWith('-') || /\s|\.\./.test(stokesAncestorRaw)) {
+                failWorkflow('INVALID_STOKES_ANCESTOR', 'stokes_ancestor ref must be a single valid Git ref not starting with "-".');
               }
               stokesAncestorMode = 'ref';
               stokesAncestorRef = stokesAncestorRaw;
@@ -217,6 +298,9 @@ jobs:
           const childEnv = { ...process.env };
           if (stokesHmacKey) childEnv.STOKES_SIGMA_HMAC_KEY = stokesHmacKey;
           else delete childEnv.STOKES_SIGMA_HMAC_KEY;
+          if (!childEnv.CARGO_TARGET_DIR && existsSync('Cargo.toml')) {
+            childEnv.CARGO_TARGET_DIR = join(process.env.RUNNER_TEMP || tmpdir(), 'foundry-cargo-target');
+          }
 
           const res = spawnSync(process.execPath, args, {
             encoding: 'utf8',
@@ -396,6 +480,7 @@ jobs:
             process.exit(1);
           }
 
+          const noFailedReceipts = !Array.isArray(payload.failed_receipts) || payload.failed_receipts.length === 0;
           const onlyCommandMismatches =
             payload.code === 'RECEIPT_MISMATCH' &&
             failedCommits.length > 0 &&
@@ -405,7 +490,9 @@ jobs:
                 c.mismatches.length > 0 &&
                 c.mismatches.every((m) => m === 'verify-commands')
             );
-          const auditAllowedFailure = payload.code === 'INCOMPLETE_PROOF_CHAIN' || onlyCommandMismatches;
+          const auditAllowedFailure =
+            (payload.code === 'INCOMPLETE_PROOF_CHAIN' && noFailedReceipts && failedCommits.length === 0) ||
+            onlyCommandMismatches;
           if (!payload.ok && !auditAllowedFailure) {
             console.error(
               `Foundry audit check failed (${payload.code || 'FOUNDRY_ERROR'}): ${payload.error || 'Verification did not pass.'}`
